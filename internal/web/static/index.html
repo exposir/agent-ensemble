@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent Ensemble — Local Control Plane</title>
+<style>
+:root{--bg:#12110f;--panel:#1b1916;--panel2:#23201c;--line:#322e27;--ink:#efe8d8;--mute:#9a917e;--accent:#d95b3c;--teal:#3d9984;--amber:#dfa13a;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.55}
+header{position:sticky;top:0;z-index:10;background:rgba(18,17,15,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px}
+.brand{font-weight:700;letter-spacing:.03em;display:flex;align-items:center;gap:10px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--teal);display:inline-block}
+.dot.offline{background:var(--accent)}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;padding:18px 24px 0}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px 14px}
+.stat strong{display:block;font-size:22px;font-family:var(--mono)}
+.stat span{font-size:11.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
+.stat.alert strong{color:var(--accent)}
+main{display:grid;grid-template-columns:1.15fr .85fr;gap:18px;padding:18px 24px 36px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;margin-bottom:18px}
+h2{margin:0 0 12px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute);display:flex;justify-content:space-between;align-items:center}
+.card{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--line);border-radius:4px;padding:12px 14px;margin-bottom:10px}
+.card.pending,.card.blocker{border-left-color:var(--accent)}
+.card.running,.card.handoff{border-left-color:var(--amber)}
+.card.done,.card.finding,.card.decision{border-left-color:var(--teal)}
+.meta{font-family:var(--mono);font-size:11.5px;color:var(--mute);display:flex;flex-wrap:wrap;gap:10px;margin-bottom:4px}
+.badge{padding:1px 6px;border-radius:3px;font-family:var(--mono);font-size:11px;background:rgba(255,255,255,.07)}
+.badge.pending{color:var(--accent)}.badge.running{color:var(--amber)}.badge.done{color:var(--teal)}
+.title{font-weight:600;margin:2px 0 6px}
+.body{color:#d5cdbc;white-space:pre-wrap;word-break:break-word;font-size:13px}
+.actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+button{font:inherit;font-size:12.5px;padding:6px 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button:hover{border-color:var(--ink)}
+button.primary{background:var(--teal);border-color:var(--teal);color:#0f1714;font-weight:600}
+button.danger{background:transparent;border-color:var(--accent);color:var(--accent)}
+form{display:grid;gap:8px;margin-bottom:12px}
+input,select,textarea{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:7px 9px;font:inherit;font-size:13px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.empty{color:var(--mute);font-size:13px;padding:8px 0}
+@media(max-width:960px){.stats{grid-template-columns:repeat(3,1fr)}main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i class="dot" id="sseDot"></i> AGENT ENSEMBLE <span class="badge" id="sseText">connecting</span></div>
+  <div class="meta"><span id="lastSync">—</span><button onclick="refresh()">Refresh</button></div>
+</header>
+
+<div class="stats" id="stats"></div>
+
+<main>
+  <div>
+    <section>
+      <h2>Human Escalation Inbox <span class="badge pending" id="escCount">0</span></h2>
+      <div id="escalations"></div>
+    </section>
+
+    <section>
+      <h2>Dispatch Goal / Task</h2>
+      <form id="taskForm">
+        <div class="row">
+          <select id="tProj" required></select>
+          <select id="tRole">
+            <option value="engineer">engineer</option>
+            <option value="researcher">researcher</option>
+            <option value="coordinator">coordinator</option>
+            <option value="verifier">verifier</option>
+            <option value="reviewer">reviewer</option>
+          </select>
+        </div>
+        <input id="tTitle" placeholder="Goal or task title..." required>
+        <textarea id="tDesc" rows="3" placeholder="Detailed instructions or acceptance criteria..." required></textarea>
+        <div class="row">
+          <input id="tVerify" placeholder="Optional verify cmd (e.g. go test ./...)">
+          <select id="tSandbox">
+            <option value="">project default sandbox</option>
+            <option value="worktree">worktree (L1)</option>
+            <option value="readonly">readonly</option>
+            <option value="orbstack">orbstack container (L2)</option>
+          </select>
+        </div>
+        <div><button class="primary" type="submit">Enqueue Task</button></div>
+      </form>
+    </section>
+
+    <section>
+      <h2>Task Queue &amp; Execution Tree</h2>
+      <div id="tasks"></div>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>Global Structured Blackboard</h2>
+      <form id="postForm">
+        <div class="row">
+          <select id="pProj"></select>
+          <select id="pKind">
+            <option value="finding">finding</option>
+            <option value="handoff">handoff (triggers @role)</option>
+            <option value="decision">decision</option>
+            <option value="question">question</option>
+            <option value="blocker">blocker</option>
+          </select>
+        </div>
+        <textarea id="pBody" rows="2" placeholder="Structured message (use @engineer / @researcher / @project:role)..." required></textarea>
+        <div class="row">
+          <input id="pRef" placeholder="Evidence ref (file:line, commit, URL)">
+          <button type="submit">Post to Board</button>
+        </div>
+      </form>
+      <div id="board"></div>
+    </section>
+
+    <section>
+      <h2>Projects &amp; Schedules</h2>
+      <div id="projects"></div>
+      <div id="schedules"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, opts){
+  const r = await fetch(path, opts);
+  if(!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function decide(id, status, rec){
+  const note = prompt('Optional decision note:', '') ?? '';
+  await api(`/api/escalations/${encodeURIComponent(id)}/decide`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({status, decision: rec || status, note})
+  });
+  refresh();
+}
+
+async function refresh(){
+  const d = await api('/api/overview');
+  const s = d.stats || {};
+  $('stats').innerHTML = [
+    ['Escalations', s.pending_escalations||0, (s.pending_escalations||0)>0?'alert':''],
+    ['Running', s.running_tasks||0, ''],
+    ['Pending', s.pending_tasks||0, ''],
+    ['Done', s.done_tasks||0, ''],
+    ['Board Posts', s.total_posts||0, ''],
+    ['Spend (USD)', '$'+(s.total_budget_used_usd||0).toFixed(2), '']
+  ].map(([k,v,c])=>`<div class="stat ${c}"><strong>${esc(v)}</strong><span>${esc(k)}</span></div>`).join('');
+
+  const projs = d.projects || [];
+  const pOpts = projs.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.sandbox_mode)})</option>`).join('');
+  if($('tProj').innerHTML !== pOpts) $('tProj').innerHTML = pOpts || '<option value="">No project registered</option>';
+  const bOpts = '<option value="">global</option>' + pOpts;
+  if($('pProj').innerHTML !== bOpts) $('pProj').innerHTML = bOpts;
+
+  const pendingEsc = (d.escalations||[]).filter(e=>e.status==='pending');
+  $('escCount').textContent = pendingEsc.length;
+  $('escalations').innerHTML = (d.escalations||[]).length ? (d.escalations||[]).map(e=>`
+    <div class="card ${esc(e.status)}">
+      <div class="meta"><span class="badge ${esc(e.status)}">${esc(e.status)}</span><span>${esc(e.id)}</span><span>${esc(e.category)}</span><span>from ${esc(e.from_ensemble)}</span></div>
+      <div class="title">${esc(e.title)}</div>
+      <div class="body">${esc(e.context)}</div>
+      ${e.recommended?`<div class="meta" style="margin-top:6px">Recommended: <b>${esc(e.recommended)}</b></div>`:''}
+      ${e.status==='pending'?`<div class="actions">
+        <button class="primary" onclick="decide('${esc(e.id)}','approved','${esc(e.recommended||'approved')}')">Approve${e.recommended?' ('+esc(e.recommended)+')':''}</button>
+        <button class="danger" onclick="decide('${esc(e.id)}','rejected','rejected')">Reject</button>
+      </div>`:`<div class="meta" style="margin-top:6px">Decision: ${esc(e.decision)} ${esc(e.decision_note)}</div>`}
+    </div>`).join('') : '<div class="empty">No escalations. System running autonomously.</div>';
+
+  $('tasks').innerHTML = (d.tasks||[]).length ? (d.tasks||[]).map(t=>`
+    <div class="card ${esc(t.status)}">
+      <div class="meta"><span class="badge ${esc(t.status)}">${esc(t.status)}</span><span>${esc(t.id)}</span><span>@${esc(t.role_hint)}</span><span>depth ${t.depth}</span><span>try ${t.attempts}/${t.max_attempts}</span></div>
+      <div class="title">${esc(t.title)}</div>
+      ${t.result_summary?`<div class="body">${esc(t.result_summary)}</div>`:`<div class="body">${esc((t.description||'').slice(0,220))}</div>`}
+      ${t.last_error?`<div class="body" style="color:var(--accent);margin-top:4px">${esc(t.last_error.slice(0,240))}</div>`:''}
+    </div>`).join('') : '<div class="empty">No tasks yet.</div>';
+
+  $('board').innerHTML = (d.posts||[]).length ? (d.posts||[]).map(p=>`
+    <div class="card ${esc(p.kind)}">
+      <div class="meta"><span class="badge">${esc(p.kind)}</span><span>#${p.seq}</span><span>${esc(p.channel)}</span><span>by ${esc(p.from_ensemble)}</span>${p.evidence_ref?`<span>ref: ${esc(p.evidence_ref)}</span>`:''}</div>
+      <div class="body">${esc(p.body)}</div>
+    </div>`).join('') : '<div class="empty">No board posts yet.</div>';
+
+  $('projects').innerHTML = projs.length ? projs.map(p=>`
+    <div class="card">
+      <div class="meta"><span>${esc(p.name)}</span><span>${esc(p.sandbox_mode)}</span><span>parallel:${p.max_parallel}</span><span>depth:${p.max_depth}</span><span>$${(p.budget_used_usd||0).toFixed(2)}/$${p.max_budget_usd}</span></div>
+      <div class="body">${esc(p.path)}</div>
+    </div>`).join('') : '<div class="empty">Register a project via <code>ensemble project add</code>.</div>';
+
+  $('schedules').innerHTML = (d.schedules||[]).map(sc=>`
+    <div class="card">
+      <div class="meta"><span class="badge">${sc.enabled?'enabled':'paused'}</span><span>${esc(sc.name)}</span><span>every ${sc.interval_sec}s</span><span>@${esc(sc.role_hint)}</span></div>
+      <div class="body">${esc(sc.prompt.slice(0,180))}</div>
+    </div>`).join('');
+
+  $('lastSync').textContent = 'Synced ' + new Date().toLocaleTimeString();
+}
+
+$('taskForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  await api('/api/tasks', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      project_id: $('tProj').value,
+      role_hint: $('tRole').value,
+      title: $('tTitle').value,
+      description: $('tDesc').value,
+      verify_cmd: $('tVerify').value,
+      sandbox_mode: $('tSandbox').value
+    })
+  });
+  $('tTitle').value = ''; $('tDesc').value = ''; $('tVerify').value = '';
+  refresh();
+});
+
+$('postForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  await api('/api/board', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      project_id: $('pProj').value,
+      kind: $('pKind').value,
+      body: $('pBody').value,
+      evidence_ref: $('pRef').value
+    })
+  });
+  $('pBody').value = ''; $('pRef').value = '';
+  refresh();
+});
+
+function connectSSE(){
+  const es = new EventSource('/api/events');
+  es.onopen = () => { $('sseDot').classList.remove('offline'); $('sseText').textContent = 'live'; };
+  es.onerror = () => { $('sseDot').classList.add('offline'); $('sseText').textContent = 'reconnecting'; };
+  ['task.created','task.running','task.done','task.failed','task.blocked','task.retrying','post.created','handoff.dispatched','escalation.created','escalation.decided','memory.added','schedule.triggered'].forEach(ev => {
+    es.addEventListener(ev, () => refresh());
+  });
+}
+
+refresh();
+connectSSE();
+</script>
+</body>
+</html>
