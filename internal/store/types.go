@@ -11,68 +11,33 @@ const (
 	SandboxNone     SandboxMode = "none"
 )
 
-type Role string
+type RunStatus string
 
 const (
-	RoleCoordinator Role = "coordinator"
-	RoleResearcher  Role = "researcher"
-	RoleEngineer    Role = "engineer"
-	RoleVerifier    Role = "verifier"
-	RoleReviewer    Role = "reviewer"
+	RunPending         RunStatus = "pending"
+	RunClaimed         RunStatus = "claimed"
+	RunRunning         RunStatus = "running"
+	RunWaitingApproval RunStatus = "waiting_approval"
+	RunVerifying       RunStatus = "verifying"
+	RunDone            RunStatus = "done"
+	RunFailed          RunStatus = "failed"
+	RunCancelled       RunStatus = "cancelled"
 )
 
-type TaskStatus string
-
-const (
-	TaskPending   TaskStatus = "pending"
-	TaskClaimed   TaskStatus = "claimed"
-	TaskRunning   TaskStatus = "running"
-	TaskVerifying TaskStatus = "verifying"
-	TaskBlocked   TaskStatus = "blocked"
-	TaskDone      TaskStatus = "done"
-	TaskFailed    TaskStatus = "failed"
-	TaskCancelled TaskStatus = "cancelled"
-)
-
-type PostKind string
-
-const (
-	PostFinding  PostKind = "finding"
-	PostHandoff  PostKind = "handoff"
-	PostQuestion PostKind = "question"
-	PostBlocker  PostKind = "blocker"
-	PostDecision PostKind = "decision"
-	PostDigest   PostKind = "digest"
-)
-
-func ValidPostKind(k PostKind) bool {
-	switch k {
-	case PostFinding, PostHandoff, PostQuestion, PostBlocker, PostDecision, PostDigest:
-		return true
-	default:
-		return false
-	}
+func (s RunStatus) IsTerminal() bool {
+	return s == RunDone || s == RunFailed || s == RunCancelled
 }
 
-type EscalationStatus string
+type ApprovalStatus string
 
 const (
-	EscalationPending  EscalationStatus = "pending"
-	EscalationApproved EscalationStatus = "approved"
-	EscalationRejected EscalationStatus = "rejected"
-	EscalationResolved EscalationStatus = "resolved"
+	ApprovalPending  ApprovalStatus = "pending"
+	ApprovalApproved ApprovalStatus = "approved"
+	ApprovalRejected ApprovalStatus = "rejected"
 )
 
-type MemoryCategory string
-
-const (
-	MemoryGoal         MemoryCategory = "goal"
-	MemoryFact         MemoryCategory = "fact"
-	MemoryDecision     MemoryCategory = "decision"
-	MemoryPitfall      MemoryCategory = "pitfall"
-	MemoryOpenQuestion MemoryCategory = "open_question"
-)
-
+// Project defines hard outer boundaries (sandbox, concurrency, recursion depth, total budget, protected paths)
+// for a local workspace. It never prescribes how a model solves tasks inside those boundaries.
 type Project struct {
 	ID             string      `json:"id"`
 	Name           string      `json:"name"`
@@ -89,103 +54,80 @@ type Project struct {
 	UpdatedAt      time.Time   `json:"updated_at"`
 }
 
-type Ensemble struct {
-	ID              string    `json:"id"`
-	ProjectID       string    `json:"project_id"`
-	ParentID        string    `json:"parent_id,omitempty"`
-	Depth           int       `json:"depth"`
-	Name            string    `json:"name"`
-	Role            Role      `json:"role"`
-	AgentCLI        string    `json:"agent_cli"`
-	Model           string    `json:"model,omitempty"`
-	WorktreePath    string    `json:"worktree_path,omitempty"`
-	BranchName      string    `json:"branch_name,omitempty"`
-	PeerTopic       string    `json:"peer_topic,omitempty"`
-	Status          string    `json:"status"`
-	TurnsUsed       int       `json:"turns_used"`
-	BudgetUsedUSD   float64   `json:"budget_used_usd"`
-	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+// Run is the single unified execution primitive: top-level human goals, scheduled sweeps,
+// and agent-spawned parallel sub-sessions are all Runs in one flat parent/child hierarchy.
+type Run struct {
+	ID           string      `json:"id"`
+	ProjectID    string      `json:"project_id"`
+	ParentRunID  string      `json:"parent_run_id,omitempty"`
+	Depth        int         `json:"depth"`
+	Label        string      `json:"label,omitempty"`
+	Goal         string      `json:"goal"`
+	SandboxMode  SandboxMode `json:"sandbox_mode,omitempty"`
+	AgentCLI     string      `json:"agent_cli,omitempty"`
+	Model        string      `json:"model,omitempty"`
+	Status       RunStatus   `json:"status"`
+	Priority     int         `json:"priority"`
+	ClaimedBy    string      `json:"claimed_by,omitempty"`
+	WorktreePath string      `json:"worktree_path,omitempty"`
+	BranchName   string      `json:"branch_name,omitempty"`
+	VerifyCmd    string      `json:"verify_cmd,omitempty"`
+	DependsOn    []string    `json:"depends_on,omitempty"`
+	Output       string      `json:"output,omitempty"`
+	LastError    string      `json:"last_error,omitempty"`
+	CostUSD      float64     `json:"cost_usd"`
+	DurationMS   int64       `json:"duration_ms"`
+	CreatedBy    string      `json:"created_by"`
+	StartedAt    *time.Time  `json:"started_at,omitempty"`
+	FinishedAt   *time.Time  `json:"finished_at,omitempty"`
+	CreatedAt    time.Time   `json:"created_at"`
+	UpdatedAt    time.Time   `json:"updated_at"`
 }
 
-type Task struct {
-	ID            string      `json:"id"`
-	ProjectID     string      `json:"project_id"`
-	ParentTaskID  string      `json:"parent_task_id,omitempty"`
-	Depth         int         `json:"depth"`
-	Title         string      `json:"title"`
-	Description   string      `json:"description"`
-	RoleHint      Role        `json:"role_hint"`
-	SandboxMode   SandboxMode `json:"sandbox_mode,omitempty"`
-	Status        TaskStatus  `json:"status"`
-	Priority      int         `json:"priority"`
-	ClaimedBy     string      `json:"claimed_by,omitempty"`
-	VerifyCmd     string      `json:"verify_cmd,omitempty"`
-	MaxAttempts   int         `json:"max_attempts"`
-	Attempts      int         `json:"attempts"`
-	DependsOn     []string    `json:"depends_on,omitempty"`
-	ResultSummary string      `json:"result_summary,omitempty"`
-	EvidenceRef   string      `json:"evidence_ref,omitempty"`
-	LastError     string      `json:"last_error,omitempty"`
-	WorktreePath  string      `json:"worktree_path,omitempty"`
-	CreatedBy     string      `json:"created_by"`
-	CreatedAt     time.Time   `json:"created_at"`
-	UpdatedAt     time.Time   `json:"updated_at"`
-}
-
+// Post is a lightweight, searchable entry on the cross-project shared blackboard.
+// Agents pull what they need via `ensemble board` and publish findings via `ensemble post`.
 type Post struct {
-	Seq          int64     `json:"seq"`
-	ProjectID    string    `json:"project_id"`
-	Channel      string    `json:"channel"`
-	FromEnsemble string    `json:"from_ensemble"`
-	Kind         PostKind  `json:"kind"`
-	Mentions     []string  `json:"mentions,omitempty"`
-	TaskID       string    `json:"task_id,omitempty"`
-	ReplyToSeq   int64     `json:"reply_to_seq,omitempty"`
-	EvidenceRef  string    `json:"evidence_ref,omitempty"`
-	Body         string    `json:"body"`
-	Handled      bool      `json:"handled"`
-	CreatedAt    time.Time `json:"created_at"`
+	Seq       int64     `json:"seq"`
+	ProjectID string    `json:"project_id,omitempty"`
+	Channel   string    `json:"channel"`
+	FromRun   string    `json:"from_run"`
+	Tag       string    `json:"tag,omitempty"`
+	Ref       string    `json:"ref,omitempty"`
+	Body      string    `json:"body"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
-type Escalation struct {
-	ID           string           `json:"id"`
-	ProjectID    string           `json:"project_id"`
-	TaskID       string           `json:"task_id,omitempty"`
-	FromEnsemble string           `json:"from_ensemble"`
-	Category     string           `json:"category"`
-	Title        string           `json:"title"`
-	Context      string           `json:"context"`
-	Options      []string         `json:"options,omitempty"`
-	Recommended  string           `json:"recommended,omitempty"`
-	Status       EscalationStatus `json:"status"`
-	Decision     string           `json:"decision,omitempty"`
-	DecisionNote string           `json:"decision_note,omitempty"`
-	DecidedAt    *time.Time       `json:"decided_at,omitempty"`
-	CreatedAt    time.Time        `json:"created_at"`
+// Approval represents a human-in-the-loop capability gate for irreversible/external actions
+// or budget/boundary decisions. Optional ExecCmd lets the host execute an approved command
+// out-of-band with host credentials that are never exposed inside the agent sandbox.
+type Approval struct {
+	ID           string         `json:"id"`
+	ProjectID    string         `json:"project_id,omitempty"`
+	RunID        string         `json:"run_id,omitempty"`
+	Category     string         `json:"category"`
+	Title        string         `json:"title"`
+	Context      string         `json:"context"`
+	Options      []string       `json:"options,omitempty"`
+	Recommended  string         `json:"recommended,omitempty"`
+	ExecCmd      string         `json:"exec_cmd,omitempty"`
+	ExecDir      string         `json:"exec_dir,omitempty"`
+	Status       ApprovalStatus `json:"status"`
+	Decision     string         `json:"decision,omitempty"`
+	DecisionNote string         `json:"decision_note,omitempty"`
+	ExecOutput   string         `json:"exec_output,omitempty"`
+	DecidedAt    *time.Time     `json:"decided_at,omitempty"`
+	CreatedAt    time.Time      `json:"created_at"`
 }
 
-type MemoryItem struct {
-	ID        string         `json:"id"`
-	ProjectID string         `json:"project_id"`
-	Category  MemoryCategory `json:"category"`
-	Content   string         `json:"content"`
-	SourceRef string         `json:"source_ref"`
-	Status    string         `json:"status"`
-	CreatedBy string         `json:"created_by"`
-	CreatedAt time.Time      `json:"created_at"`
-	UpdatedAt time.Time      `json:"updated_at"`
-}
-
+// Schedule queues recurring autonomous goals (e.g. daily digests, multi-repo health sweeps).
 type Schedule struct {
 	ID          string      `json:"id"`
 	ProjectID   string      `json:"project_id"`
 	Name        string      `json:"name"`
 	IntervalSec int         `json:"interval_sec"`
-	RoleHint    Role        `json:"role_hint"`
+	Label       string      `json:"label,omitempty"`
 	SandboxMode SandboxMode `json:"sandbox_mode,omitempty"`
-	Prompt      string      `json:"prompt"`
+	Goal        string      `json:"goal"`
 	VerifyCmd   string      `json:"verify_cmd,omitempty"`
 	Enabled     bool        `json:"enabled"`
 	LastRunAt   *time.Time  `json:"last_run_at,omitempty"`
@@ -193,17 +135,31 @@ type Schedule struct {
 	CreatedAt   time.Time   `json:"created_at"`
 }
 
+// Meter gives the live model objective resource telemetry without prescribing behavior.
+type Meter struct {
+	ProjectName      string  `json:"project_name"`
+	RunID            string  `json:"run_id,omitempty"`
+	Depth            int     `json:"depth"`
+	MaxDepth         int     `json:"max_depth"`
+	ActiveRuns       int     `json:"active_runs"`
+	MaxParallel      int     `json:"max_parallel"`
+	BudgetUsedUSD    float64 `json:"budget_used_usd"`
+	MaxBudgetUSD     float64 `json:"max_budget_usd"`
+	ElapsedSec       int64   `json:"elapsed_sec"`
+	PendingApprovals int     `json:"pending_approvals"`
+	BoardPosts       int     `json:"board_posts"`
+	StateFile        string  `json:"state_file"`
+}
+
 type OverviewStats struct {
-	Projects           int     `json:"projects"`
-	ActiveEnsembles    int     `json:"active_ensembles"`
-	PendingTasks       int     `json:"pending_tasks"`
-	RunningTasks       int     `json:"running_tasks"`
-	BlockedTasks       int     `json:"blocked_tasks"`
-	DoneTasks          int     `json:"done_tasks"`
-	FailedTasks        int     `json:"failed_tasks"`
-	PendingEscalations int     `json:"pending_escalations"`
-	TotalPosts         int     `json:"total_posts"`
-	ActiveMemories     int     `json:"active_memories"`
-	EnabledSchedules   int     `json:"enabled_schedules"`
-	TotalBudgetUsedUSD float64 `json:"total_budget_used_usd"`
+	Projects         int     `json:"projects"`
+	PendingRuns      int     `json:"pending_runs"`
+	RunningRuns      int     `json:"running_runs"`
+	WaitingRuns      int     `json:"waiting_runs"`
+	DoneRuns         int     `json:"done_runs"`
+	FailedRuns       int     `json:"failed_runs"`
+	PendingApprovals int     `json:"pending_approvals"`
+	TotalPosts       int     `json:"total_posts"`
+	EnabledSchedules int     `json:"enabled_schedules"`
+	TotalSpendUSD    float64 `json:"total_spend_usd"`
 }

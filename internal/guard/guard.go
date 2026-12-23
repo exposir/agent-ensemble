@@ -3,11 +3,11 @@ package guard
 import (
 	"fmt"
 	"path/filepath"
-	"regexp"
 	"strings"
 )
 
-// DefaultProtectedPaths are never writable by autonomous workers.
+// DefaultProtectedPaths are verified out-of-band by the host after every run.
+// Agents operate freely inside their sandbox, but tampering with these paths fails the boundary gate.
 var DefaultProtectedPaths = []string{
 	".ensemble",
 	".git/hooks",
@@ -17,23 +17,22 @@ var DefaultProtectedPaths = []string{
 	"secrets/",
 }
 
-// HighRiskPattern matches shell commands or intents that require human approval.
-type HighRiskPattern struct {
-	Category string
-	Label    string
-	Re       *regexp.Regexp
+// StrippedEnvKeys are external-write / cloud / git-push credentials stripped from autonomous worker environments.
+// If an agent needs an action requiring these credentials, it must request it through `ensemble approve --exec`.
+var StrippedEnvKeys = []string{
+	"GITHUB_TOKEN",
+	"GH_TOKEN",
+	"GITLAB_TOKEN",
+	"AWS_ACCESS_KEY_ID",
+	"AWS_SECRET_ACCESS_KEY",
+	"AWS_SESSION_TOKEN",
+	"CLOUDFLARE_API_TOKEN",
+	"NPM_TOKEN",
+	"PYPI_API_TOKEN",
 }
 
-var HighRiskPatterns = []HighRiskPattern{
-	{Category: "external_write", Label: "git push", Re: regexp.MustCompile(`(?i)\bgit\s+push\b`)},
-	{Category: "destructive_op", Label: "git reset --hard", Re: regexp.MustCompile(`(?i)\bgit\s+reset\s+--hard\b`)},
-	{Category: "destructive_op", Label: "recursive force delete", Re: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-[a-z]*f[a-z]*r\b`)},
-	{Category: "destructive_op", Label: "SQL drop/truncate", Re: regexp.MustCompile(`(?i)\b(drop\s+table|drop\s+database|truncate\s+table)\b`)},
-	{Category: "external_write", Label: "production deploy", Re: regexp.MustCompile(`(?i)\b(kubectl\s+apply|helm\s+upgrade|terraform\s+apply|gh\s+pr\s+merge)\b`)},
-	{Category: "security_bypass", Label: "chmod 777 or sudo", Re: regexp.MustCompile(`(?i)\b(sudo\s+|chmod\s+777)\b`)},
-}
-
-// Policy enforces out-of-band circuit breakers outside any agent's writable boundary.
+// Policy enforces hard outer walls (depth, budget, protected paths, credential stripping)
+// without prescribing how a model solves tasks inside those walls.
 type Policy struct {
 	HomeDir        string
 	ProtectedPaths []string
@@ -41,7 +40,6 @@ type Policy struct {
 	MaxBudgetUSD   float64
 }
 
-// CheckDepth verifies spawning/delegation stays within the bounded recursion limit.
 func (p Policy) CheckDepth(nextDepth int) error {
 	limit := p.MaxDepth
 	if limit <= 0 {
@@ -53,7 +51,6 @@ func (p Policy) CheckDepth(nextDepth int) error {
 	return nil
 }
 
-// CheckBudget verifies cumulative spend has not crossed the project ceiling.
 func (p Policy) CheckBudget(usedUSD float64) error {
 	if p.MaxBudgetUSD > 0 && usedUSD >= p.MaxBudgetUSD {
 		return fmt.Errorf("budget ceiling reached: $%.4f >= max $%.4f", usedUSD, p.MaxBudgetUSD)
@@ -61,7 +58,6 @@ func (p Policy) CheckBudget(usedUSD float64) error {
 	return nil
 }
 
-// CheckChangedFiles returns any modified file paths that violate protected path rules.
 func (p Policy) CheckChangedFiles(changedFiles []string) []string {
 	rules := append([]string{}, DefaultProtectedPaths...)
 	rules = append(rules, p.ProtectedPaths...)
@@ -95,12 +91,29 @@ func (p Policy) CheckChangedFiles(changedFiles []string) []string {
 	return violations
 }
 
-// DetectHighRisk scans text/commands for actions requiring human approval.
-func DetectHighRisk(text string) (category, label string, hit bool) {
-	for _, pat := range HighRiskPatterns {
-		if pat.Re.MatchString(text) {
-			return pat.Category, pat.Label, true
-		}
+// FilterWorkerEnv removes sensitive external-write credentials from baseEnv and injects
+// the runtime lever coordinates so the live agent can call `ensemble` mid-flight.
+func FilterWorkerEnv(baseEnv []string, extra map[string]string) []string {
+	blocked := make(map[string]struct{}, len(StrippedEnvKeys))
+	for _, k := range StrippedEnvKeys {
+		blocked[k] = struct{}{}
 	}
-	return "", "", false
+	var out []string
+	for _, kv := range baseEnv {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if _, drop := blocked[k]; drop {
+			continue
+		}
+		if _, override := extra[k]; override {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for k, v := range extra {
+		out = append(out, k+"="+v)
+	}
+	return out
 }

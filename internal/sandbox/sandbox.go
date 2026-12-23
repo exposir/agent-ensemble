@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
@@ -20,10 +21,8 @@ type Lease struct {
 	ManagedWT  bool
 }
 
-// Prepare creates an isolated execution directory according to the requested SandboxMode.
-// L1 (worktree): creates a dedicated git worktree if projectPath is a git repo; falls back cleanly otherwise.
-// L2 (orbstack): prepares an isolated worktree to be bind-mounted into an OrbStack/Docker container without host creds.
-func Prepare(ctx context.Context, homeDir, projectPath, taskID string, mode store.SandboxMode) (*Lease, error) {
+// Prepare creates an isolated execution directory according to SandboxMode.
+func Prepare(ctx context.Context, homeDir, projectPath, runID string, mode store.SandboxMode) (*Lease, error) {
 	abs, err := filepath.Abs(projectPath)
 	if err != nil {
 		return nil, err
@@ -34,7 +33,6 @@ func Prepare(ctx context.Context, homeDir, projectPath, taskID string, mode stor
 	if mode == store.SandboxReadonly || mode == store.SandboxNone {
 		return &Lease{Mode: mode, WorkDir: abs, RepoRoot: abs}, nil
 	}
-
 	if !isGitRepo(ctx, abs) {
 		return &Lease{Mode: mode, WorkDir: abs, RepoRoot: abs}, nil
 	}
@@ -43,10 +41,9 @@ func Prepare(ctx context.Context, homeDir, projectPath, taskID string, mode stor
 	if err := os.MkdirAll(wtRoot, 0o755); err != nil {
 		return nil, err
 	}
-	wtPath := filepath.Join(wtRoot, taskID)
-	branch := "ensemble/" + taskID
+	wtPath := filepath.Join(wtRoot, runID)
+	branch := "ensemble/" + runID
 
-	// Reuse if already created on retry.
 	if st, err := os.Stat(wtPath); err == nil && st.IsDir() {
 		return &Lease{
 			Mode:       mode,
@@ -61,7 +58,6 @@ func Prepare(ctx context.Context, homeDir, projectPath, taskID string, mode stor
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		// Fallback to detached HEAD if branch already exists
 		cmd2 := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "--detach", wtPath, "HEAD")
 		stderr.Reset()
 		cmd2.Stderr = &stderr
@@ -79,7 +75,6 @@ func Prepare(ctx context.Context, homeDir, projectPath, taskID string, mode stor
 	}, nil
 }
 
-// Cleanup removes a managed worktree cleanly.
 func (l *Lease) Cleanup(ctx context.Context) error {
 	if l == nil || !l.ManagedWT || l.WorkDir == "" {
 		return nil
@@ -88,7 +83,6 @@ func (l *Lease) Cleanup(ctx context.Context) error {
 	return cmd.Run()
 }
 
-// ChangedFiles returns files modified/untracked relative to HEAD inside WorkDir.
 func (l *Lease) ChangedFiles(ctx context.Context) ([]string, error) {
 	if l == nil || !isGitRepo(ctx, l.WorkDir) {
 		return nil, nil
@@ -114,8 +108,8 @@ func (l *Lease) ChangedFiles(ctx context.Context) ([]string, error) {
 	return files, nil
 }
 
-// BuildOrbStackArgs constructs hardened container arguments mounting ONLY the worktree (no ~/.ssh, no Keychain).
-func BuildOrbStackArgs(workDir, image string, shellCmd string) []string {
+// BuildOrbStackArgs constructs hardened L2 container arguments mounting ONLY the worktree (zero host creds).
+func BuildOrbStackArgs(workDir, image, shellCmd string) []string {
 	if image == "" {
 		image = "alpine:3.20"
 	}
@@ -129,6 +123,25 @@ func BuildOrbStackArgs(workDir, image string, shellCmd string) []string {
 		image,
 		"sh", "-lc", shellCmd,
 	}
+}
+
+// ExecuteApprovedOnHost runs a human-approved command out-of-band on the host (with real host credentials)
+// so sandboxes never need direct access to push/deploy secrets.
+func ExecuteApprovedOnHost(ctx context.Context, dir, shellCmd string) (string, error) {
+	if strings.TrimSpace(shellCmd) == "" {
+		return "", nil
+	}
+	ectx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ectx, "sh", "-lc", shellCmd)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := cmd.Run()
+	return strings.TrimSpace(buf.String()), err
 }
 
 func isGitRepo(ctx context.Context, dir string) bool {

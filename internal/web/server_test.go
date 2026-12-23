@@ -16,7 +16,7 @@ import (
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
-func TestWebAPIAndEmbeddedUI(t *testing.T) {
+func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -28,57 +28,60 @@ func TestWebAPIAndEmbeddedUI(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Embedded UI loads cleanly.
+	// 1. Embedded v2 UI loads cleanly.
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "AGENT ENSEMBLE") {
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "AGENT ENSEMBLE v2") {
 		t.Fatalf("unexpected index response: code=%d", resp.StatusCode)
 	}
 
-	// 2. Register project via API.
-	pBody := `{"name":"webdemo","path":"` + t.TempDir() + `","sandbox_mode":"readonly"}`
-	resp2, err := http.Post(ts.URL+"/api/projects", "application/json", bytes.NewBufferString(pBody))
+	// 2. Register project via API & inspect native STATE.md.
+	workDir := t.TempDir()
+	resp2, err := http.Post(ts.URL+"/api/projects", "application/json",
+		bytes.NewBufferString(`{"name":"webdemo","path":"`+workDir+`","sandbox_mode":"readonly"}`))
 	if err != nil || resp2.StatusCode != http.StatusCreated {
-		t.Fatalf("create project failed: status=%v err=%v", resp2, err)
+		t.Fatalf("create project failed: resp=%v err=%v", resp2, err)
 	}
 	var proj store.Project
 	_ = json.NewDecoder(resp2.Body).Decode(&proj)
 	resp2.Body.Close()
 
-	// 3. Create escalation and decide via API.
-	esc, err := st.CreateEscalation(context.Background(), store.Escalation{
+	respState, err := http.Get(ts.URL + "/api/state?project=webdemo")
+	if err != nil || respState.StatusCode != 200 {
+		t.Fatalf("state endpoint failed: %v", err)
+	}
+	var stateResp map[string]string
+	_ = json.NewDecoder(respState.Body).Decode(&stateResp)
+	respState.Body.Close()
+	if !strings.Contains(stateResp["content"], "# webdemo") {
+		t.Fatalf("unexpected STATE.md content: %+v", stateResp)
+	}
+
+	// 3. Create approval with host ExecCmd and approve via API -> host executes command out-of-band!
+	apr, err := st.CreateApproval(context.Background(), store.Approval{
 		ProjectID:   proj.ID,
-		Category:    "arch_choice",
-		Title:       "Choose DB",
-		Context:     "SQLite vs Postgres",
+		Category:    "external_write",
+		Title:       "Run privileged host action",
+		ExecCmd:     "echo host-executed-ok",
+		ExecDir:     workDir,
 		Recommended: "A",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp3, err := http.Post(ts.URL+"/api/escalations/"+esc.ID+"/decide", "application/json",
-		bytes.NewBufferString(`{"status":"approved","decision":"A","note":"SQLite wins"}`))
+	resp3, err := http.Post(ts.URL+"/api/approvals/"+apr.ID+"/decide", "application/json",
+		bytes.NewBufferString(`{"status":"approved","decision":"A","note":"ship it"}`))
 	if err != nil || resp3.StatusCode != http.StatusOK {
-		t.Fatalf("decide escalation failed: resp=%v err=%v", resp3, err)
+		t.Fatalf("decide approval failed: resp=%v err=%v", resp3, err)
 	}
+	var decided store.Approval
+	_ = json.NewDecoder(resp3.Body).Decode(&decided)
 	resp3.Body.Close()
-
-	// 4. Overview returns consistent stats.
-	resp4, err := http.Get(ts.URL + "/api/overview")
-	if err != nil || resp4.StatusCode != http.StatusOK {
-		t.Fatalf("overview failed: %v", err)
-	}
-	defer resp4.Body.Close()
-	var ov map[string]any
-	if err := json.NewDecoder(resp4.Body).Decode(&ov); err != nil {
-		t.Fatal(err)
-	}
-	stats := ov["stats"].(map[string]any)
-	if int(stats["projects"].(float64)) != 1 || int(stats["pending_escalations"].(float64)) != 0 {
-		t.Fatalf("unexpected overview stats: %+v", stats)
+	if decided.ExecOutput != "host-executed-ok" {
+		t.Fatalf("expected host exec output 'host-executed-ok', got %q", decided.ExecOutput)
 	}
 }

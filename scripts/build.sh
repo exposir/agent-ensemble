@@ -7,13 +7,21 @@ mkdir -p "$(dirname "$OUT")"
 TMP_BIN="${OUT}.tmp.$$"
 trap 'rm -f "$TMP_BIN"' EXIT
 
-(cd "$ROOT" && go build -o "$TMP_BIN" ./cmd/ensemble)
+(cd "$ROOT" && go build -ldflags="-s -w" -o "$TMP_BIN" ./cmd/ensemble)
 chmod +x "$TMP_BIN"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   xattr -c "$TMP_BIN" 2>/dev/null || true
-  if [[ -n "${ENSEMBLE_SIGN_ID:-}" ]]; then
-    codesign --force --identifier "io.github.exposir.agent-ensemble" --sign "$ENSEMBLE_SIGN_ID" "$TMP_BIN"
+  SIGN_ID="${ENSEMBLE_SIGN_ID:-}"
+  if [[ -z "$SIGN_ID" ]]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+      | awk -F'"' '/"(Developer ID Application|Apple Development):/{print $2; exit}')"
+  fi
+  if [[ -n "$SIGN_ID" && "$SIGN_ID" != "-" ]]; then
+    codesign --force --identifier "io.github.exposir.agent-ensemble" --sign "$SIGN_ID" "$TMP_BIN" 2>/dev/null \
+      || codesign --force --identifier "io.github.exposir.agent-ensemble" --sign - "$TMP_BIN" 2>/dev/null || true
+  else
+    codesign --force --identifier "io.github.exposir.agent-ensemble" --sign - "$TMP_BIN" 2>/dev/null || true
   fi
 fi
 

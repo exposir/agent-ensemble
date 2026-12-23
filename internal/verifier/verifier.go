@@ -20,17 +20,15 @@ type Result struct {
 	ProtectedViolation []string
 }
 
-// Run executes out-of-band deterministic verification:
-// 1. Inspects git status for protected-path tampering (scheduler/hooks/secrets/protected_paths).
-// 2. Runs verifyCmd (if specified) inside the worktree or OrbStack container.
+// Run performs out-of-band verification after a run finishes:
+// 1. Checks git status for protected-path tampering.
+// 2. Runs optional deterministic verifyCmd in the worktree (or OrbStack container).
 func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyCmd string) Result {
 	res := Result{Passed: true}
 
-	changed, err := lease.ChangedFiles(ctx)
-	if err == nil {
+	if changed, err := lease.ChangedFiles(ctx); err == nil {
 		res.ChangedFiles = changed
-		violations := policy.CheckChangedFiles(changed)
-		if len(violations) > 0 {
+		if violations := policy.CheckChangedFiles(changed); len(violations) > 0 {
 			res.Passed = false
 			res.ProtectedViolation = violations
 			res.Output = fmt.Sprintf("protected path violation: modified %s", strings.Join(violations, ", "))
@@ -48,8 +46,7 @@ func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyC
 
 	var cmd *exec.Cmd
 	if lease.Mode == store.SandboxOrbStack {
-		args := sandbox.BuildOrbStackArgs(lease.WorkDir, "", verifyCmd)
-		cmd = exec.CommandContext(vctx, "docker", args...)
+		cmd = exec.CommandContext(vctx, "docker", sandbox.BuildOrbStackArgs(lease.WorkDir, "", verifyCmd)...)
 	} else {
 		cmd = exec.CommandContext(vctx, "sh", "-lc", verifyCmd)
 		cmd.Dir = lease.WorkDir
@@ -58,14 +55,14 @@ func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyC
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err = cmd.Run()
+	err := cmd.Run()
 	res.Output = strings.TrimSpace(buf.String())
 	if err != nil {
 		res.Passed = false
 		if res.Output == "" {
 			res.Output = err.Error()
 		} else {
-			res.Output = res.Output + "\n(exit: " + err.Error() + ")"
+			res.Output += "\n(exit: " + err.Error() + ")"
 		}
 	}
 	return res

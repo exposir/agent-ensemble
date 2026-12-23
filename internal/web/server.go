@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/daemon"
+	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
@@ -53,11 +55,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.handleIndex)
 	s.mux.HandleFunc("/api/overview", s.handleOverview)
 	s.mux.HandleFunc("/api/projects", s.handleProjects)
-	s.mux.HandleFunc("/api/tasks", s.handleTasks)
+	s.mux.HandleFunc("/api/runs", s.handleRuns)
 	s.mux.HandleFunc("/api/board", s.handleBoard)
-	s.mux.HandleFunc("/api/escalations", s.handleEscalations)
-	s.mux.HandleFunc("/api/escalations/", s.handleEscalationDecision)
-	s.mux.HandleFunc("/api/memories", s.handleMemories)
+	s.mux.HandleFunc("/api/approvals", s.handleApprovals)
+	s.mux.HandleFunc("/api/approvals/", s.handleApprovalDecide)
+	s.mux.HandleFunc("/api/state", s.handleStateFile)
 	s.mux.HandleFunc("/api/schedules", s.handleSchedules)
 	s.mux.HandleFunc("/api/events", s.handleSSE)
 }
@@ -90,20 +92,18 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projects, _ := s.store.ListProjects(ctx)
-	ensembles, _ := s.store.ListEnsembles(ctx, "", 30)
-	tasks, _ := s.store.ListTasks(ctx, "", "", 60)
-	escalations, _ := s.store.ListEscalations(ctx, "", 40)
-	posts, _ := s.store.ListPosts(ctx, "", "", "", 0, 50)
+	runs, _ := s.store.ListRuns(ctx, "", "", 60)
+	approvals, _ := s.store.ListApprovals(ctx, "", 40)
+	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 50)
 	schedules, _ := s.store.ListSchedules(ctx)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stats":       stats,
-		"projects":    projects,
-		"ensembles":   ensembles,
-		"tasks":       tasks,
-		"escalations": escalations,
-		"posts":       posts,
-		"schedules":   schedules,
+		"stats":     stats,
+		"projects":  projects,
+		"runs":      runs,
+		"approvals": approvals,
+		"posts":     posts,
+		"schedules": schedules,
 	})
 }
 
@@ -128,40 +128,40 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("project.upserted", out.ID, out.ID, "Project registered: "+out.Name)
+		s.publish("project.upserted", out.ID, out.ID, "Registered project "+out.Name)
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	switch r.Method {
 	case http.MethodGet:
 		proj := r.URL.Query().Get("project")
-		st := store.TaskStatus(r.URL.Query().Get("status"))
-		list, err := s.store.ListTasks(ctx, proj, st, 100)
+		st := store.RunStatus(r.URL.Query().Get("status"))
+		list, err := s.store.ListRuns(ctx, proj, st, 100)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
-		var t store.Task
-		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+		var run store.Run
+		if err := json.NewDecoder(r.Body).Decode(&run); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if proj, err := s.store.GetProject(ctx, t.ProjectID); err == nil {
-			t.ProjectID = proj.ID
+		if p, err := s.store.GetProject(ctx, run.ProjectID); err == nil {
+			run.ProjectID = p.ID
 		}
-		out, err := s.store.CreateTask(ctx, t)
+		out, err := s.store.CreateRun(ctx, run)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("task.created", out.ProjectID, out.ID, "Task queued: "+out.Title)
+		s.publish("run.created", out.ProjectID, out.ID, "Queued "+out.ID)
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -174,8 +174,9 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		proj := r.URL.Query().Get("project")
 		ch := r.URL.Query().Get("channel")
-		kind := store.PostKind(r.URL.Query().Get("kind"))
-		list, err := s.store.ListPosts(ctx, proj, ch, kind, 0, 80)
+		tag := r.URL.Query().Get("tag")
+		grep := r.URL.Query().Get("grep")
+		list, err := s.store.ListPosts(ctx, proj, ch, tag, grep, 0, 80)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -197,20 +198,20 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("post.created", out.ProjectID, fmt.Sprintf("#%d", out.Seq), fmt.Sprintf("[%s] %s", out.Kind, out.Body))
+		s.publish("post.created", out.ProjectID, fmt.Sprintf("#%d", out.Seq), out.Body)
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-func (s *Server) handleEscalations(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	st := store.EscalationStatus(r.URL.Query().Get("status"))
-	list, err := s.store.ListEscalations(r.Context(), st, 80)
+	st := store.ApprovalStatus(r.URL.Query().Get("status"))
+	list, err := s.store.ListApprovals(r.Context(), st, 80)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -218,74 +219,69 @@ func (s *Server) handleEscalations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
-func (s *Server) handleEscalationDecision(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/escalations/")
+	id := strings.TrimPrefix(r.URL.Path, "/api/approvals/")
 	id = strings.TrimSuffix(id, "/decide")
 	var req struct {
-		Status   store.EscalationStatus `json:"status"`
-		Decision string                 `json:"decision"`
-		Note     string                 `json:"note"`
+		Status   store.ApprovalStatus `json:"status"`
+		Decision string               `json:"decision"`
+		Note     string               `json:"note"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	out, err := s.store.DecideEscalation(r.Context(), id, req.Status, req.Decision, req.Note)
+
+	apr, err := s.store.GetApproval(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var execOut string
+	if req.Status == store.ApprovalApproved && apr.ExecCmd != "" {
+		out, execErr := sandbox.ExecuteApprovedOnHost(r.Context(), apr.ExecDir, apr.ExecCmd)
+		execOut = out
+		if execErr != nil {
+			execOut = strings.TrimSpace(out + "\n(host exec error: " + execErr.Error() + ")")
+		}
+	}
+
+	out, err := s.store.DecideApproval(r.Context(), id, req.Status, req.Decision, req.Note, execOut)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.publish("escalation.decided", out.ProjectID, out.ID, fmt.Sprintf("Escalation %s -> %s", out.ID, out.Status))
+	s.publish("approval.decided", out.ProjectID, out.ID, fmt.Sprintf("Approval %s -> %s", out.ID, out.Status))
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handleMemories(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	switch r.Method {
-	case http.MethodGet:
-		proj := r.URL.Query().Get("project")
-		if proj == "" {
-			projects, _ := s.store.ListProjects(ctx)
-			var all []store.MemoryItem
-			for _, p := range projects {
-				items, _ := s.store.ListMemories(ctx, p.ID, true)
-				all = append(all, items...)
-			}
-			writeJSON(w, http.StatusOK, all)
-			return
-		}
-		if p, err := s.store.GetProject(ctx, proj); err == nil {
-			proj = p.ID
-		}
-		items, err := s.store.ListMemories(ctx, proj, true)
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, items)
-	case http.MethodPost:
-		var m store.MemoryItem
-		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		if p, err := s.store.GetProject(ctx, m.ProjectID); err == nil {
-			m.ProjectID = p.ID
-		}
-		out, err := s.store.AddMemory(ctx, m)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		s.publish("memory.added", out.ProjectID, out.ID, out.Content)
-		writeJSON(w, http.StatusCreated, out)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+func (s *Server) handleStateFile(w http.ResponseWriter, r *http.Request) {
+	projParam := r.URL.Query().Get("project")
+	if projParam == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "project query parameter required"})
+		return
 	}
+	proj, err := s.store.GetProject(r.Context(), projParam)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	path, err := s.store.EnsureStateFile(proj)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	b, _ := os.ReadFile(path)
+	writeJSON(w, http.StatusOK, map[string]string{
+		"project": proj.Name,
+		"path":    path,
+		"content": string(b),
+	})
 }
 
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {

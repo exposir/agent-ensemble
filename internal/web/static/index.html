@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent Ensemble — Local Control Plane</title>
+<title>Agent Ensemble v2 — Control Plane &amp; Approval Gateway</title>
 <style>
 :root{--bg:#12110f;--panel:#1b1916;--panel2:#23201c;--line:#322e27;--ink:#efe8d8;--mute:#9a917e;--accent:#d95b3c;--teal:#3d9984;--amber:#dfa13a;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 *{box-sizing:border-box}
@@ -21,14 +21,15 @@ main{display:grid;grid-template-columns:1.15fr .85fr;gap:18px;padding:18px 24px 
 section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;margin-bottom:18px}
 h2{margin:0 0 12px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute);display:flex;justify-content:space-between;align-items:center}
 .card{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--line);border-radius:4px;padding:12px 14px;margin-bottom:10px}
-.card.pending,.card.blocker{border-left-color:var(--accent)}
-.card.running,.card.handoff{border-left-color:var(--amber)}
-.card.done,.card.finding,.card.decision{border-left-color:var(--teal)}
+.card.pending,.card.failed{border-left-color:var(--accent)}
+.card.running,.card.waiting_approval,.card.verifying{border-left-color:var(--amber)}
+.card.done,.card.approved{border-left-color:var(--teal)}
 .meta{font-family:var(--mono);font-size:11.5px;color:var(--mute);display:flex;flex-wrap:wrap;gap:10px;margin-bottom:4px}
 .badge{padding:1px 6px;border-radius:3px;font-family:var(--mono);font-size:11px;background:rgba(255,255,255,.07)}
-.badge.pending{color:var(--accent)}.badge.running{color:var(--amber)}.badge.done{color:var(--teal)}
+.badge.pending,.badge.failed{color:var(--accent)}.badge.running,.badge.waiting_approval{color:var(--amber)}.badge.done,.badge.approved{color:var(--teal)}
 .title{font-weight:600;margin:2px 0 6px}
 .body{color:#d5cdbc;white-space:pre-wrap;word-break:break-word;font-size:13px}
+pre.cmd{background:#0e0d0b;border:1px solid var(--line);border-radius:4px;padding:8px 10px;font-family:var(--mono);font-size:12px;overflow-x:auto;margin:8px 0 0;color:#e8c584}
 .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
 button{font:inherit;font-size:12.5px;padding:6px 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 button:hover{border-color:var(--ink)}
@@ -43,7 +44,7 @@ input,select,textarea{width:100%;background:var(--bg);color:var(--ink);border:1p
 </head>
 <body>
 <header>
-  <div class="brand"><i class="dot" id="sseDot"></i> AGENT ENSEMBLE <span class="badge" id="sseText">connecting</span></div>
+  <div class="brand"><i class="dot" id="sseDot"></i> AGENT ENSEMBLE v2 <span class="badge">Freehand / High-Agency</span> <span class="badge" id="sseText">connecting</span></div>
   <div class="meta"><span id="lastSync">—</span><button onclick="refresh()">Refresh</button></div>
 </header>
 
@@ -52,69 +53,56 @@ input,select,textarea{width:100%;background:var(--bg);color:var(--ink);border:1p
 <main>
   <div>
     <section>
-      <h2>Human Escalation Inbox <span class="badge pending" id="escCount">0</span></h2>
-      <div id="escalations"></div>
+      <h2>Human Approval Gateway <span class="badge pending" id="aprCount">0</span></h2>
+      <div id="approvals"></div>
     </section>
 
     <section>
-      <h2>Dispatch Goal / Task</h2>
-      <form id="taskForm">
+      <h2>Launch Goal (Single Primary Agent — Spawns Children Only If Needed)</h2>
+      <form id="runForm">
         <div class="row">
-          <select id="tProj" required></select>
-          <select id="tRole">
-            <option value="engineer">engineer</option>
-            <option value="researcher">researcher</option>
-            <option value="coordinator">coordinator</option>
-            <option value="verifier">verifier</option>
-            <option value="reviewer">reviewer</option>
-          </select>
+          <select id="rProj" required></select>
+          <input id="rLabel" placeholder="Optional label (e.g. audit, refactor)">
         </div>
-        <input id="tTitle" placeholder="Goal or task title..." required>
-        <textarea id="tDesc" rows="3" placeholder="Detailed instructions or acceptance criteria..." required></textarea>
+        <textarea id="rGoal" rows="3" placeholder="Describe the outcome you want. Leave strategy & parallelism to the agent..." required></textarea>
         <div class="row">
-          <input id="tVerify" placeholder="Optional verify cmd (e.g. go test ./...)">
-          <select id="tSandbox">
+          <input id="rVerify" placeholder="Optional host verify cmd (e.g. go test -race ./...)">
+          <select id="rSandbox">
             <option value="">project default sandbox</option>
             <option value="worktree">worktree (L1)</option>
             <option value="readonly">readonly</option>
             <option value="orbstack">orbstack container (L2)</option>
           </select>
         </div>
-        <div><button class="primary" type="submit">Enqueue Task</button></div>
+        <div><button class="primary" type="submit">Dispatch Goal</button></div>
       </form>
     </section>
 
     <section>
-      <h2>Task Queue &amp; Execution Tree</h2>
-      <div id="tasks"></div>
+      <h2>Live Runs &amp; Spawn Tree</h2>
+      <div id="runs"></div>
     </section>
   </div>
 
   <div>
     <section>
-      <h2>Global Structured Blackboard</h2>
+      <h2>Pull-Based Shared Blackboard</h2>
       <form id="postForm">
         <div class="row">
           <select id="pProj"></select>
-          <select id="pKind">
-            <option value="finding">finding</option>
-            <option value="handoff">handoff (triggers @role)</option>
-            <option value="decision">decision</option>
-            <option value="question">question</option>
-            <option value="blocker">blocker</option>
-          </select>
+          <input id="pTag" placeholder="Optional tag (finding, decision...)">
         </div>
-        <textarea id="pBody" rows="2" placeholder="Structured message (use @engineer / @researcher / @project:role)..." required></textarea>
+        <textarea id="pBody" rows="2" placeholder="Post cross-project finding or human steer..." required></textarea>
         <div class="row">
-          <input id="pRef" placeholder="Evidence ref (file:line, commit, URL)">
-          <button type="submit">Post to Board</button>
+          <input id="pRef" placeholder="Ref (file:line, commit, URL)">
+          <button type="submit">Post</button>
         </div>
       </form>
       <div id="board"></div>
     </section>
 
     <section>
-      <h2>Projects &amp; Schedules</h2>
+      <h2>Workspaces, Native STATE.md &amp; Schedules</h2>
       <div id="projects"></div>
       <div id="schedules"></div>
     </section>
@@ -133,88 +121,94 @@ async function api(path, opts){
 
 async function decide(id, status, rec){
   const note = prompt('Optional decision note:', '') ?? '';
-  await api(`/api/escalations/${encodeURIComponent(id)}/decide`, {
+  await api(`/api/approvals/${encodeURIComponent(id)}/decide`, {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({status, decision: rec || status, note})
   });
   refresh();
 }
 
+async function viewState(proj){
+  const d = await api('/api/state?project=' + encodeURIComponent(proj));
+  alert(d.path + '\n\n' + d.content);
+}
+
 async function refresh(){
   const d = await api('/api/overview');
   const s = d.stats || {};
   $('stats').innerHTML = [
-    ['Escalations', s.pending_escalations||0, (s.pending_escalations||0)>0?'alert':''],
-    ['Running', s.running_tasks||0, ''],
-    ['Pending', s.pending_tasks||0, ''],
-    ['Done', s.done_tasks||0, ''],
-    ['Board Posts', s.total_posts||0, ''],
-    ['Spend (USD)', '$'+(s.total_budget_used_usd||0).toFixed(2), '']
+    ['Approvals', s.pending_approvals||0, (s.pending_approvals||0)>0?'alert':''],
+    ['Running', s.running_runs||0, ''],
+    ['Waiting', s.waiting_runs||0, ''],
+    ['Done', s.done_runs||0, ''],
+    ['Board', s.total_posts||0, ''],
+    ['Spend', '$'+(s.total_spend_usd||0).toFixed(2), '']
   ].map(([k,v,c])=>`<div class="stat ${c}"><strong>${esc(v)}</strong><span>${esc(k)}</span></div>`).join('');
 
   const projs = d.projects || [];
   const pOpts = projs.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.sandbox_mode)})</option>`).join('');
-  if($('tProj').innerHTML !== pOpts) $('tProj').innerHTML = pOpts || '<option value="">No project registered</option>';
+  if($('rProj').innerHTML !== pOpts) $('rProj').innerHTML = pOpts || '<option value="">No workspace registered</option>';
   const bOpts = '<option value="">global</option>' + pOpts;
   if($('pProj').innerHTML !== bOpts) $('pProj').innerHTML = bOpts;
 
-  const pendingEsc = (d.escalations||[]).filter(e=>e.status==='pending');
-  $('escCount').textContent = pendingEsc.length;
-  $('escalations').innerHTML = (d.escalations||[]).length ? (d.escalations||[]).map(e=>`
-    <div class="card ${esc(e.status)}">
-      <div class="meta"><span class="badge ${esc(e.status)}">${esc(e.status)}</span><span>${esc(e.id)}</span><span>${esc(e.category)}</span><span>from ${esc(e.from_ensemble)}</span></div>
-      <div class="title">${esc(e.title)}</div>
-      <div class="body">${esc(e.context)}</div>
-      ${e.recommended?`<div class="meta" style="margin-top:6px">Recommended: <b>${esc(e.recommended)}</b></div>`:''}
-      ${e.status==='pending'?`<div class="actions">
-        <button class="primary" onclick="decide('${esc(e.id)}','approved','${esc(e.recommended||'approved')}')">Approve${e.recommended?' ('+esc(e.recommended)+')':''}</button>
-        <button class="danger" onclick="decide('${esc(e.id)}','rejected','rejected')">Reject</button>
-      </div>`:`<div class="meta" style="margin-top:6px">Decision: ${esc(e.decision)} ${esc(e.decision_note)}</div>`}
-    </div>`).join('') : '<div class="empty">No escalations. System running autonomously.</div>';
+  const pendingApr = (d.approvals||[]).filter(a=>a.status==='pending');
+  $('aprCount').textContent = pendingApr.length;
+  $('approvals').innerHTML = (d.approvals||[]).length ? (d.approvals||[]).map(a=>`
+    <div class="card ${esc(a.status)}">
+      <div class="meta"><span class="badge ${esc(a.status)}">${esc(a.status)}</span><span>${esc(a.id)}</span><span>${esc(a.category)}</span>${a.run_id?`<span>run:${esc(a.run_id)}</span>`:''}</div>
+      <div class="title">${esc(a.title)}</div>
+      ${a.context?`<div class="body">${esc(a.context)}</div>`:''}
+      ${a.exec_cmd?`<pre class="cmd">HOST EXEC: ${esc(a.exec_cmd)}</pre>`:''}
+      ${a.recommended?`<div class="meta" style="margin-top:6px">Recommended: <b>${esc(a.recommended)}</b></div>`:''}
+      ${a.status==='pending'?`<div class="actions">
+        <button class="primary" onclick="decide('${esc(a.id)}','approved','${esc(a.recommended||'approved')}')">Approve${a.exec_cmd?' &amp; Run on Host':''}</button>
+        <button class="danger" onclick="decide('${esc(a.id)}','rejected','rejected')">Reject</button>
+      </div>`:`<div class="meta" style="margin-top:6px">Decision: ${esc(a.decision)} ${esc(a.decision_note)}</div>${a.exec_output?`<pre class="cmd">${esc(a.exec_output.slice(0,400))}</pre>`:''}`}
+    </div>`).join('') : '<div class="empty">No pending approvals. Agents operating cleanly within outer boundaries.</div>';
 
-  $('tasks').innerHTML = (d.tasks||[]).length ? (d.tasks||[]).map(t=>`
-    <div class="card ${esc(t.status)}">
-      <div class="meta"><span class="badge ${esc(t.status)}">${esc(t.status)}</span><span>${esc(t.id)}</span><span>@${esc(t.role_hint)}</span><span>depth ${t.depth}</span><span>try ${t.attempts}/${t.max_attempts}</span></div>
-      <div class="title">${esc(t.title)}</div>
-      ${t.result_summary?`<div class="body">${esc(t.result_summary)}</div>`:`<div class="body">${esc((t.description||'').slice(0,220))}</div>`}
-      ${t.last_error?`<div class="body" style="color:var(--accent);margin-top:4px">${esc(t.last_error.slice(0,240))}</div>`:''}
-    </div>`).join('') : '<div class="empty">No tasks yet.</div>';
+  $('runs').innerHTML = (d.runs||[]).length ? (d.runs||[]).map(r=>`
+    <div class="card ${esc(r.status)}" style="margin-left:${Math.min(r.depth||0,4)*18}px">
+      <div class="meta"><span class="badge ${esc(r.status)}">${esc(r.status)}</span><span>${esc(r.id)}</span>${r.label?`<span>${esc(r.label)}</span>`:''}<span>depth:${r.depth}</span>${r.parent_run_id?`<span>parent:${esc(r.parent_run_id)}</span>`:''}${r.duration_ms?`<span>${(r.duration_ms/1000).toFixed(1)}s</span>`:''}</div>
+      <div class="title">${esc((r.goal||'').slice(0,180))}</div>
+      ${r.output?`<div class="body">${esc(r.output.slice(0,260))}</div>`:''}
+      ${r.last_error?`<div class="body" style="color:var(--accent);margin-top:4px">${esc(r.last_error.slice(0,260))}</div>`:''}
+    </div>`).join('') : '<div class="empty">No runs yet.</div>';
 
   $('board').innerHTML = (d.posts||[]).length ? (d.posts||[]).map(p=>`
-    <div class="card ${esc(p.kind)}">
-      <div class="meta"><span class="badge">${esc(p.kind)}</span><span>#${p.seq}</span><span>${esc(p.channel)}</span><span>by ${esc(p.from_ensemble)}</span>${p.evidence_ref?`<span>ref: ${esc(p.evidence_ref)}</span>`:''}</div>
+    <div class="card">
+      <div class="meta"><span>#${p.seq}</span><span>${esc(p.channel)}</span>${p.tag?`<span class="badge">#${esc(p.tag)}</span>`:''}<span>from ${esc(p.from_run)}</span>${p.ref?`<span>ref: ${esc(p.ref)}</span>`:''}</div>
       <div class="body">${esc(p.body)}</div>
-    </div>`).join('') : '<div class="empty">No board posts yet.</div>';
+    </div>`).join('') : '<div class="empty">Board is empty.</div>';
 
   $('projects').innerHTML = projs.length ? projs.map(p=>`
     <div class="card">
-      <div class="meta"><span>${esc(p.name)}</span><span>${esc(p.sandbox_mode)}</span><span>parallel:${p.max_parallel}</span><span>depth:${p.max_depth}</span><span>$${(p.budget_used_usd||0).toFixed(2)}/$${p.max_budget_usd}</span></div>
+      <div class="meta"><span><b>${esc(p.name)}</b></span><span>${esc(p.sandbox_mode)}</span><span>parallel:${p.max_parallel}</span><span>depth:${p.max_depth}</span><span>$${(p.budget_used_usd||0).toFixed(2)}/$${p.max_budget_usd}</span></div>
       <div class="body">${esc(p.path)}</div>
-    </div>`).join('') : '<div class="empty">Register a project via <code>ensemble project add</code>.</div>';
+      <div class="actions"><button onclick="viewState('${esc(p.name)}')">Inspect STATE.md</button></div>
+    </div>`).join('') : '<div class="empty">Register a workspace via <code>ensemble project add</code>.</div>';
 
   $('schedules').innerHTML = (d.schedules||[]).map(sc=>`
     <div class="card">
-      <div class="meta"><span class="badge">${sc.enabled?'enabled':'paused'}</span><span>${esc(sc.name)}</span><span>every ${sc.interval_sec}s</span><span>@${esc(sc.role_hint)}</span></div>
-      <div class="body">${esc(sc.prompt.slice(0,180))}</div>
+      <div class="meta"><span class="badge">${sc.enabled?'enabled':'paused'}</span><span>${esc(sc.name)}</span><span>every ${sc.interval_sec}s</span></div>
+      <div class="body">${esc(sc.goal.slice(0,180))}</div>
     </div>`).join('');
 
   $('lastSync').textContent = 'Synced ' + new Date().toLocaleTimeString();
 }
 
-$('taskForm').addEventListener('submit', async e => {
+$('runForm').addEventListener('submit', async e => {
   e.preventDefault();
-  await api('/api/tasks', {
+  await api('/api/runs', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
-      project_id: $('tProj').value,
-      role_hint: $('tRole').value,
-      title: $('tTitle').value,
-      description: $('tDesc').value,
-      verify_cmd: $('tVerify').value,
-      sandbox_mode: $('tSandbox').value
+      project_id: $('rProj').value,
+      label: $('rLabel').value,
+      goal: $('rGoal').value,
+      verify_cmd: $('rVerify').value,
+      sandbox_mode: $('rSandbox').value
     })
   });
-  $('tTitle').value = ''; $('tDesc').value = ''; $('tVerify').value = '';
+  $('rLabel').value = ''; $('rGoal').value = ''; $('rVerify').value = '';
   refresh();
 });
 
@@ -224,12 +218,12 @@ $('postForm').addEventListener('submit', async e => {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
       project_id: $('pProj').value,
-      kind: $('pKind').value,
+      tag: $('pTag').value,
       body: $('pBody').value,
-      evidence_ref: $('pRef').value
+      ref: $('pRef').value
     })
   });
-  $('pBody').value = ''; $('pRef').value = '';
+  $('pTag').value = ''; $('pBody').value = ''; $('pRef').value = '';
   refresh();
 });
 
@@ -237,7 +231,7 @@ function connectSSE(){
   const es = new EventSource('/api/events');
   es.onopen = () => { $('sseDot').classList.remove('offline'); $('sseText').textContent = 'live'; };
   es.onerror = () => { $('sseDot').classList.add('offline'); $('sseText').textContent = 'reconnecting'; };
-  ['task.created','task.running','task.done','task.failed','task.blocked','task.retrying','post.created','handoff.dispatched','escalation.created','escalation.decided','memory.added','schedule.triggered'].forEach(ev => {
+  ['run.created','run.running','run.done','run.failed','post.created','approval.created','approval.decided','schedule.triggered'].forEach(ev => {
     es.addEventListener(ev, () => refresh());
   });
 }

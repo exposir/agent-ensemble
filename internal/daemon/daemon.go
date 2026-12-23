@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
@@ -65,9 +64,13 @@ func (b *Broker) Publish(ev Event) {
 type Config struct {
 	PollInterval time.Duration
 	MaxGlobal    int
-	EnableRecall bool
 }
 
+// Daemon is the thin outer host loop:
+// - Triggers due schedules
+// - Claims ready runs up to concurrency slots
+// - Enforces outer walls (budget, sandbox, protected paths, optional verify_cmd)
+// - Never micromanages how an agent solves its goal inside the sandbox.
 type Daemon struct {
 	store  *store.Store
 	runner runner.Runner
@@ -80,7 +83,7 @@ type Daemon struct {
 
 func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daemon {
 	if cfg.PollInterval <= 0 {
-		cfg.PollInterval = 1500 * time.Millisecond
+		cfg.PollInterval = 1 * time.Second
 	}
 	if cfg.MaxGlobal <= 0 {
 		cfg.MaxGlobal = 8
@@ -100,10 +103,9 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 
 func (d *Daemon) Broker() *Broker { return d.broker }
 
-// Run starts the event-driven coordinator loop until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
 	d.logger.Printf("[ensemble-daemon] started (runner=%s, max_global=%d, poll=%s)", d.runner.Name(), d.cfg.MaxGlobal, d.cfg.PollInterval)
-	d.broker.Publish(Event{Type: "daemon.started", Message: "Coordinator daemon started"})
+	d.broker.Publish(Event{Type: "daemon.started", Message: "Host loop started"})
 
 	ticker := time.NewTicker(d.cfg.PollInterval)
 	defer ticker.Stop()
@@ -112,7 +114,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			d.logger.Printf("[ensemble-daemon] draining active workers...")
+			d.logger.Printf("[ensemble-daemon] draining active runs...")
 			d.wg.Wait()
 			return nil
 		case <-ticker.C:
@@ -121,20 +123,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
-// Tick executes one coordinator cycle:
-// 1. Trigger due schedules -> enqueue pending tasks
-// 2. Process unhandled @handoff posts -> spawn bounded follow-up tasks
-// 3. Claim ready pending tasks up to available worker slots and dispatch asynchronously
 func (d *Daemon) Tick(ctx context.Context) {
 	d.processDueSchedules(ctx)
-	d.processHandoffs(ctx)
-	d.dispatchPendingTasks(ctx)
+	d.dispatchPendingRuns(ctx)
 }
 
-// WaitIdle waits for all currently dispatched worker goroutines to complete (useful for tests/CLI one-shot).
-func (d *Daemon) WaitIdle() {
-	d.wg.Wait()
-}
+func (d *Daemon) WaitIdle() { d.wg.Wait() }
 
 func (d *Daemon) processDueSchedules(ctx context.Context) {
 	due, err := d.store.PopDueSchedules(ctx, time.Now().UTC())
@@ -143,139 +137,60 @@ func (d *Daemon) processDueSchedules(ctx context.Context) {
 		return
 	}
 	for _, sc := range due {
-		t, err := d.store.CreateTask(ctx, store.Task{
+		r, err := d.store.CreateRun(ctx, store.Run{
 			ProjectID:   sc.ProjectID,
-			Title:       "[Scheduled] " + sc.Name,
-			Description: sc.Prompt,
-			RoleHint:    sc.RoleHint,
+			Label:       "schedule:" + sc.Name,
+			Goal:        sc.Goal,
 			SandboxMode: sc.SandboxMode,
 			VerifyCmd:   sc.VerifyCmd,
 			Priority:    40,
 			CreatedBy:   "schedule:" + sc.ID,
 		})
 		if err != nil {
-			d.logger.Printf("[schedule] create task failed for %s: %v", sc.ID, err)
 			continue
 		}
 		d.broker.Publish(Event{
 			Type:      "schedule.triggered",
 			ProjectID: sc.ProjectID,
-			RefID:     t.ID,
-			Message:   fmt.Sprintf("Schedule %q queued task %s", sc.Name, t.ID),
+			RefID:     r.ID,
+			Message:   fmt.Sprintf("Schedule %q queued %s", sc.Name, r.ID),
 		})
 	}
 }
 
-func (d *Daemon) processHandoffs(ctx context.Context) {
-	posts, err := d.store.ListUnhandledHandoffs(ctx, 20)
-	if err != nil {
-		return
-	}
-	for _, post := range posts {
-		_ = d.store.MarkPostHandled(ctx, post.Seq)
-		if post.ProjectID == "" {
-			continue
-		}
-		proj, err := d.store.GetProject(ctx, post.ProjectID)
-		if err != nil {
-			continue
-		}
-
-		parentDepth := 0
-		if post.TaskID != "" {
-			if pt, err := d.store.GetTask(ctx, post.TaskID); err == nil {
-				parentDepth = pt.Depth
-			}
-		}
-		nextDepth := parentDepth + 1
-		policy := guard.Policy{
-			HomeDir:        d.store.HomeDir(),
-			ProtectedPaths: proj.ProtectedPaths,
-			MaxDepth:       proj.MaxDepth,
-			MaxBudgetUSD:   proj.MaxBudgetUSD,
-		}
-		if err := policy.CheckDepth(nextDepth); err != nil {
-			_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-				ProjectID:    proj.ID,
-				TaskID:       post.TaskID,
-				FromEnsemble: post.FromEnsemble,
-				Category:     "budget_limit",
-				Title:        fmt.Sprintf("Handoff #%d blocked by max_depth=%d", post.Seq, proj.MaxDepth),
-				Context:      fmt.Sprintf("%v\n\nHandoff body:\n%s", err, post.Body),
-				Options:      []string{"A (Recommended): Stop recursion and review current output", "B: Approve one extra hop manually"},
-				Recommended:  "A",
-			})
-			d.broker.Publish(Event{Type: "escalation.created", ProjectID: proj.ID, Message: err.Error()})
-			continue
-		}
-
-		targetRole := inferRoleFromMentions(post.Mentions)
-		targetProjectID := proj.ID
-		// Support cross-project mention format: @projectName:role
-		for _, m := range post.Mentions {
-			if parts := strings.SplitN(m, ":", 2); len(parts) == 2 {
-				if tp, err := d.store.GetProject(ctx, parts[0]); err == nil {
-					targetProjectID = tp.ID
-					targetRole = normalizeRole(parts[1])
-					break
-				}
-			}
-		}
-
-		nt, err := d.store.CreateTask(ctx, store.Task{
-			ProjectID:    targetProjectID,
-			ParentTaskID: post.TaskID,
-			Depth:        nextDepth,
-			Title:        fmt.Sprintf("Handoff #%d -> @%s", post.Seq, targetRole),
-			Description:  fmt.Sprintf("Triggered by board handoff #%d from %s (evidence: %s):\n\n%s", post.Seq, post.FromEnsemble, post.EvidenceRef, post.Body),
-			RoleHint:     targetRole,
-			Priority:     60,
-			CreatedBy:    post.FromEnsemble,
-		})
-		if err == nil {
-			d.broker.Publish(Event{
-				Type:      "handoff.dispatched",
-				ProjectID: targetProjectID,
-				RefID:     nt.ID,
-				Message:   fmt.Sprintf("Board handoff #%d spawned task %s (@%s)", post.Seq, nt.ID, targetRole),
-			})
-		}
-	}
-}
-
-func (d *Daemon) dispatchPendingTasks(ctx context.Context) {
+func (d *Daemon) dispatchPendingRuns(ctx context.Context) {
 	for {
 		select {
 		case d.sem <- struct{}{}:
 		default:
-			return // global concurrency saturated
+			return
 		}
 
-		workerID := store.NewID("wrk")
-		task, err := d.store.ClaimNextTask(ctx, workerID)
+		workerID := store.NewID("slot")
+		run, err := d.store.ClaimNextRun(ctx, workerID)
 		if err != nil {
 			<-d.sem
 			d.logger.Printf("[claim] error: %v", err)
 			return
 		}
-		if task == nil {
+		if run == nil {
 			<-d.sem
 			return
 		}
 
 		d.wg.Add(1)
-		go func(t store.Task, wid string) {
+		go func(r store.Run) {
 			defer d.wg.Done()
 			defer func() { <-d.sem }()
-			d.executeTask(ctx, t, wid)
-		}(*task, workerID)
+			d.executeRun(ctx, r)
+		}(*run)
 	}
 }
 
-func (d *Daemon) executeTask(ctx context.Context, task store.Task, workerID string) {
-	proj, err := d.store.GetProject(ctx, task.ProjectID)
+func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
+	proj, err := d.store.GetProject(ctx, run.ProjectID)
 	if err != nil {
-		_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskFailed, "", "", "project not found: "+err.Error(), "")
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", "project not found: "+err.Error(), 0, 0)
 		return
 	}
 
@@ -286,298 +201,91 @@ func (d *Daemon) executeTask(ctx context.Context, task store.Task, workerID stri
 		MaxBudgetUSD:   proj.MaxBudgetUSD,
 	}
 
-	// Circuit breaker 1: Budget check before spawning worker.
+	// Hard outer wall 1: budget ceiling.
 	if err := policy.CheckBudget(proj.BudgetUsedUSD); err != nil {
-		_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskBlocked, "", "", err.Error(), "")
-		_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-			ProjectID:    proj.ID,
-			TaskID:       task.ID,
-			FromEnsemble: "coordinator",
-			Category:     "budget_limit",
-			Title:        fmt.Sprintf("Project %s hit budget ceiling ($%.2f)", proj.Name, proj.MaxBudgetUSD),
-			Context:      fmt.Sprintf("Task %s (%s) paused before launch: %v", task.ID, task.Title, err),
-			Options:      []string{"A (Recommended): Pause project & inspect spend", "B: Increase budget and resume task"},
-			Recommended:  "A",
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", err.Error(), 0, 0)
+		_, _ = d.store.CreateApproval(ctx, store.Approval{
+			ProjectID:   proj.ID,
+			RunID:       run.ID,
+			Category:    "budget_limit",
+			Title:       fmt.Sprintf("Budget ceiling reached for %s ($%.2f)", proj.Name, proj.MaxBudgetUSD),
+			Context:     fmt.Sprintf("Run %s paused before launch: %v", run.ID, err),
+			Options:     []string{"A (Recommended): Keep paused and review spend", "B: Increase project max_budget"},
+			Recommended: "A",
 		})
-		d.broker.Publish(Event{Type: "escalation.created", ProjectID: proj.ID, RefID: task.ID, Message: err.Error()})
+		d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: err.Error()})
 		return
 	}
 
-	// Circuit breaker 2: High-risk intent detection on task description before execution.
-	if cat, label, hit := guard.DetectHighRisk(task.Title + "\n" + task.Description); hit && !strings.Contains(task.Description, "[HUMAN DECISION") {
-		_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskBlocked, "", "", "requires human approval: "+label, "")
-		_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-			ProjectID:    proj.ID,
-			TaskID:       task.ID,
-			FromEnsemble: "coordinator",
-			Category:     cat,
-			Title:        fmt.Sprintf("High-risk action detected (%s): %s", label, task.Title),
-			Context:      fmt.Sprintf("Task %s matches high-risk guard %q (%s). Review before execution:\n\n%s", task.ID, label, cat, task.Description),
-			Options:      []string{"A (Recommended): Reject or rewrite safely without external/destructive side effects", "B: Approve execution explicitly"},
-			Recommended:  "A",
-		})
-		d.broker.Publish(Event{Type: "escalation.created", ProjectID: proj.ID, RefID: task.ID, Message: "High-risk task blocked: " + label})
+	// Hard outer wall 2: depth limit.
+	if err := policy.CheckDepth(run.Depth); err != nil {
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", err.Error(), 0, 0)
 		return
 	}
 
-	mode := task.SandboxMode
+	mode := run.SandboxMode
 	if mode == "" {
 		mode = proj.SandboxMode
 	}
-	lease, err := sandbox.Prepare(ctx, d.store.HomeDir(), proj.Path, task.ID, mode)
+	lease, err := sandbox.Prepare(ctx, d.store.HomeDir(), proj.Path, run.ID, mode)
 	if err != nil {
-		_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskFailed, "", "", "sandbox prepare failed: "+err.Error(), "")
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", "sandbox prepare failed: "+err.Error(), 0, 0)
 		return
 	}
 
-	ens, err := d.store.CreateEnsemble(ctx, store.Ensemble{
-		ProjectID:    proj.ID,
-		Depth:        task.Depth,
-		Name:         fmt.Sprintf("%s-%s-%s", proj.Name, task.RoleHint, task.ID[len(task.ID)-4:]),
-		Role:         task.RoleHint,
-		AgentCLI:     proj.DefaultAgent,
-		Model:        proj.DefaultModel,
-		WorktreePath: lease.WorkDir,
-		BranchName:   lease.BranchName,
-		Status:       "running",
-	})
-	if err != nil {
-		_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskFailed, "", "", err.Error(), lease.WorkDir)
-		return
-	}
-
-	_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskRunning, "", "", "", lease.WorkDir)
+	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunRunning, lease.WorkDir, lease.BranchName, "", "", 0, 0)
 	d.broker.Publish(Event{
-		Type:      "task.running",
+		Type:      "run.running",
 		ProjectID: proj.ID,
-		RefID:     task.ID,
-		Message:   fmt.Sprintf("Started %s (%s) via %s in %s", task.Title, task.RoleHint, d.runner.Name(), lease.WorkDir),
+		RefID:     run.ID,
+		Message:   fmt.Sprintf("Started %s (%s) in %s", run.ID, d.runner.Name(), lease.WorkDir),
 	})
 
-	hotMem, _ := d.store.RenderStateMarkdown(ctx, proj.ID)
-	recentPosts, _ := d.store.ListPosts(ctx, proj.ID, "", "", 0, 12)
-	var coldMem string
-	if d.cfg.EnableRecall {
-		coldMem = runner.RecallColdMemory(ctx, task.Title)
-	}
-
+	meter, _ := d.store.GetMeter(ctx, proj.ID, run.ID)
 	resp, runErr := d.runner.Run(ctx, runner.Request{
-		Project:     proj,
-		Task:        task,
-		Ensemble:    ens,
-		WorkDir:     lease.WorkDir,
-		HotMemory:   hotMem,
-		RecentPosts: recentPosts,
-		ColdMemory:  coldMem,
+		HomeDir: d.store.HomeDir(),
+		Project: proj,
+		Run:     run,
+		WorkDir: lease.WorkDir,
+		Meter:   meter,
 	})
-
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
 
 	if runErr != nil {
-		_ = d.store.UpdateEnsembleStatus(ctx, ens.ID, "failed", 1, resp.CostUSD)
-		d.handleFailure(ctx, proj, task, ens.ID, runErr.Error(), lease.WorkDir)
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.Duration.Milliseconds())
+		d.broker.Publish(Event{Type: "run.failed", ProjectID: proj.ID, RefID: run.ID, Message: runErr.Error()})
 		return
 	}
 
-	// Deterministic Verification Gate (runs out-of-band outside worker control).
-	_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskVerifying, resp.Directives.Summary, resp.Directives.EvidenceRef, "", lease.WorkDir)
-	vres := verifier.Run(ctx, lease, policy, task.VerifyCmd)
+	// Hard outer wall 3: out-of-band protected-path check + optional deterministic verify_cmd.
+	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunVerifying, lease.WorkDir, lease.BranchName, resp.Output, "", resp.CostUSD, resp.Duration.Milliseconds())
+	vres := verifier.Run(ctx, lease, policy, run.VerifyCmd)
 	if !vres.Passed {
-		_ = d.store.UpdateEnsembleStatus(ctx, ens.ID, "failed", 1, resp.CostUSD)
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
 		if len(vres.ProtectedViolation) > 0 {
-			_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskBlocked, resp.Directives.Summary, "", vres.Output, lease.WorkDir)
-			_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-				ProjectID:    proj.ID,
-				TaskID:       task.ID,
-				FromEnsemble: ens.ID,
-				Category:     "security_bypass",
-				Title:        fmt.Sprintf("Protected path tampering blocked on %s", task.ID),
-				Context:      vres.Output,
-				Options:      []string{"A (Recommended): Reject and clean worktree", "B: Inspect manually and approve"},
-				Recommended:  "A",
+			_, _ = d.store.CreateApproval(ctx, store.Approval{
+				ProjectID:   proj.ID,
+				RunID:       run.ID,
+				Category:    "protected_path",
+				Title:       fmt.Sprintf("Protected path modified in %s", run.ID),
+				Context:     vres.Output,
+				Options:     []string{"A (Recommended): Reject and discard worktree", "B: Inspect changes manually"},
+				Recommended: "A",
 			})
-			d.broker.Publish(Event{Type: "escalation.created", ProjectID: proj.ID, RefID: task.ID, Message: vres.Output})
-			return
+			d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: vres.Output})
+		} else {
+			d.broker.Publish(Event{Type: "run.failed", ProjectID: proj.ID, RefID: run.ID, Message: "verify failed: " + vres.Output})
 		}
-		d.handleFailure(ctx, proj, task, ens.ID, "verification failed:\n"+vres.Output, lease.WorkDir)
 		return
 	}
 
-	// Apply structured directives from worker output.
-	blockedByEsc := d.applyDirectives(ctx, proj, task, ens, policy, resp.Directives)
-
-	finalTaskStatus := store.TaskDone
-	finalEnsStatus := "done"
-	if blockedByEsc {
-		finalTaskStatus = store.TaskBlocked
-		finalEnsStatus = "blocked"
-	}
-
-	_ = d.store.UpdateEnsembleStatus(ctx, ens.ID, finalEnsStatus, 1, resp.CostUSD)
-	_ = d.store.UpdateTaskState(ctx, task.ID, finalTaskStatus, resp.Directives.Summary, resp.Directives.EvidenceRef, "", lease.WorkDir)
-
-	if len(resp.Directives.Posts) == 0 && strings.TrimSpace(resp.Directives.Summary) != "" {
-		_, _ = d.store.PostMessage(ctx, store.Post{
-			ProjectID:    proj.ID,
-			Channel:      proj.Name,
-			FromEnsemble: ens.ID,
-			Kind:         store.PostFinding,
-			TaskID:       task.ID,
-			EvidenceRef:  resp.Directives.EvidenceRef,
-			Body:         resp.Directives.Summary,
-		})
-	}
-
+	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, resp.Duration.Milliseconds())
 	d.broker.Publish(Event{
-		Type:      "task." + string(finalTaskStatus),
+		Type:      "run.done",
 		ProjectID: proj.ID,
-		RefID:     task.ID,
-		Message:   fmt.Sprintf("Task %s -> %s: %s", task.ID, finalTaskStatus, resp.Directives.Summary),
+		RefID:     run.ID,
+		Message:   fmt.Sprintf("Completed %s in %s", run.ID, resp.Duration.Round(time.Millisecond)),
 	})
-}
-
-func (d *Daemon) handleFailure(ctx context.Context, proj store.Project, task store.Task, ensID, errMsg, workDir string) {
-	if task.Attempts < task.MaxAttempts {
-		_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskPending, "", "", errMsg, workDir)
-		d.broker.Publish(Event{
-			Type:      "task.retrying",
-			ProjectID: proj.ID,
-			RefID:     task.ID,
-			Message:   fmt.Sprintf("Task %s failed attempt %d/%d; requeued", task.ID, task.Attempts, task.MaxAttempts),
-		})
-		return
-	}
-	_ = d.store.UpdateTaskState(ctx, task.ID, store.TaskFailed, "", "", errMsg, workDir)
-	_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-		ProjectID:    proj.ID,
-		TaskID:       task.ID,
-		FromEnsemble: ensID,
-		Category:     "verify_failed",
-		Title:        fmt.Sprintf("Task failed after %d attempts: %s", task.Attempts, task.Title),
-		Context:      errMsg,
-		Options:      []string{"A (Recommended): Inspect worktree and provide guidance to retry", "B: Cancel task"},
-		Recommended:  "A",
-	})
-	d.broker.Publish(Event{
-		Type:      "task.failed",
-		ProjectID: proj.ID,
-		RefID:     task.ID,
-		Message:   fmt.Sprintf("Task %s exhausted retries -> escalated", task.ID),
-	})
-}
-
-func (d *Daemon) applyDirectives(ctx context.Context, proj store.Project, task store.Task, ens store.Ensemble, policy guard.Policy, dir runner.Directives) (hasEscalation bool) {
-	for _, pa := range dir.Posts {
-		kind := store.PostKind(strings.ToLower(strings.TrimSpace(pa.Kind)))
-		if !store.ValidPostKind(kind) {
-			kind = store.PostFinding
-		}
-		ch := pa.Channel
-		if ch == "" {
-			ch = proj.Name
-		}
-		_, _ = d.store.PostMessage(ctx, store.Post{
-			ProjectID:    proj.ID,
-			Channel:      ch,
-			FromEnsemble: ens.ID,
-			Kind:         kind,
-			Mentions:     pa.Mentions,
-			TaskID:       task.ID,
-			EvidenceRef:  pa.EvidenceRef,
-			Body:         pa.Body,
-		})
-	}
-
-	for _, ma := range dir.Memories {
-		if strings.TrimSpace(ma.Content) == "" || strings.TrimSpace(ma.SourceRef) == "" {
-			continue // provenance mandatory
-		}
-		_, _ = d.store.AddMemory(ctx, store.MemoryItem{
-			ProjectID: proj.ID,
-			Category:  store.MemoryCategory(ma.Category),
-			Content:   ma.Content,
-			SourceRef: ma.SourceRef,
-			CreatedBy: ens.ID,
-		})
-	}
-
-	for _, st := range dir.Subtasks {
-		if strings.TrimSpace(st.Title) == "" {
-			continue
-		}
-		nextDepth := task.Depth + 1
-		if err := policy.CheckDepth(nextDepth); err != nil {
-			_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-				ProjectID:    proj.ID,
-				TaskID:       task.ID,
-				FromEnsemble: ens.ID,
-				Category:     "budget_limit",
-				Title:        fmt.Sprintf("Subtask %q blocked by max_depth=%d", st.Title, proj.MaxDepth),
-				Context:      err.Error(),
-				Options:      []string{"A (Recommended): Keep current depth and review", "B: Approve manually"},
-				Recommended:  "A",
-			})
-			hasEscalation = true
-			continue
-		}
-		_, _ = d.store.CreateTask(ctx, store.Task{
-			ProjectID:    proj.ID,
-			ParentTaskID: task.ID,
-			Depth:        nextDepth,
-			Title:        st.Title,
-			Description:  st.Description,
-			RoleHint:     normalizeRole(st.RoleHint),
-			VerifyCmd:    st.VerifyCmd,
-			Priority:     st.Priority,
-			CreatedBy:    ens.ID,
-		})
-	}
-
-	for _, ea := range dir.Escalations {
-		if strings.TrimSpace(ea.Title) == "" {
-			continue
-		}
-		_, _ = d.store.CreateEscalation(ctx, store.Escalation{
-			ProjectID:    proj.ID,
-			TaskID:       task.ID,
-			FromEnsemble: ens.ID,
-			Category:     ea.Category,
-			Title:        ea.Title,
-			Context:      ea.Context,
-			Options:      ea.Options,
-			Recommended:  ea.Recommended,
-		})
-		hasEscalation = true
-	}
-	return hasEscalation
-}
-
-func inferRoleFromMentions(mentions []string) store.Role {
-	for _, m := range mentions {
-		parts := strings.SplitN(m, ":", 2)
-		r := parts[len(parts)-1]
-		if norm := normalizeRole(r); norm != "" {
-			return norm
-		}
-	}
-	return store.RoleEngineer
-}
-
-func normalizeRole(r string) store.Role {
-	switch strings.ToLower(strings.TrimSpace(r)) {
-	case "coordinator":
-		return store.RoleCoordinator
-	case "researcher":
-		return store.RoleResearcher
-	case "engineer":
-		return store.RoleEngineer
-	case "verifier":
-		return store.RoleVerifier
-	case "reviewer":
-		return store.RoleReviewer
-	default:
-		return store.RoleEngineer
-	}
 }
 
 func MarshalEventSSE(ev Event) string {

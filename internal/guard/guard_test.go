@@ -1,8 +1,11 @@
 package guard
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
-func TestPolicyGuards(t *testing.T) {
+func TestPolicyGuardsAndEnvStripping(t *testing.T) {
 	p := Policy{
 		HomeDir:        "/tmp/test-ensemble",
 		ProtectedPaths: []string{"scripts/verify.sh", "infra/"},
@@ -34,24 +37,21 @@ func TestPolicyGuards(t *testing.T) {
 	if len(v) != 4 {
 		t.Fatalf("expected 4 protected path violations, got %d: %v", len(v), v)
 	}
-}
 
-func TestDetectHighRisk(t *testing.T) {
-	cases := []struct {
-		text string
-		want bool
-	}{
-		{"run go test ./... and refactor handler", false},
-		{"git push origin main --force", true},
-		{"rm -rf /var/data/cache", true},
-		{"git reset --hard HEAD~3", true},
-		{"DROP TABLE users;", true},
-		{"kubectl apply -f prod.yaml", true},
+	env := FilterWorkerEnv([]string{
+		"PATH=/usr/bin",
+		"GITHUB_TOKEN=ghp_secret",
+		"AWS_SECRET_ACCESS_KEY=aws_secret",
+		"HOME=/Users/test",
+	}, map[string]string{
+		"ENSEMBLE_HOME":   "/tmp/ens",
+		"ENSEMBLE_RUN_ID": "run_1234",
+	})
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "GITHUB_TOKEN") || strings.Contains(joined, "AWS_SECRET_ACCESS_KEY") {
+		t.Fatalf("sensitive tokens were not stripped:\n%s", joined)
 	}
-	for _, tc := range cases {
-		_, _, hit := DetectHighRisk(tc.text)
-		if hit != tc.want {
-			t.Errorf("DetectHighRisk(%q) = %v, want %v", tc.text, hit, tc.want)
-		}
+	if !strings.Contains(joined, "ENSEMBLE_RUN_ID=run_1234") || !strings.Contains(joined, "PATH=/usr/bin") {
+		t.Fatalf("missing expected worker env:\n%s", joined)
 	}
 }

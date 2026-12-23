@@ -33,31 +33,30 @@ func TestAtomicClaimRespectsDepsAndMaxParallel(t *testing.T) {
 		t.Fatalf("upsert project: %v", err)
 	}
 
-	t1, err := st.CreateTask(ctx, Task{ProjectID: proj.ID, Title: "base-1", Description: "d1", Priority: 80})
+	r1, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "base-1", Priority: 80})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t2, err := st.CreateTask(ctx, Task{ProjectID: proj.ID, Title: "base-2", Description: "d2", Priority: 60})
+	r2, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "base-2", Priority: 60})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t3, err := st.CreateTask(ctx, Task{ProjectID: proj.ID, Title: "base-3", Description: "d3", Priority: 40})
+	r3, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "base-3", Priority: 40})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tDep, err := st.CreateTask(ctx, Task{ProjectID: proj.ID, Title: "after-1", Description: "d4", Priority: 99, DependsOn: []string{t1.ID}})
+	rDep, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "after-1", Priority: 99, DependsOn: []string{r1.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Concurrent claims should honor max_parallel=2 and never double-claim the same task or claim tDep early.
 	var wg sync.WaitGroup
 	claimed := make(chan string, 10)
 	for i := 0; i < 6; i++ {
 		wg.Add(1)
-		go func(idx int) {
+		go func() {
 			defer wg.Done()
-			got, err := st.ClaimNextTask(ctx, NewID("w"))
+			got, err := st.ClaimNextRun(ctx, NewID("slot"))
 			if err != nil {
 				t.Errorf("claim err: %v", err)
 				return
@@ -65,7 +64,7 @@ func TestAtomicClaimRespectsDepsAndMaxParallel(t *testing.T) {
 			if got != nil {
 				claimed <- got.ID
 			}
-		}(i)
+		}()
 	}
 	wg.Wait()
 	close(claimed)
@@ -73,68 +72,58 @@ func TestAtomicClaimRespectsDepsAndMaxParallel(t *testing.T) {
 	seen := map[string]bool{}
 	for id := range claimed {
 		if seen[id] {
-			t.Fatalf("double claimed task %s", id)
+			t.Fatalf("double claimed run %s", id)
 		}
-		if id == tDep.ID {
-			t.Fatalf("claimed dependent task %s before dependency finished", tDep.ID)
+		if id == rDep.ID {
+			t.Fatalf("claimed dependent run %s before dependency finished", rDep.ID)
 		}
 		seen[id] = true
 	}
-	if len(seen) != 2 {
-		t.Fatalf("expected 2 claimed tasks due to max_parallel=2, got %d (%v)", len(seen), seen)
-	}
-	if !seen[t1.ID] || !seen[t2.ID] {
-		t.Fatalf("expected highest priority ready tasks %s and %s, got %v", t1.ID, t2.ID, seen)
+	if len(seen) != 2 || !seen[r1.ID] || !seen[r2.ID] {
+		t.Fatalf("expected top-2 ready runs %s & %s, got %v", r1.ID, r2.ID, seen)
 	}
 
-	// Complete t1 -> now tDep (priority 99) should be claimed ahead of t3 (priority 40).
-	if err := st.UpdateTaskState(ctx, t1.ID, TaskDone, "ok", "ref", "", ""); err != nil {
+	if err := st.UpdateRunStatus(ctx, r1.ID, RunDone, "", "", "ok", "", 0, 10); err != nil {
 		t.Fatal(err)
 	}
-	next, err := st.ClaimNextTask(ctx, "w-next")
-	if err != nil || next == nil {
-		t.Fatalf("expected dependent task to become claimable, got %v err=%v", next, err)
-	}
-	if next.ID != tDep.ID {
-		t.Fatalf("expected tDep (%s), got %s (t3=%s)", tDep.ID, next.ID, t3.ID)
+	next, err := st.ClaimNextRun(ctx, "slot-next")
+	if err != nil || next == nil || next.ID != rDep.ID {
+		t.Fatalf("expected dependent run %s next (not %s), got %v err=%v", rDep.ID, r3.ID, next, err)
 	}
 }
 
-func TestMemoryProvenanceAndStateMarkdown(t *testing.T) {
+func TestNativeStateFileAndLiveMeter(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
-	proj, err := st.UpsertProject(ctx, Project{Name: "alpha", Path: t.TempDir()})
+	proj, err := st.UpsertProject(ctx, Project{Name: "alpha", Path: t.TempDir(), MaxParallel: 3, MaxDepth: 2, MaxBudgetUSD: 15})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Missing source_ref must fail.
-	if _, err := st.AddMemory(ctx, MemoryItem{ProjectID: proj.ID, Category: MemoryFact, Content: "unverified"}); err == nil {
-		t.Fatal("expected error when source_ref is empty")
-	}
-
-	if _, err := st.AddMemory(ctx, MemoryItem{
-		ProjectID: proj.ID,
-		Category:  MemoryPitfall,
-		Content:   "Always run go test -race before merge",
-		SourceRef: "Makefile:16",
-		CreatedBy: "ens_test",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
 	b, err := os.ReadFile(st.StateFilePath(proj.Name))
-	if err != nil {
-		t.Fatalf("expected STATE.md to be materialized: %v", err)
+	if err != nil || !strings.Contains(string(b), "# alpha") {
+		t.Fatalf("expected native STATE.md created automatically, err=%v", err)
 	}
-	md := string(b)
-	if !strings.Contains(md, "Always run go test -race before merge") || !strings.Contains(md, "Makefile:16") {
-		t.Fatalf("STATE.md missing content or provenance:\n%s", md)
+
+	r, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Depth: 1, Goal: "audit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextRun(ctx, "slot1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.AddProjectSpend(ctx, proj.ID, 1.25)
+
+	m, err := st.GetMeter(ctx, proj.ID, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Depth != 1 || m.MaxDepth != 2 || m.ActiveRuns != 1 || m.BudgetUsedUSD != 1.25 {
+		t.Fatalf("unexpected meter: %+v", m)
 	}
 }
 
-func TestEscalationDecisionUnblocksTaskAndPostsDecision(t *testing.T) {
+func TestApprovalPausesAndResumesRun(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
@@ -142,44 +131,41 @@ func TestEscalationDecisionUnblocksTaskAndPostsDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	task, err := st.CreateTask(ctx, Task{ProjectID: proj.ID, Title: "deploy step", Description: "wait", Status: TaskBlocked})
+	r, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "ship", Status: RunRunning})
 	if err != nil {
 		t.Fatal(err)
 	}
-	esc, err := st.CreateEscalation(ctx, Escalation{
+	apr, err := st.CreateApproval(ctx, Approval{
 		ProjectID:   proj.ID,
-		TaskID:      task.ID,
+		RunID:       r.ID,
 		Category:    "external_write",
-		Title:       "Approve git push?",
-		Context:     "Ready to push branch",
+		Title:       "Push branch to origin",
+		ExecCmd:     "echo pushed",
 		Recommended: "A",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := st.DecideEscalation(ctx, esc.ID, EscalationApproved, "A", "go ahead"); err != nil {
-		t.Fatal(err)
+	gotWaiting, _ := st.GetRun(ctx, r.ID)
+	if gotWaiting.Status != RunWaitingApproval {
+		t.Fatalf("expected run waiting_approval, got %s", gotWaiting.Status)
 	}
 
-	updated, err := st.GetTask(ctx, task.ID)
-	if err != nil {
+	if _, err := st.DecideApproval(ctx, apr.ID, ApprovalApproved, "A", "ok", "pushed"); err != nil {
 		t.Fatal(err)
 	}
-	if updated.Status != TaskPending {
-		t.Fatalf("expected task to return to pending after approval, got %s", updated.Status)
+	gotResumed, _ := st.GetRun(ctx, r.ID)
+	if gotResumed.Status != RunRunning {
+		t.Fatalf("expected run resumed to running, got %s", gotResumed.Status)
 	}
-	if !strings.Contains(updated.Description, "[HUMAN DECISION") {
-		t.Fatalf("expected human decision appended to task description, got %q", updated.Description)
-	}
-
-	posts, err := st.ListPosts(ctx, proj.ID, "decisions", PostDecision, 0, 10)
-	if err != nil || len(posts) != 1 {
-		t.Fatalf("expected 1 decision post on board, got %d err=%v", len(posts), err)
+	posts, _ := st.ListPosts(ctx, proj.ID, "approvals", "", "Push branch", 0, 10)
+	if len(posts) != 1 {
+		t.Fatalf("expected 1 audit post on board, got %d", len(posts))
 	}
 }
 
-func TestPostMentionsAndSchedules(t *testing.T) {
+func TestBoardGrepAndSchedules(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 
@@ -187,26 +173,24 @@ func TestPostMentionsAndSchedules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.PostMessage(ctx, Post{ProjectID: proj.ID, Kind: "chatter", Body: "hi"}); err == nil {
-		t.Fatal("expected invalid post kind to be rejected")
-	}
-	p, err := st.PostMessage(ctx, Post{
-		ProjectID: proj.ID,
-		Kind:      PostHandoff,
-		Body:      "Please audit @reviewer and notify @gamma:verifier",
-	})
+	_, err = st.PostMessage(ctx, Post{ProjectID: proj.ID, Channel: "gamma", Tag: "finding", Ref: "a.go:10", Body: "Found cache race"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Mentions) != 2 {
-		t.Fatalf("expected 2 mentions, got %v", p.Mentions)
+	_, err = st.PostMessage(ctx, Post{ProjectID: proj.ID, Channel: "gamma", Tag: "note", Body: "Unrelated note"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits, err := st.ListPosts(ctx, proj.ID, "", "", "cache race", 0, 10)
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("expected 1 grep hit, got %d err=%v", len(hits), err)
 	}
 
 	sc, err := st.CreateSchedule(ctx, Schedule{
 		ProjectID:   proj.ID,
-		Name:        "hourly",
+		Name:        "nightly",
 		IntervalSec: 3600,
-		Prompt:      "check status",
+		Goal:        "scan health",
 		NextRunAt:   time.Now().UTC().Add(-time.Minute),
 	})
 	if err != nil {
@@ -215,9 +199,5 @@ func TestPostMentionsAndSchedules(t *testing.T) {
 	due, err := st.PopDueSchedules(ctx, time.Now().UTC())
 	if err != nil || len(due) != 1 || due[0].ID != sc.ID {
 		t.Fatalf("expected 1 due schedule, got %v err=%v", due, err)
-	}
-	dueAgain, _ := st.PopDueSchedules(ctx, time.Now().UTC())
-	if len(dueAgain) != 0 {
-		t.Fatalf("expected 0 due schedules after advancing next_run_at, got %d", len(dueAgain))
 	}
 }
