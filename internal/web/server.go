@@ -56,11 +56,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/overview", s.handleOverview)
 	s.mux.HandleFunc("/api/projects", s.handleProjects)
 	s.mux.HandleFunc("/api/runs", s.handleRuns)
+	s.mux.HandleFunc("/api/runs/", s.handleRunAction)
 	s.mux.HandleFunc("/api/board", s.handleBoard)
 	s.mux.HandleFunc("/api/approvals", s.handleApprovals)
 	s.mux.HandleFunc("/api/approvals/", s.handleApprovalDecide)
 	s.mux.HandleFunc("/api/state", s.handleStateFile)
 	s.mux.HandleFunc("/api/schedules", s.handleSchedules)
+	s.mux.HandleFunc("/api/schedules/", s.handleScheduleAction)
 	s.mux.HandleFunc("/api/events", s.handleSSE)
 }
 
@@ -92,9 +94,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projects, _ := s.store.ListProjects(ctx)
-	runs, _ := s.store.ListRuns(ctx, "", "", 60)
-	approvals, _ := s.store.ListApprovals(ctx, "", 40)
-	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 50)
+	runs, _ := s.store.ListRuns(ctx, "", "", 100)
+	approvals, _ := s.store.ListApprovals(ctx, "", 50)
+	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 80)
 	schedules, _ := s.store.ListSchedules(ctx)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -165,6 +167,46 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/runs/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	id, action := parts[0], parts[1]
+	switch action {
+	case "steer":
+		var req struct {
+			Message string `json:"message"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		out, err := s.store.SteerRun(r.Context(), id, req.Message)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.publish("run.created", out.ProjectID, out.ID, "Steered "+out.ID)
+		writeJSON(w, http.StatusOK, out)
+	case "cancel":
+		if err := s.store.UpdateRunStatus(r.Context(), id, store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.publish("run.failed", "", id, "Cancelled "+id)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+	default:
+		http.NotFound(w, r)
 	}
 }
 
@@ -261,27 +303,56 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStateFile(w http.ResponseWriter, r *http.Request) {
-	projParam := r.URL.Query().Get("project")
-	if projParam == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "project query parameter required"})
-		return
+	switch r.Method {
+	case http.MethodGet:
+		projParam := r.URL.Query().Get("project")
+		if projParam == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "project query parameter required"})
+			return
+		}
+		proj, err := s.store.GetProject(r.Context(), projParam)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		path, err := s.store.EnsureStateFile(proj)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		b, _ := os.ReadFile(path)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"project": proj.Name,
+			"path":    path,
+			"content": string(b),
+		})
+	case http.MethodPut:
+		var req struct {
+			Project string `json:"project"`
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		proj, err := s.store.GetProject(r.Context(), req.Project)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		path, err := s.store.EnsureStateFile(proj)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := os.WriteFile(path, []byte(req.Content), 0o644); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"path": path, "status": "saved"})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
-	proj, err := s.store.GetProject(r.Context(), projParam)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	path, err := s.store.EnsureStateFile(proj)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	b, _ := os.ReadFile(path)
-	writeJSON(w, http.StatusOK, map[string]string{
-		"project": proj.Name,
-		"path":    path,
-		"content": string(b),
-	})
 }
 
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
@@ -311,6 +382,51 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleScheduleAction(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/schedules/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 {
+		http.NotFound(w, r)
+		return
+	}
+	id, action := parts[0], parts[1]
+	sc, err := s.store.GetSchedule(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	switch action {
+	case "run":
+		out, err := s.store.CreateRun(r.Context(), store.Run{
+			ProjectID:   sc.ProjectID,
+			Label:       "manual:" + sc.Name,
+			Goal:        sc.Goal,
+			SandboxMode: sc.SandboxMode,
+			VerifyCmd:   sc.VerifyCmd,
+			Priority:    60,
+			CreatedBy:   "schedule:" + sc.ID,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.publish("run.created", out.ProjectID, out.ID, "Triggered schedule "+sc.Name)
+		writeJSON(w, http.StatusCreated, out)
+	case "toggle":
+		if err := s.store.SetScheduleEnabled(r.Context(), id, !sc.Enabled); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"enabled": !sc.Enabled})
+	default:
+		http.NotFound(w, r)
 	}
 }
 

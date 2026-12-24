@@ -35,11 +35,11 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "AGENT ENSEMBLE") {
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "Agent Ensemble") {
 		t.Fatalf("unexpected index response: code=%d", resp.StatusCode)
 	}
 
-	// 2. Register project via API & inspect native STATE.md.
+	// 2. Register project via API & inspect + update native STATE.md.
 	workDir := t.TempDir()
 	resp2, err := http.Post(ts.URL+"/api/projects", "application/json",
 		bytes.NewBufferString(`{"name":"webdemo","path":"`+workDir+`","sandbox_mode":"readonly"}`))
@@ -50,6 +50,15 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	_ = json.NewDecoder(resp2.Body).Decode(&proj)
 	resp2.Body.Close()
 
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/state",
+		bytes.NewBufferString(`{"project":"webdemo","content":"# webdemo\nupdated inline\n"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != 200 {
+		t.Fatalf("put state failed: %v", err)
+	}
+	putResp.Body.Close()
+
 	respState, err := http.Get(ts.URL + "/api/state?project=webdemo")
 	if err != nil || respState.StatusCode != 200 {
 		t.Fatalf("state endpoint failed: %v", err)
@@ -57,8 +66,24 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	var stateResp map[string]string
 	_ = json.NewDecoder(respState.Body).Decode(&stateResp)
 	respState.Body.Close()
-	if !strings.Contains(stateResp["content"], "# webdemo") {
+	if !strings.Contains(stateResp["content"], "updated inline") {
 		t.Fatalf("unexpected STATE.md content: %+v", stateResp)
+	}
+
+	// 2b. Create and steer a run via API.
+	run, err := st.CreateRun(context.Background(), store.Run{ProjectID: proj.ID, Goal: "initial", Status: store.RunDone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steerResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/steer", "application/json",
+		bytes.NewBufferString(`{"message":"follow up steer"}`))
+	if err != nil || steerResp.StatusCode != 200 {
+		t.Fatalf("steer run failed: resp=%v err=%v", steerResp, err)
+	}
+	steerResp.Body.Close()
+	steered, _ := st.GetRun(context.Background(), run.ID)
+	if steered.Status != store.RunPending || steered.Priority != 90 || steered.Goal != "follow up steer" {
+		t.Fatalf("unexpected steered run: %+v", steered)
 	}
 
 	// 3. Create approval with host ExecCmd and approve via API -> host executes command out-of-band!

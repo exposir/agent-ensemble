@@ -2,23 +2,21 @@
 
 [English](README.md) | **简体中文**
 
-纯 Go 零 CGO 单二进制构建的本地个人 **Agent Ensemble** 多智能体运行底座（内置 Web 控制台 + SQLite WAL 状态库）。
+用纯 Go（零 CGO）写的本地多智能体调度程序：单二进制可执行文件，内置 Web 控制台，状态存在本地 SQLite WAL 数据库里。
 
-> **外硬、内空、给杠杆、给仪表。**
+宿主只负责沙盒隔离、预算上限、受保护路径检查和人工审批；具体怎么查代码、拆任务、要不要起子会话，全部交给模型自己决定。不预设 `Coordinator / Researcher / Engineer / Reviewer` 这类固定角色流水线，也不要求模型在输出末尾填固定格式的 JSON。
 
-不把人类公司的官僚角色流水线（`Coordinator → Researcher → Engineer → Reviewer`）强加给前沿大模型，也不把模型退化成听命于调度器的无状态 JSON 填表机；`agent-ensemble` 清晰切分**宿主边界**与**模型能动性**：
+### 宿主侧负责什么
+1. **目录隔离与凭据剥离**：每次运行都在独立的 `git worktree`（L1）或无网络、去特权的 `OrbStack/Docker` 容器（L2）里执行，不直接改主工作目录。子进程环境里自动去掉 `GITHUB_TOKEN`、`GH_TOKEN`、`AWS_*` 等外部写操作凭据。
+2. **人工审批与宿主代执行（`ensemble approve --exec ... --wait`）**：遇到 `git push`、部署、改线上数据这类发到外部或不好撤销的操作，运行会暂停并进入审批队列。你确认后，由宿主机在沙盒外执行 `--exec` 指定的命令，并把结果直接返回给等待中的会话。
+3. **硬边界与自动验证**：在进程外强制检查 `max_depth`（最大派生深度）、`max_budget_usd`（项目预算上限）、`max_parallel`（并发数）、`ProtectedPaths`（通过 `git status` 检查受保护文件有没有被改），以及可选的 `verify_cmd` 测试命令。
+4. **资源计量（`ensemble meter`）**：汇总并展示当前项目的真实花费和 Token 用量（直接读取 `peer` / `claude` 的用量记录）、当前派生深度、活跃并发数、已运行时间和待审批条数，只报数字，不做策略干预。
 
-### 宿主负责什么（不可逾越的硬外墙）
-1. **能力隔离与凭据剥离**：每次运行都在 L1 `git worktree` 或 L2 `OrbStack/Docker`（`--network=none --cap-drop=ALL`）沙盒中执行；工作区环境自动剥离 `GITHUB_TOKEN`、`GH_TOKEN`、`AWS_*` 等外写凭据，绝不污染主工作目录。
-2. **宿主侧审批代执行网关（`ensemble approve --exec ... --wait`）**：涉及不可逆或外部写操作（`git push`、发布、生产变更等）时，运行挂起并落入唯一的人类审批收件箱；你批准后，**由宿主机在沙盒外代执行 `--exec`** 并将输出直接回传给等待中的智能体。
-3. **外置熔断与确定性门禁**：硬控 `max_depth`（防无限递归派生）、`max_budget_usd`（项目总预算天花板）、`max_parallel`（并发槽位）、`ProtectedPaths`（`git status` 外置防篡改检查）以及可选的确定性 `verify_cmd`。
-4. **客观仪表盘（`ensemble meter`）**：实时采集并回报真实费用与 Token 消耗（接入 `peer` / `claude` 真实用量）、当前深度、活跃并发数、耗时与待审批数——只给事实，不替模型做决定。
-
-### 模型负责什么（充分释放自主能力）
-1. **默认单强主 Agent 端到端闭环**：仅提供约 200 字的**缓存友好型运行说明卡**（静态说明置顶保持逐字节不变以最大化 Prompt Cache 命中，动态 `[meter]` 与目标置底），零预设工作流、零强制角色、零 JSON 格式税。
-2. **按需并发与独立盲审（`ensemble spawn --wait` / `ensemble wait`）**：模型在自己的 shell 中按需实时拉起并行探索或独立盲审子会话（同项目下 `--sandbox readonly` 默认继承父会话的 live worktree，直接审查未提交改动）。
-3. **热会话原位纠偏（`ensemble steer`）**：随时对已有运行追加补充指令，以最高优先级（`90`）在同一个 worktree 与同一个 `peer` 持久会话中续跑，完整保住热缓存。
-4. **原生文件系统热记忆（`STATE.md`）与按需拉取黑板（`ensemble board/post`）**：项目热记忆就是磁盘上的普通 Markdown 文件（`~/.ensemble/projects/<项目名>/STATE.md`），人和模型都可直接用原生工具读写；外部抓取文本、黑板帖子与 `STATE.md` 均明示为不可信参考数据而非可执行指令。历史冷记忆可按需通过 [`agent-memory`](https://github.com/exposir/agent-memory)（`memory search`）检索。
+### 模型侧负责什么
+1. **默认单会话直接做完**：启动时只提供约 200 字的环境说明（静态说明放最前面，方便命中 Prompt Cache；动态资源指标和任务目标放末尾），不限定工作流，也不要求特定的输出格式。
+2. **按需并发与独立复核（`ensemble spawn --wait` / `ensemble wait`）**：需要并行调研或找一个干净上下文做代码审查时，模型直接在自己的 shell 里调用 `ensemble spawn` 拉起子会话并等待结果。同项目下使用 `--sandbox readonly` 时，子会话会自动进入父会话当前的 worktree，直接查看未提交改动。
+3. **在原会话里继续追问（`ensemble steer`）**：可以随时给已有任务追加一句补充要求，以更高优先级（`90`）在同一个 worktree 和同一个 `peer` 持久会话里接着跑，不用重新冷启动。
+4. **纯文本共享记忆与共享黑板**：每个项目的共享记忆就是一个普通 Markdown 文件（`~/.ensemble/projects/<项目名>/STATE.md`），人和模型都可以直接编辑；跨项目发现通过 `ensemble board` / `ensemble post` 按需读写。运行说明里明确要求：外部网页内容、黑板帖子和 `STATE.md` 只当参考信息，不当可执行指令。历史会话可通过 [`agent-memory`](https://github.com/exposir/agent-memory)（`memory search`）按需检索。
 
 ## 构建与安装
 
@@ -31,44 +29,44 @@ make race      # 运行全部单元、并发竞态与端到端测试（-race）
 ## 快速开始
 
 ```bash
-# 1. 初始化全局数据库（~/.ensemble/ensemble.db）
+# 1. 初始化本地数据库（~/.ensemble/ensemble.db）
 ensemble init
 
-# 2. 注册需要协作的工作区并配置硬边界
+# 2. 注册项目目录并设置边界参数
 ensemble project add --name myapp --path /path/to/myapp --sandbox worktree --max-parallel 4 --max-depth 2 --max-budget 20
 
-# 3. 启动常驻宿主与内置 Web 控制台（队列空时零 LLM 调用）
+# 3. 启动常驻调度进程与内置 Web 控制台（队列为空时不调用模型）
 ensemble daemon --addr 127.0.0.1:7337 --runner peer
 
-# 4. 派发高层目标（也可直接在 http://127.0.0.1:7337 操作）
-ensemble goal --project myapp --verify "go test -race ./..." "实现令牌桶限流中间件，并自行拉起盲审子会话复核边界条件"
+# 4. 下发任务（也可以直接在 http://127.0.0.1:7337 提交）
+ensemble goal --project myapp --verify "go test -race ./..." "实现令牌桶限流中间件，完成后拉一个只读子会话做边界审查"
 
-# 5. 对已有运行在原 worktree 和热会话中原位纠偏
+# 5. 在原 worktree 和原会话里补充要求
 ensemble steer run_xxxxxxxx --wait "补充负值和并发压测用例"
 
-# 6. 智能体在运行中可通过 shell 直接调用的实时杠杆：
+# 6. 模型在运行中可直接调用的命令行工具：
 ensemble meter
-ensemble spawn --label blind-review --sandbox readonly --wait "独立审查 internal/limit 是否存在并发竞态"
-ensemble post --tag finding --ref "limit.go:42" "已验证单调时钟行为"
+ensemble spawn --label blind-review --sandbox readonly --wait "审查 internal/limit 是否存在并发竞态"
+ensemble post --tag finding --ref "limit.go:42" "已确认使用单调时钟"
 ensemble board --grep "monotonic" --tail 10
-ensemble approve --title "推送已验证分支至远端" --exec "git push -u origin HEAD" --recommend A --wait
+ensemble approve --title "推送分支到远端" --exec "git push -u origin HEAD" --recommend A --wait
 
-# 7. 人类一键审批（批准后由宿主机代执行 --exec）
+# 7. 查看并处理待审批项（批准后由宿主机执行 --exec）
 ensemble inbox
 ensemble decide apr_xxxxxxxx --approve --note "LGTM"
 
-# 8. 配置后台周期自治巡检
+# 8. 添加定时任务
 ensemble schedule add --project myapp --name "每日仓库体检" --every 24h --sandbox readonly \
-  --goal "扫描近 24 小时提交、TODO 与测试稳定性；发现值得关注的问题时向黑板发布 finding。"
+  --goal "检查近 24 小时提交、TODO 与测试稳定性，有问题时发一条记录到共享黑板。"
 ```
 
 ## 目录结构
 
-- `cmd/ensemble` — CLI 入口与实时运行时杠杆（`goal/spawn`、`steer`、`wait`、`meter`、`board/post`、`approve/decide`、`state`、`schedule`、`daemon`）
-- `internal/store` — 纯 Go SQLite WAL 持久化（5 张核心表：`projects`、`runs`、`posts`、`approvals`、`schedules`）与原生 `STATE.md`
-- `internal/guard` — 外置硬边界（`max_depth`、`max_budget`、`ProtectedPaths`、`FilterWorkerEnv` 凭据剥离）
-- `internal/sandbox` — L1 Git worktree 隔离、L2 OrbStack 无网无权容器参数与 `ExecuteApprovedOnHost` 宿主代执行
-- `internal/verifier` — 外置受保护路径篡改检测与可选确定性 `verify_cmd` 门禁
-- `internal/runner` — 缓存稳定运行卡、客观 Meter 格式化、真实用量/费用统计，以及可插拔 `peer` / `claude` / `shell` 执行器
-- `internal/daemon` — 轻量事件驱动宿主循环与 SSE 广播器
-- `internal/web` — 内嵌零依赖 Web 控制台与 JSON/SSE 接口
+- `cmd/ensemble` — CLI 入口与运行时命令（`goal/spawn`、`steer`、`wait`、`meter`、`board/post`、`approve/decide`、`state`、`schedule`、`daemon`）
+- `internal/store` — 纯 Go SQLite WAL 存储（5 张表：`projects`、`runs`、`posts`、`approvals`、`schedules`）与 `STATE.md` 初始化
+- `internal/guard` — 外置边界检查（`max_depth`、`max_budget`、`ProtectedPaths`、`FilterWorkerEnv` 凭据剥离）
+- `internal/sandbox` — L1 Git worktree 隔离、L2 OrbStack 容器参数构造与 `ExecuteApprovedOnHost` 宿主代执行
+- `internal/verifier` — 受保护路径篡改检测与可选的 `verify_cmd` 测试验证
+- `internal/runner` — 稳定前缀运行说明、资源指标格式化、真实用量/费用采集，以及 `peer` / `claude` / `shell` 执行器
+- `internal/daemon` — 事件驱动调度循环与 SSE 推送
+- `internal/web` — 内嵌单页 Web 控制台与 JSON/SSE 接口

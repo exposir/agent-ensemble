@@ -1,117 +1,281 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent Ensemble — Control Plane &amp; Approval Gateway</title>
+<title>Agent Ensemble — Workspace</title>
 <style>
-:root{--bg:#12110f;--panel:#1b1916;--panel2:#23201c;--line:#322e27;--ink:#efe8d8;--mute:#9a917e;--accent:#d95b3c;--teal:#3d9984;--amber:#dfa13a;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--sans:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+:root{
+  --bg-side:#141517;
+  --bg-main:#1a1b1e;
+  --bg-right:#16171a;
+  --bg-elev:#202226;
+  --bg-hover:#24272c;
+  --bg-active:#2a2d34;
+  --bg-bubble:#272930;
+  --line:#26282e;
+  --line-strong:#343740;
+  --ink:#eceef2;
+  --ink-2:#b8bcc6;
+  --mute:#7c818d;
+  --green:#34a86e;
+  --green-bg:rgba(52,168,110,.12);
+  --green-line:rgba(52,168,110,.35);
+  --blue:#5894f5;
+  --amber:#d89c3c;
+  --amber-bg:rgba(216,156,60,.12);
+  --amber-line:rgba(216,156,60,.35);
+  --red:#e05a4f;
+  --red-bg:rgba(224,90,79,.12);
+  --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.55}
-header{position:sticky;top:0;z-index:10;background:rgba(18,17,15,.94);backdrop-filter:blur(8px);border-bottom:1px solid var(--line);padding:12px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px}
-.brand{font-weight:700;letter-spacing:.03em;display:flex;align-items:center;gap:10px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--teal);display:inline-block}
-.dot.offline{background:var(--accent)}
-.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;padding:18px 24px 0}
-.stat{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px 14px}
-.stat strong{display:block;font-size:22px;font-family:var(--mono)}
-.stat span{font-size:11.5px;color:var(--mute);text-transform:uppercase;letter-spacing:.06em}
-.stat.alert strong{color:var(--accent)}
-main{display:grid;grid-template-columns:1.15fr .85fr;gap:18px;padding:18px 24px 36px}
-section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;margin-bottom:18px}
-h2{margin:0 0 12px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--mute);display:flex;justify-content:space-between;align-items:center}
-.card{background:var(--panel2);border:1px solid var(--line);border-left:3px solid var(--line);border-radius:4px;padding:12px 14px;margin-bottom:10px}
-.card.pending,.card.failed{border-left-color:var(--accent)}
-.card.running,.card.waiting_approval,.card.verifying{border-left-color:var(--amber)}
-.card.done,.card.approved{border-left-color:var(--teal)}
-.meta{font-family:var(--mono);font-size:11.5px;color:var(--mute);display:flex;flex-wrap:wrap;gap:10px;margin-bottom:4px}
-.badge{padding:1px 6px;border-radius:3px;font-family:var(--mono);font-size:11px;background:rgba(255,255,255,.07)}
-.badge.pending,.badge.failed{color:var(--accent)}.badge.running,.badge.waiting_approval{color:var(--amber)}.badge.done,.badge.approved{color:var(--teal)}
-.title{font-weight:600;margin:2px 0 6px}
-.body{color:#d5cdbc;white-space:pre-wrap;word-break:break-word;font-size:13px}
-pre.cmd{background:#0e0d0b;border:1px solid var(--line);border-radius:4px;padding:8px 10px;font-family:var(--mono);font-size:12px;overflow-x:auto;margin:8px 0 0;color:#e8c584}
-.actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
-button{font:inherit;font-size:12.5px;padding:6px 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
-button:hover{border-color:var(--ink)}
-button.primary{background:var(--teal);border-color:var(--teal);color:#0f1714;font-weight:600}
-button.danger{background:transparent;border-color:var(--accent);color:var(--accent)}
-form{display:grid;gap:8px;margin-bottom:12px}
-input,select,textarea{width:100%;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:7px 9px;font:inherit;font-size:13px}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-.empty{color:var(--mute);font-size:13px;padding:8px 0}
-@media(max-width:960px){.stats{grid-template-columns:repeat(3,1fr)}main{grid-template-columns:1fr}}
+html,body{height:100%;margin:0;background:var(--bg-main);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.6;-webkit-font-smoothing:antialiased}
+button,input,select,textarea{font:inherit;color:inherit}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-thumb{background:#2d3038;border-radius:3px}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ===== 3-Pane Shell ===== */
+.shell{display:grid;grid-template-columns:256px minmax(0,1fr) 348px;height:100vh;overflow:hidden}
+.shell.right-collapsed{grid-template-columns:256px minmax(0,1fr) 0}
+.shell.right-collapsed .right{display:none}
+
+/* ===== Left Sidebar ===== */
+.left{background:var(--bg-side);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.left-top{height:46px;padding:0 12px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line);flex:none}
+.brand-dot{width:8px;height:8px;border-radius:50%;background:var(--green);flex:none}
+.brand-dot.off{background:var(--red)}
+.brand-name{font-weight:600;font-size:13.5px;letter-spacing:.01em;margin-right:auto;white-space:nowrap}
+.icon-btn{width:28px;height:28px;border-radius:6px;border:none;background:transparent;color:var(--ink-2);cursor:pointer;display:grid;place-items:center;font-size:15px}
+.icon-btn:hover{background:var(--bg-hover);color:var(--ink)}
+.search-wrap{padding:10px 10px 6px;flex:none}
+.search-input{width:100%;background:var(--bg-elev);border:1px solid var(--line);border-radius:7px;padding:6px 10px;font-size:12.5px;color:var(--ink);outline:none}
+.search-input:focus{border-color:var(--line-strong)}
+.search-input::placeholder{color:var(--mute)}
+.left-scroll{flex:1;overflow-y:auto;padding:4px 8px 12px}
+.sec-label{font-size:11.5px;color:var(--mute);padding:10px 8px 4px;display:flex;justify-content:space-between;align-items:center}
+.ws-group{margin-bottom:4px}
+.ws-head{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;color:var(--ink-2);font-size:13px;font-weight:500;user-select:none}
+.ws-head:hover{background:var(--bg-hover);color:var(--ink)}
+.ws-badge{width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font-size:11px;font-weight:700;color:#fff;flex:none}
+.ws-chev{margin-left:auto;color:var(--mute);font-size:11px}
+.run-row{display:flex;align-items:center;gap:8px;padding:6px 8px 6px 14px;border-radius:7px;cursor:pointer;font-size:13px;color:var(--ink-2);margin:1px 0;transition:background .12s}
+.run-row:hover{background:var(--bg-hover);color:var(--ink)}
+.run-row.is-active{background:var(--bg-active);color:var(--ink)}
+.run-row.is-child{padding-left:28px;font-size:12.5px}
+.st-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--mute)}
+.st-dot.running,.st-dot.claimed,.st-dot.verifying{background:var(--blue);box-shadow:0 0 0 3px rgba(88,148,245,.18)}
+.st-dot.waiting_approval{background:var(--amber);box-shadow:0 0 0 3px rgba(216,156,60,.18)}
+.st-dot.done{background:var(--green)}
+.st-dot.failed{background:var(--red)}
+.st-dot.pending{background:#6b7280}
+.run-row-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.run-row-time{font-size:11px;color:var(--mute);flex:none;font-variant-numeric:tabular-nums}
+.left-foot{border-top:1px solid var(--line);padding:10px 12px;display:flex;align-items:center;justify-content:space-between;font-size:12px;color:var(--mute);flex:none}
+.left-foot strong{color:var(--ink-2);font-family:var(--mono);font-weight:500}
+
+/* ===== Center Main Canvas ===== */
+.center{background:var(--bg-main);display:flex;flex-direction:column;min-width:0;min-height:0;position:relative}
+.center-top{height:46px;padding:0 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;flex:none}
+.center-title{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.center-ws{font-size:12.5px;color:var(--mute);white-space:nowrap}
+.center-meta{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--mute);font-family:var(--mono)}
+.pill{padding:2px 8px;border-radius:999px;font-size:11.5px;font-family:var(--sans);background:var(--bg-elev);border:1px solid var(--line);color:var(--ink-2);display:inline-flex;align-items:center;gap:5px}
+.pill.done{background:var(--green-bg);border-color:var(--green-line);color:var(--green)}
+.pill.waiting_approval{background:var(--amber-bg);border-color:var(--amber-line);color:var(--amber)}
+.pill.failed{background:var(--red-bg);border-color:rgba(224,90,79,.35);color:var(--red)}
+.pill.running{background:rgba(88,148,245,.12);border-color:rgba(88,148,245,.35);color:var(--blue)}
+
+.stream{flex:1;overflow-y:auto;padding:26px 24px 24px}
+.stream-inner{max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px}
+
+/* Message & Execution Blocks */
+.user-bubble{align-self:flex-end;max-width:84%;background:var(--bg-bubble);border:1px solid var(--line);border-radius:12px;padding:11px 15px;font-size:14px;line-height:1.6}
+.user-goal{white-space:pre-wrap;word-break:break-word}
+.user-meta{font-size:11.5px;color:var(--mute);margin-bottom:5px;display:flex;gap:8px;align-items:center}
+.trace-card{background:var(--bg-elev);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.trace-head{padding:9px 13px;display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--ink-2);cursor:pointer;user-select:none}
+.trace-head:hover{background:var(--bg-hover)}
+.trace-body{padding:0 13px 12px;border-top:1px solid var(--line);display:none}
+.trace-card.open .trace-body{display:block}
+.child-item{padding:10px 0;border-bottom:1px solid var(--line)}
+.child-item:last-child{border-bottom:none;padding-bottom:0}
+.child-head{display:flex;align-items:center;gap:8px;font-size:12.5px;margin-bottom:4px}
+.child-out{font-size:13px;color:var(--ink-2);white-space:pre-wrap;line-height:1.6}
+.agent-msg{font-size:14.5px;line-height:1.75;color:var(--ink);white-space:pre-wrap;word-break:break-word}
+.agent-msg code{font-family:var(--mono);font-size:12.5px;background:var(--bg-elev);border:1px solid var(--line);padding:1px 5px;border-radius:4px}
+.agent-foot{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:12px;color:var(--mute);padding-top:4px;font-family:var(--mono)}
+.err-box{background:var(--red-bg);border:1px solid rgba(224,90,79,.35);border-radius:10px;padding:12px 14px;color:#f3a8a2;font-family:var(--mono);font-size:12.5px;white-space:pre-wrap}
+
+/* Inline Approval Card */
+.apr-card{background:var(--bg-elev);border:1px solid var(--amber-line);border-radius:11px;padding:14px 16px}
+.apr-card.approved{border-color:var(--green-line)}
+.apr-card.rejected{border-color:rgba(224,90,79,.35)}
+.apr-top{display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:12px;color:var(--mute)}
+.apr-title{font-size:14px;font-weight:600;margin-bottom:6px}
+.apr-ctx{font-size:13px;color:var(--ink-2);white-space:pre-wrap;margin-bottom:10px}
+.code-box{background:#111215;border:1px solid var(--line);border-radius:7px;padding:9px 11px;font-family:var(--mono);font-size:12px;color:#e5c37e;overflow-x:auto;margin-bottom:10px;white-space:pre-wrap}
+.apr-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.apr-note{flex:1;min-width:160px;background:var(--bg-main);border:1px solid var(--line);border-radius:7px;padding:6px 10px;font-size:12.5px;outline:none}
+.apr-note:focus{border-color:var(--line-strong)}
+
+.btn{padding:6px 13px;border-radius:7px;border:1px solid var(--line-strong);background:var(--bg-elev);color:var(--ink);font-size:12.5px;font-weight:500;cursor:pointer;transition:background .12s,border-color .12s}
+.btn:hover{background:var(--bg-hover)}
+.btn.primary{background:var(--green);border-color:var(--green);color:#0b1710;font-weight:600}
+.btn.primary:hover{filter:brightness(1.06)}
+.btn.danger{background:transparent;border-color:rgba(224,90,79,.5);color:#f08880}
+.btn.danger:hover{background:var(--red-bg)}
+.btn.sm{padding:4px 9px;font-size:12px}
+
+/* Bottom Floating Composer */
+.composer-area{padding:8px 24px 18px;flex:none}
+.composer{max-width:760px;margin:0 auto;background:var(--bg-elev);border:1px solid var(--line-strong);border-radius:14px;padding:12px 14px 10px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
+.composer:focus-within{border-color:#4b505d}
+.composer textarea{width:100%;background:transparent;border:none;outline:none;resize:none;color:var(--ink);font-size:14px;line-height:1.55;min-height:46px;max-height:180px}
+.composer textarea::placeholder{color:var(--mute)}
+.verify-row{display:none;margin:6px 0 4px}
+.verify-row.show{display:block}
+.verify-row input{width:100%;background:var(--bg-main);border:1px solid var(--line);border-radius:7px;padding:6px 10px;font-family:var(--mono);font-size:12px;outline:none}
+.composer-bar{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap}
+.chip-select,.chip-btn{background:transparent;border:1px solid transparent;border-radius:7px;padding:4px 8px;font-size:12px;color:var(--ink-2);cursor:pointer;outline:none}
+.chip-select:hover,.chip-btn:hover{background:var(--bg-hover);color:var(--ink)}
+.chip-btn.on{background:var(--bg-active);color:var(--ink);border-color:var(--line-strong)}
+.send-btn{margin-left:auto;width:30px;height:30px;border-radius:50%;border:none;background:var(--green);color:#0b1710;font-weight:700;font-size:15px;cursor:pointer;display:grid;place-items:center}
+.send-btn:hover{filter:brightness(1.08)}
+
+/* ===== Right Inspector Drawer ===== */
+.right{background:var(--bg-right);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.right-tabs{height:46px;padding:0 12px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:4px;flex:none}
+.rtab{padding:5px 10px;border-radius:7px;border:none;background:transparent;color:var(--mute);font-size:12.5px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
+.rtab:hover{color:var(--ink-2);background:var(--bg-hover)}
+.rtab.is-active{background:var(--bg-active);color:var(--ink)}
+.rtab .cnt{font-family:var(--mono);font-size:11px;padding:0 5px;border-radius:999px;background:var(--amber-bg);color:var(--amber)}
+.right-scroll{flex:1;overflow-y:auto;padding:14px}
+.prog-title{font-size:14.5px;font-weight:600;margin:0 0 4px}
+.prog-sub{font-size:12px;color:var(--mute);margin:0 0 10px}
+.prog-row{display:flex;justify-content:space-between;align-items:center;font-size:12px;margin:10px 0 6px}
+.prog-bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-bottom:14px}
+.prog-fill{height:100%;background:var(--green);transition:width .25s}
+.outcome-box{background:var(--green-bg);border:1px solid var(--green-line);border-radius:9px;padding:10px 12px;font-size:12.5px;color:#bde8cf;margin-bottom:14px;line-height:1.55}
+.step-item{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+.step-item:last-child{border-bottom:none}
+.step-num{color:var(--mute);font-family:var(--mono);font-size:11.5px;width:16px;flex:none}
+.step-main{flex:1;min-width:0}
+.step-meta{font-size:11.5px;color:var(--mute);font-family:var(--mono);margin-top:2px}
+
+.post-item{padding:10px 11px;background:var(--bg-elev);border:1px solid var(--line);border-radius:9px;margin-bottom:8px}
+.post-meta{font-size:11.5px;color:var(--mute);font-family:var(--mono);display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px}
+.post-body{font-size:12.5px;color:var(--ink-2);white-space:pre-wrap;word-break:break-word}
+.state-editor{width:100%;min-height:280px;background:var(--bg-main);border:1px solid var(--line);border-radius:9px;padding:10px 12px;font-family:var(--mono);font-size:12px;line-height:1.6;color:var(--ink);resize:vertical;outline:none}
+.state-editor:focus{border-color:var(--line-strong)}
+.sched-item{padding:10px 11px;background:var(--bg-elev);border:1px solid var(--line);border-radius:9px;margin-top:8px}
+
+.empty-state{margin:auto;text-align:center;max-width:420px;padding:48px 16px;color:var(--mute)}
+.empty-state h3{color:var(--ink);font-weight:600;margin:0 0 8px;font-size:16px}
+.toast{position:fixed;bottom:20px;right:20px;background:var(--bg-active);border:1px solid var(--line-strong);color:var(--ink);padding:8px 14px;border-radius:8px;font-size:12.5px;opacity:0;pointer-events:none;transition:opacity .2s;z-index:100}
+.toast.show{opacity:1}
+
+@media(max-width:1080px){
+  .shell{grid-template-columns:220px minmax(0,1fr) 0}
+  .right{display:none}
+}
 </style>
 </head>
 <body>
-<header>
-  <div class="brand"><i class="dot" id="sseDot"></i> AGENT ENSEMBLE <span class="badge" id="sseText">connecting</span></div>
-  <div class="meta"><span id="lastSync">—</span><button onclick="refresh()">Refresh</button></div>
-</header>
+<div class="shell" id="shell">
+  <!-- LEFT SIDEBAR -->
+  <aside class="left">
+    <div class="left-top">
+      <i class="brand-dot" id="sseDot"></i>
+      <span class="brand-name">Agent Ensemble</span>
+      <button class="icon-btn" title="新建任务" onclick="startNewGoal()">+</button>
+    </div>
+    <div class="search-wrap">
+      <input class="search-input" id="searchInput" placeholder="搜索任务或工作区..." oninput="renderSidebar()">
+    </div>
+    <div class="left-scroll" id="sidebarList"></div>
+    <div class="left-foot">
+      <span>花费 <strong id="footSpend">$0.00</strong></span>
+      <span id="footCounts">0 运行中</span>
+    </div>
+  </aside>
 
-<div class="stats" id="stats"></div>
+  <!-- CENTER WORKSPACE -->
+  <main class="center">
+    <header class="center-top">
+      <span class="center-title" id="centerTitle">新建任务</span>
+      <span class="center-ws" id="centerWs"></span>
+      <div class="center-meta">
+        <span id="centerStatus"></span>
+        <span id="centerMetric"></span>
+        <button class="icon-btn" title="切换右侧检查器" onclick="toggleRight()">◫</button>
+      </div>
+    </header>
 
-<main>
-  <div>
-    <section>
-      <h2>Human Approval Gateway <span class="badge pending" id="aprCount">0</span></h2>
-      <div id="approvals"></div>
-    </section>
+    <div class="stream" id="stream">
+      <div class="stream-inner" id="streamInner"></div>
+    </div>
 
-    <section>
-      <h2>Launch Goal (Single Primary Agent — Spawns Children Only If Needed)</h2>
-      <form id="runForm">
-        <div class="row">
-          <select id="rProj" required></select>
-          <input id="rLabel" placeholder="Optional label (e.g. audit, refactor)">
+    <div class="composer-area">
+      <div class="composer">
+        <textarea id="composerInput" rows="2" placeholder="输入新目标，或选中左侧会话后在此追加纠偏指令..."></textarea>
+        <div class="verify-row" id="verifyRow">
+          <input id="verifyInput" placeholder="可选验证命令，例如：go test -race ./...">
         </div>
-        <textarea id="rGoal" rows="3" placeholder="Describe the outcome you want. Leave strategy & parallelism to the agent..." required></textarea>
-        <div class="row">
-          <input id="rVerify" placeholder="Optional host verify cmd (e.g. go test -race ./...)">
-          <select id="rSandbox">
-            <option value="">project default sandbox</option>
-            <option value="worktree">worktree (L1)</option>
+        <div class="composer-bar">
+          <button type="button" class="chip-btn on" id="modeBtn" onclick="toggleComposerMode()">新建 Goal</button>
+          <select class="chip-select" id="projSelect" onchange="onProjectChange()"></select>
+          <select class="chip-select" id="sandboxSelect">
+            <option value="">默认沙盒</option>
+            <option value="worktree">worktree</option>
             <option value="readonly">readonly</option>
-            <option value="orbstack">orbstack container (L2)</option>
+            <option value="orbstack">orbstack</option>
           </select>
+          <button type="button" class="chip-btn" id="verifyToggle" onclick="toggleVerify()">+ Verify</button>
+          <button type="button" class="send-btn" title="发送 (Enter)" onclick="submitComposer()">↑</button>
         </div>
-        <div><button class="primary" type="submit">Dispatch Goal</button></div>
-      </form>
-    </section>
+      </div>
+    </div>
+  </main>
 
-    <section>
-      <h2>Live Runs &amp; Spawn Tree</h2>
-      <div id="runs"></div>
-    </section>
-  </div>
-
-  <div>
-    <section>
-      <h2>Pull-Based Shared Blackboard</h2>
-      <form id="postForm">
-        <div class="row">
-          <select id="pProj"></select>
-          <input id="pTag" placeholder="Optional tag (finding, decision...)">
-        </div>
-        <textarea id="pBody" rows="2" placeholder="Post cross-project finding or human steer..." required></textarea>
-        <div class="row">
-          <input id="pRef" placeholder="Ref (file:line, commit, URL)">
-          <button type="submit">Post</button>
-        </div>
-      </form>
-      <div id="board"></div>
-    </section>
-
-    <section>
-      <h2>Workspaces, Native STATE.md &amp; Schedules</h2>
-      <div id="projects"></div>
-      <div id="schedules"></div>
-    </section>
-  </div>
-</main>
+  <!-- RIGHT INSPECTOR -->
+  <aside class="right">
+    <div class="right-tabs">
+      <button class="rtab is-active" data-tab="progress" onclick="switchTab('progress')">进展 <span class="cnt" id="tabAprCnt" style="display:none">0</span></button>
+      <button class="rtab" data-tab="board" onclick="switchTab('board')">黑板</button>
+      <button class="rtab" data-tab="state" onclick="switchTab('state')">STATE.md</button>
+    </div>
+    <div class="right-scroll" id="rightBody"></div>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
 
 <script>
 const $ = id => document.getElementById(id);
-const esc = s => String(s||'').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const badgeColors = ['#2e8b6a','#4d7bd6','#b07535','#8762c7','#b85b6a','#3e8e9e'];
+
+const S = {
+  data: { stats:{}, projects:[], runs:[], approvals:[], posts:[], schedules:[] },
+  selectedRunId: null,
+  selectedProjId: null,
+  composerMode: 'goal', // 'goal' | 'steer'
+  rightTab: 'progress',
+  collapsedWs: {},
+  boardFilter: '',
+  stateCache: {},
+  dirtyState: false
+};
+
+function toast(msg){
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(()=>el.classList.remove('show'), 2200);
+}
 
 async function api(path, opts){
   const r = await fetch(path, opts);
@@ -119,118 +283,525 @@ async function api(path, opts){
   return r.json();
 }
 
-async function decide(id, status, rec){
-  const note = prompt('Optional decision note:', '') ?? '';
+function relTime(iso){
+  if(!iso) return '';
+  const diff = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if(diff < 60) return 'now';
+  if(diff < 3600) return Math.floor(diff/60) + 'm';
+  if(diff < 86400) return Math.floor(diff/3600) + 'h';
+  return Math.floor(diff/86400) + 'd';
+}
+
+function fmtDur(ms){
+  if(!ms) return '';
+  const s = Math.round(ms/1000);
+  if(s < 60) return s + 's';
+  return Math.floor(s/60) + 'm ' + (s%60) + 's';
+}
+
+function fmtTok(n){
+  if(!n) return '';
+  if(n >= 1000) return (n/1000).toFixed(1) + 'k tok';
+  return n + ' tok';
+}
+
+function statusLabel(st){
+  return {
+    pending:'排队中', claimed:'已认领', running:'运行中',
+    waiting_approval:'待审批', verifying:'验证中',
+    done:'已完成', failed:'失败', cancelled:'已取消'
+  }[st] || st;
+}
+
+function projById(id){ return (S.data.projects||[]).find(p=>p.id===id); }
+
+function formatProse(text){
+  const safe = esc(text || '');
+  return safe.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+}
+
+function toggleRight(){ $('shell').classList.toggle('right-collapsed'); }
+function toggleVerify(){
+  const row = $('verifyRow');
+  row.classList.toggle('show');
+  $('verifyToggle').classList.toggle('on', row.classList.contains('show'));
+  if(row.classList.contains('show')) $('verifyInput').focus();
+}
+
+function toggleComposerMode(){
+  if(S.composerMode === 'goal' && S.selectedRunId){
+    S.composerMode = 'steer';
+  } else {
+    S.composerMode = 'goal';
+  }
+  syncComposerUI();
+}
+
+function syncComposerUI(){
+  const canSteer = Boolean(S.selectedRunId);
+  if(!canSteer) S.composerMode = 'goal';
+  const isSteer = S.composerMode === 'steer';
+  $('modeBtn').textContent = isSteer ? 'Steer 当前会话' : '新建 Goal';
+  $('modeBtn').classList.toggle('on', true);
+  $('projSelect').style.display = isSteer ? 'none' : '';
+  $('sandboxSelect').style.display = isSteer ? 'none' : '';
+  $('verifyToggle').style.display = isSteer ? 'none' : '';
+  if(isSteer) $('verifyRow').classList.remove('show');
+  $('composerInput').placeholder = isSteer
+    ? '给当前会话追加纠偏或补充要求（保留原 worktree 与热缓存）...'
+    : '描述目标，交给主智能体自主推进（按 Enter 发送，Shift+Enter 换行）...';
+}
+
+function startNewGoal(){
+  S.selectedRunId = null;
+  S.composerMode = 'goal';
+  renderAll();
+  $('composerInput').focus();
+}
+
+function selectRun(id){
+  S.selectedRunId = id;
+  const r = (S.data.runs||[]).find(x=>x.id===id);
+  if(r){
+    S.selectedProjId = r.project_id;
+    S.composerMode = 'steer';
+  }
+  renderAll();
+  if(S.rightTab === 'state') loadStateForSelected();
+}
+
+function onProjectChange(){
+  S.selectedProjId = $('projSelect').value;
+  if(S.rightTab === 'state') loadStateForSelected();
+}
+
+function switchTab(tab){
+  S.rightTab = tab;
+  document.querySelectorAll('.rtab').forEach(b=>b.classList.toggle('is-active', b.dataset.tab===tab));
+  if(tab === 'state') loadStateForSelected();
+  renderRight();
+}
+
+async function loadStateForSelected(){
+  const proj = projById(S.selectedProjId) || (S.data.projects||[])[0];
+  if(!proj) return;
+  try {
+    const res = await api('/api/state?project=' + encodeURIComponent(proj.name));
+    S.stateCache[proj.id] = res;
+    S.dirtyState = false;
+    if(S.rightTab === 'state') renderRight();
+  } catch(e){}
+}
+
+async function saveStateFile(projName, projId){
+  const val = $('stateEditor')?.value ?? '';
+  await api('/api/state', {
+    method:'PUT', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({project: projName, content: val})
+  });
+  S.stateCache[projId] = {...(S.stateCache[projId]||{}), content: val};
+  S.dirtyState = false;
+  toast('STATE.md 已保存');
+}
+
+async function decideApproval(id, status, rec){
+  const noteInput = document.querySelector(`[data-apr-note="${id}"]`);
+  const note = noteInput ? noteInput.value.trim() : '';
   await api(`/api/approvals/${encodeURIComponent(id)}/decide`, {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({status, decision: rec || status, note})
+    body: JSON.stringify({status, decision: status==='approved' ? (rec||'approved') : 'rejected', note})
   });
+  toast(status === 'approved' ? '已批准并执行' : '已拒绝');
   refresh();
 }
 
-async function viewState(proj){
-  const d = await api('/api/state?project=' + encodeURIComponent(proj));
-  alert(d.path + '\n\n' + d.content);
-}
-
-async function refresh(){
-  const d = await api('/api/overview');
-  const s = d.stats || {};
-  $('stats').innerHTML = [
-    ['Approvals', s.pending_approvals||0, (s.pending_approvals||0)>0?'alert':''],
-    ['Running', s.running_runs||0, ''],
-    ['Waiting', s.waiting_runs||0, ''],
-    ['Done', s.done_runs||0, ''],
-    ['Board', s.total_posts||0, ''],
-    ['Spend', '$'+(s.total_spend_usd||0).toFixed(2), '']
-  ].map(([k,v,c])=>`<div class="stat ${c}"><strong>${esc(v)}</strong><span>${esc(k)}</span></div>`).join('');
-
-  const projs = d.projects || [];
-  const pOpts = projs.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.sandbox_mode)})</option>`).join('');
-  if($('rProj').innerHTML !== pOpts) $('rProj').innerHTML = pOpts || '<option value="">No workspace registered</option>';
-  const bOpts = '<option value="">global</option>' + pOpts;
-  if($('pProj').innerHTML !== bOpts) $('pProj').innerHTML = bOpts;
-
-  const pendingApr = (d.approvals||[]).filter(a=>a.status==='pending');
-  $('aprCount').textContent = pendingApr.length;
-  $('approvals').innerHTML = (d.approvals||[]).length ? (d.approvals||[]).map(a=>`
-    <div class="card ${esc(a.status)}">
-      <div class="meta"><span class="badge ${esc(a.status)}">${esc(a.status)}</span><span>${esc(a.id)}</span><span>${esc(a.category)}</span>${a.run_id?`<span>run:${esc(a.run_id)}</span>`:''}</div>
-      <div class="title">${esc(a.title)}</div>
-      ${a.context?`<div class="body">${esc(a.context)}</div>`:''}
-      ${a.exec_cmd?`<pre class="cmd">HOST EXEC: ${esc(a.exec_cmd)}</pre>`:''}
-      ${a.recommended?`<div class="meta" style="margin-top:6px">Recommended: <b>${esc(a.recommended)}</b></div>`:''}
-      ${a.status==='pending'?`<div class="actions">
-        <button class="primary" onclick="decide('${esc(a.id)}','approved','${esc(a.recommended||'approved')}')">Approve${a.exec_cmd?' &amp; Run on Host':''}</button>
-        <button class="danger" onclick="decide('${esc(a.id)}','rejected','rejected')">Reject</button>
-      </div>`:`<div class="meta" style="margin-top:6px">Decision: ${esc(a.decision)} ${esc(a.decision_note)}</div>${a.exec_output?`<pre class="cmd">${esc(a.exec_output.slice(0,400))}</pre>`:''}`}
-    </div>`).join('') : '<div class="empty">No pending approvals. Agents operating cleanly within outer boundaries.</div>';
-
-  $('runs').innerHTML = (d.runs||[]).length ? (d.runs||[]).map(r=>`
-    <div class="card ${esc(r.status)}" style="margin-left:${Math.min(r.depth||0,4)*18}px">
-      <div class="meta"><span class="badge ${esc(r.status)}">${esc(r.status)}</span><span>${esc(r.id)}</span>${r.label?`<span>${esc(r.label)}</span>`:''}<span>depth:${r.depth}</span>${r.parent_run_id?`<span>parent:${esc(r.parent_run_id)}</span>`:''}${r.duration_ms?`<span>${(r.duration_ms/1000).toFixed(1)}s</span>`:''}</div>
-      <div class="title">${esc((r.goal||'').slice(0,180))}</div>
-      ${r.output?`<div class="body">${esc(r.output.slice(0,260))}</div>`:''}
-      ${r.last_error?`<div class="body" style="color:var(--accent);margin-top:4px">${esc(r.last_error.slice(0,260))}</div>`:''}
-    </div>`).join('') : '<div class="empty">No runs yet.</div>';
-
-  $('board').innerHTML = (d.posts||[]).length ? (d.posts||[]).map(p=>`
-    <div class="card">
-      <div class="meta"><span>#${p.seq}</span><span>${esc(p.channel)}</span>${p.tag?`<span class="badge">#${esc(p.tag)}</span>`:''}<span>from ${esc(p.from_run)}</span>${p.ref?`<span>ref: ${esc(p.ref)}</span>`:''}</div>
-      <div class="body">${esc(p.body)}</div>
-    </div>`).join('') : '<div class="empty">Board is empty.</div>';
-
-  $('projects').innerHTML = projs.length ? projs.map(p=>`
-    <div class="card">
-      <div class="meta"><span><b>${esc(p.name)}</b></span><span>${esc(p.sandbox_mode)}</span><span>parallel:${p.max_parallel}</span><span>depth:${p.max_depth}</span><span>$${(p.budget_used_usd||0).toFixed(2)}/$${p.max_budget_usd}</span></div>
-      <div class="body">${esc(p.path)}</div>
-      <div class="actions"><button onclick="viewState('${esc(p.name)}')">Inspect STATE.md</button></div>
-    </div>`).join('') : '<div class="empty">Register a workspace via <code>ensemble project add</code>.</div>';
-
-  $('schedules').innerHTML = (d.schedules||[]).map(sc=>`
-    <div class="card">
-      <div class="meta"><span class="badge">${sc.enabled?'enabled':'paused'}</span><span>${esc(sc.name)}</span><span>every ${sc.interval_sec}s</span></div>
-      <div class="body">${esc(sc.goal.slice(0,180))}</div>
-    </div>`).join('');
-
-  $('lastSync').textContent = 'Synced ' + new Date().toLocaleTimeString();
-}
-
-$('runForm').addEventListener('submit', async e => {
-  e.preventDefault();
-  await api('/api/runs', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({
-      project_id: $('rProj').value,
-      label: $('rLabel').value,
-      goal: $('rGoal').value,
-      verify_cmd: $('rVerify').value,
-      sandbox_mode: $('rSandbox').value
-    })
-  });
-  $('rLabel').value = ''; $('rGoal').value = ''; $('rVerify').value = '';
+async function triggerSchedule(id, action){
+  await api(`/api/schedules/${encodeURIComponent(id)}/${action}`, {method:'POST'});
+  toast(action === 'run' ? '已触发一次运行' : '已更新定时状态');
   refresh();
-});
+}
 
-$('postForm').addEventListener('submit', async e => {
+async function submitComposer(){
+  const text = $('composerInput').value.trim();
+  if(!text) return;
+  try {
+    if(S.composerMode === 'steer' && S.selectedRunId){
+      await api(`/api/runs/${encodeURIComponent(S.selectedRunId)}/steer`, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({message: text})
+      });
+      toast('已发送纠偏指令 (priority 90)');
+    } else {
+      const pid = $('projSelect').value;
+      if(!pid){ toast('请先通过 ensemble project add 注册项目'); return; }
+      const created = await api('/api/runs', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({
+          project_id: pid,
+          goal: text,
+          sandbox_mode: $('sandboxSelect').value,
+          verify_cmd: $('verifyInput').value.trim()
+        })
+      });
+      S.selectedRunId = created.id;
+      S.composerMode = 'steer';
+      toast('已派发 ' + created.id);
+    }
+    $('composerInput').value = '';
+    $('verifyInput').value = '';
+    refresh();
+  } catch(err){
+    toast('操作失败: ' + err.message);
+  }
+}
+
+async function submitBoardPost(e){
   e.preventDefault();
+  const body = $('bpBody').value.trim();
+  if(!body) return;
   await api('/api/board', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
-      project_id: $('pProj').value,
-      tag: $('pTag').value,
-      body: $('pBody').value,
-      ref: $('pRef').value
+      project_id: S.selectedProjId || '',
+      tag: $('bpTag').value.trim(),
+      ref: $('bpRef').value.trim(),
+      body
     })
   });
-  $('pTag').value = ''; $('pBody').value = ''; $('pRef').value = '';
+  $('bpBody').value = ''; $('bpTag').value = ''; $('bpRef').value = '';
+  toast('已发布到共享黑板');
   refresh();
+}
+
+function renderSidebar(){
+  const q = ($('searchInput').value || '').trim().toLowerCase();
+  const projs = S.data.projects || [];
+  const runs = S.data.runs || [];
+  const pendingAprs = (S.data.approvals || []).filter(a => a.status === 'pending');
+
+  let html = '';
+  if(pendingAprs.length > 0){
+    html += `<div class="sec-label"><span>待人工审批</span><span class="pill waiting_approval" style="padding:0 6px">${pendingAprs.length}</span></div>`;
+    pendingAprs.forEach(a => {
+      html += `<div class="run-row ${a.run_id && S.selectedRunId===a.run_id ? 'is-active':''}" onclick="${a.run_id ? `selectRun('${esc(a.run_id)}')` : `switchTab('progress')`}">
+        <i class="st-dot waiting_approval"></i>
+        <span class="run-row-title">${esc(a.title)}</span>
+        <span class="run-row-time">${relTime(a.created_at)}</span>
+      </div>`;
+    });
+  }
+
+  html += `<div class="sec-label"><span>工作区</span><span>${projs.length}</span></div>`;
+  projs.forEach((p, idx) => {
+    const color = badgeColors[idx % badgeColors.length];
+    const pRuns = runs.filter(r => r.project_id === p.id && (!q || (r.goal||'').toLowerCase().includes(q) || (r.label||'').toLowerCase().includes(q) || p.name.toLowerCase().includes(q)));
+    // Order parents with children grouped right beneath them
+    const roots = pRuns.filter(r => !r.parent_run_id);
+    const byParent = {};
+    pRuns.filter(r => r.parent_run_id).forEach(c => {
+      (byParent[c.parent_run_id] = byParent[c.parent_run_id] || []).push(c);
+    });
+    const ordered = [];
+    roots.forEach(rt => {
+      ordered.push(rt);
+      (byParent[rt.id] || []).forEach(c => ordered.push(c));
+    });
+    pRuns.forEach(r => { if(!ordered.includes(r)) ordered.push(r); });
+
+    const collapsed = Boolean(S.collapsedWs[p.id]);
+    html += `<div class="ws-group">
+      <div class="ws-head" onclick="S.collapsedWs['${esc(p.id)}']=!S.collapsedWs['${esc(p.id)}'];renderSidebar()">
+        <span class="ws-badge" style="background:${color}">${esc((p.name||'?')[0].toUpperCase())}</span>
+        <span>${esc(p.name)}</span>
+        <span class="ws-chev">${collapsed ? '▸' : '▾'}</span>
+      </div>`;
+    if(!collapsed){
+      if(ordered.length === 0){
+        html += `<div style="padding:4px 14px 6px;font-size:12px;color:var(--mute)">暂无运行</div>`;
+      } else {
+        ordered.forEach(r => {
+          const title = r.label ? `${r.label} · ${r.goal}` : r.goal;
+          html += `<div class="run-row ${r.depth>0?'is-child':''} ${S.selectedRunId===r.id?'is-active':''}" onclick="selectRun('${esc(r.id)}')">
+            <i class="st-dot ${esc(r.status)}"></i>
+            <span class="run-row-title">${esc(title)}</span>
+            <span class="run-row-time">${relTime(r.updated_at || r.created_at)}</span>
+          </div>`;
+        });
+      }
+    }
+    html += `</div>`;
+  });
+
+  if(projs.length === 0){
+    html += `<div style="padding:14px 10px;font-size:12.5px;color:var(--mute)">尚未注册工作区，运行 <code>ensemble project add</code> 添加。</div>`;
+  }
+  $('sidebarList').innerHTML = html;
+
+  const st = S.data.stats || {};
+  const maxTotal = projs.reduce((acc, p) => acc + (p.max_budget_usd || 0), 0);
+  $('footSpend').textContent = `$${(st.total_spend_usd || 0).toFixed(2)}` + (maxTotal ? ` / $${maxTotal.toFixed(0)}` : '');
+  const running = st.running_runs || 0;
+  const waiting = st.waiting_runs || 0;
+  $('footCounts').textContent = waiting > 0 ? `${running} 运行 · ${waiting} 待批` : `${running} 运行中`;
+}
+
+function renderCenter(){
+  const runs = S.data.runs || [];
+  const run = runs.find(r => r.id === S.selectedRunId);
+  const projs = S.data.projects || [];
+
+  const sel = $('projSelect');
+  const opts = projs.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+  if(sel.innerHTML !== opts) sel.innerHTML = opts || '<option value="">无工作区</option>';
+  if(S.selectedProjId && projs.some(p=>p.id===S.selectedProjId)) sel.value = S.selectedProjId;
+  else if(projs[0]) { S.selectedProjId = projs[0].id; sel.value = projs[0].id; }
+
+  syncComposerUI();
+
+  if(!run){
+    $('centerTitle').textContent = '新建任务';
+    const curP = projById(S.selectedProjId);
+    $('centerWs').textContent = curP ? curP.name : '';
+    $('centerStatus').innerHTML = '';
+    $('centerMetric').textContent = '';
+    $('streamInner').innerHTML = `<div class="empty-state">
+      <h3>Agent Ensemble</h3>
+      <p>从左侧选择一个会话查看进展与审批，或在下方输入框直接下发新目标。</p>
+    </div>`;
+    return;
+  }
+
+  const proj = projById(run.project_id);
+  const children = runs.filter(r => r.parent_run_id === run.id);
+  const aprs = (S.data.approvals || []).filter(a => a.run_id === run.id);
+
+  $('centerTitle').textContent = run.label || run.id;
+  $('centerWs').textContent = proj ? proj.name : '';
+  $('centerStatus').innerHTML = `<span class="pill ${esc(run.status)}">${esc(statusLabel(run.status))}</span>`;
+  const parts = [];
+  if(run.duration_ms) parts.push(fmtDur(run.duration_ms));
+  const toks = (run.input_tokens || 0) + (run.output_tokens || 0);
+  if(toks) parts.push(fmtTok(toks));
+  if(run.cost_usd) parts.push('$' + run.cost_usd.toFixed(2));
+  $('centerMetric').textContent = parts.join(' · ');
+
+  let html = '';
+
+  // 1. Goal bubble
+  html += `<div class="user-bubble"><div class="user-meta"><span>${esc(run.created_by || 'human')}</span><span>·</span><span>${esc(run.id)}</span>${run.sandbox_mode?`<span>· ${esc(run.sandbox_mode)}</span>`:''}</div><div class="user-goal">${esc(run.goal)}</div>${run.verify_cmd ? `<div style="margin-top:6px;font-family:var(--mono);font-size:11.5px;color:var(--mute)">verify: ${esc(run.verify_cmd)}</div>` : ''}</div>`;
+
+  // 2. Spawned child runs inline trace card
+  if(children.length > 0){
+    const doneC = children.filter(c=>c.status==='done').length;
+    html += `<div class="trace-card open">
+      <div class="trace-head" onclick="this.parentElement.classList.toggle('open')">
+        <span>⑂ 子会话过程 · ${children.length} 个（${doneC} 完成）</span>
+        <span style="margin-left:auto;color:var(--mute)">展开/收起</span>
+      </div>
+      <div class="trace-body">
+        ${children.map(c => `<div class="child-item">
+          <div class="child-head">
+            <i class="st-dot ${esc(c.status)}"></i>
+            <b>${esc(c.label || c.id)}</b>
+            <span class="pill ${esc(c.status)}" style="padding:0 6px;font-size:11px">${esc(statusLabel(c.status))}</span>
+            <span style="margin-left:auto;font-family:var(--mono);font-size:11.5px;color:var(--mute)">${fmtDur(c.duration_ms)} ${c.cost_usd ? '· $'+c.cost_usd.toFixed(2) : ''}</span>
+          </div>
+          <div class="child-out">${formatProse(c.output || c.last_error || c.goal)}</div>
+        </div>`).join('')}
+      </div>
+    </div>`;
+  }
+
+  // 3. Agent Output
+  if(run.output){
+    html += `<div class="agent-msg">${formatProse(run.output)}</div>`;
+  }
+  if(run.last_error){
+    html += `<div class="err-box">${esc(run.last_error)}</div>`;
+  }
+  if(run.worktree_path || run.branch_name){
+    html += `<div class="agent-foot">
+      ${run.branch_name ? `<span>⑂ ${esc(run.branch_name)}</span>` : ''}
+      ${run.worktree_path ? `<span>${esc(run.worktree_path)}</span>` : ''}
+    </div>`;
+  }
+
+  // 4. Inline Approval Cards for this Run
+  aprs.forEach(a => {
+    html += renderApprovalCard(a);
+  });
+
+  $('streamInner').innerHTML = html;
+}
+
+function renderApprovalCard(a){
+  return `<div class="apr-card ${esc(a.status)}">
+    <div class="apr-top">
+      <span class="pill ${a.status==='pending'?'waiting_approval':a.status}">${esc(a.status==='pending'?'待审批':a.status==='approved'?'已批准':'已拒绝')}</span>
+      <span>${esc(a.category)}</span>
+      <span>${esc(a.id)}</span>
+    </div>
+    <div class="apr-title">${esc(a.title)}</div>
+    ${a.context ? `<div class="apr-ctx">${esc(a.context)}</div>` : ''}
+    ${a.exec_cmd ? `<div class="code-box">HOST EXEC: ${esc(a.exec_cmd)}</div>` : ''}
+    ${a.status === 'pending' ? `
+      <div class="apr-actions">
+        <input class="apr-note" data-apr-note="${esc(a.id)}" placeholder="可选备注...">
+        <button class="btn primary" onclick="decideApproval('${esc(a.id)}','approved','${esc(a.recommended||'approved')}')">${a.exec_cmd ? '批准并在宿主执行' : '批准'}</button>
+        <button class="btn danger" onclick="decideApproval('${esc(a.id)}','rejected','rejected')">拒绝</button>
+      </div>
+    ` : `
+      <div style="font-size:12px;color:var(--mute)">决定: ${esc(a.decision)} ${esc(a.decision_note)}</div>
+      ${a.exec_output ? `<div class="code-box" style="margin-top:8px;color:#bde8cf">${esc(a.exec_output)}</div>` : ''}
+    `}
+  </div>`;
+}
+
+function renderRight(){
+  const aprs = S.data.approvals || [];
+  const pendingAprs = aprs.filter(a => a.status === 'pending');
+  const cntEl = $('tabAprCnt');
+  cntEl.textContent = String(pendingAprs.length);
+  cntEl.style.display = pendingAprs.length > 0 ? '' : 'none';
+
+  const body = $('rightBody');
+  if(S.rightTab === 'progress'){
+    const runs = S.data.runs || [];
+    const cur = runs.find(r => r.id === S.selectedRunId) || runs[0];
+    let html = '';
+    if(cur){
+      const proj = projById(cur.project_id);
+      const group = [cur, ...runs.filter(r => r.parent_run_id === cur.id)];
+      const doneN = group.filter(x => x.status === 'done').length;
+      const pct = Math.round((doneN / group.length) * 100);
+      const totalMs = group.reduce((s, x) => s + (x.duration_ms || 0), 0);
+
+      html += `<div class="prog-title">${esc(cur.label || cur.id)}</div>`;
+      html += `<div class="prog-sub">${esc(proj ? proj.name : '')} · ${esc(cur.id)}</div>`;
+      html += `<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+        <span class="pill ${esc(cur.status)}">${esc(statusLabel(cur.status))}</span>
+        <span style="font-size:12px;color:var(--mute)">步骤 ${doneN}/${group.length}</span>
+      </div>`;
+      html += `<div class="prog-row"><span><b>${pct}%</b> 完成</span><span style="color:var(--mute);font-family:var(--mono)">${totalMs ? '总耗时 ' + fmtDur(totalMs) : ''}</span></div>`;
+      html += `<div class="prog-bar"><div class="prog-fill" style="width:${pct}%"></div></div>`;
+
+      if(cur.status === 'done' && cur.output){
+        html += `<div class="outcome-box">${esc(cur.output.slice(0, 220))}${cur.output.length>220?'...':''}</div>`;
+      }
+
+      html += `<div class="sec-label" style="padding-left:0"><span>执行树</span><span>${group.length}</span></div>`;
+      group.forEach((g, i) => {
+        html += `<div class="step-item" style="cursor:pointer" onclick="selectRun('${esc(g.id)}')">
+          <span class="step-num">${i+1}</span>
+          <i class="st-dot ${esc(g.status)}" style="margin-top:5px"></i>
+          <div class="step-main">
+            <div>${esc(g.label || g.goal.slice(0, 48))}</div>
+            <div class="step-meta">${esc(statusLabel(g.status))}${g.duration_ms ? ' · ' + fmtDur(g.duration_ms) : ''}${g.cost_usd ? ' · $' + g.cost_usd.toFixed(2) : ''}</div>
+          </div>
+        </div>`;
+      });
+    }
+
+    html += `<div class="sec-label" style="padding-left:0;margin-top:16px"><span>审批队列</span><span>${pendingAprs.length} 待处理</span></div>`;
+    if(aprs.length === 0){
+      html += `<div style="font-size:12.5px;color:var(--mute)">暂无审批项。</div>`;
+    } else {
+      html += aprs.slice(0, 8).map(renderApprovalCard).join('');
+    }
+    body.innerHTML = html;
+    return;
+  }
+
+  if(S.rightTab === 'board'){
+    const posts = (S.data.posts || []).filter(p => !S.boardFilter || (p.body + ' ' + (p.tag||'') + ' ' + (p.ref||'')).toLowerCase().includes(S.boardFilter.toLowerCase()));
+    let html = `<input class="search-input" style="margin-bottom:10px" placeholder="按关键词过滤黑板..." value="${esc(S.boardFilter)}" oninput="S.boardFilter=this.value;renderRight()">`;
+    html += `<form onsubmit="submitBoardPost(event)" style="display:grid;gap:6px;margin-bottom:14px">
+      <textarea id="bpBody" rows="2" class="search-input" placeholder="发布跨项目发现或人工提示..."></textarea>
+      <div style="display:flex;gap:6px">
+        <input id="bpTag" class="search-input" placeholder="tag" style="width:90px">
+        <input id="bpRef" class="search-input" placeholder="ref (file:line)">
+        <button class="btn sm" type="submit">发布</button>
+      </div>
+    </form>`;
+    if(posts.length === 0){
+      html += `<div style="font-size:12.5px;color:var(--mute)">暂无黑板记录。</div>`;
+    } else {
+      html += posts.map(p => `<div class="post-item">
+        <div class="post-meta"><span>#${p.seq}</span><span>${esc(p.channel)}</span>${p.tag?`<span style="color:var(--green)">#${esc(p.tag)}</span>`:''}<span>${relTime(p.created_at)}</span></div>
+        <div class="post-body">${esc(p.body)}</div>
+        ${p.ref ? `<div class="post-meta" style="margin-top:5px;margin-bottom:0">ref: ${esc(p.ref)}</div>` : ''}
+      </div>`).join('');
+    }
+    body.innerHTML = html;
+    return;
+  }
+
+  if(S.rightTab === 'state'){
+    const proj = projById(S.selectedProjId) || (S.data.projects || [])[0];
+    if(!proj){
+      body.innerHTML = `<div style="font-size:12.5px;color:var(--mute)">请先注册项目。</div>`;
+      return;
+    }
+    const cached = S.stateCache[proj.id];
+    const scheds = (S.data.schedules || []).filter(sc => sc.project_id === proj.id);
+    let html = `<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+      <div><b style="font-size:13.5px">${esc(proj.name)}</b><div style="font-size:11.5px;color:var(--mute);font-family:var(--mono)">${esc(cached ? cached.path : '加载中...')}</div></div>
+      <button class="btn primary sm" onclick="saveStateFile('${esc(proj.name)}','${esc(proj.id)}')">保存</button>
+    </div>`;
+    html += `<textarea class="state-editor" id="stateEditor" oninput="S.dirtyState=true">${esc(cached ? cached.content : '')}</textarea>`;
+    html += `<div class="sec-label" style="padding-left:0;margin-top:16px"><span>定时任务</span><span>${scheds.length}</span></div>`;
+    if(scheds.length === 0){
+      html += `<div style="font-size:12.5px;color:var(--mute)">该项目暂无定时任务。</div>`;
+    } else {
+      html += scheds.map(sc => `<div class="sched-item">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+          <span class="pill ${sc.enabled?'done':''}" style="padding:0 6px;font-size:11px">${sc.enabled?'启用':'暂停'}</span>
+          <b style="font-size:12.5px">${esc(sc.name)}</b>
+          <span style="margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--mute)">every ${sc.interval_sec}s</span>
+        </div>
+        <div style="font-size:12px;color:var(--ink-2);margin-bottom:8px">${esc(sc.goal)}</div>
+        <div style="display:flex;gap:6px">
+          <button class="btn sm" onclick="triggerSchedule('${esc(sc.id)}','run')">立即运行</button>
+          <button class="btn sm" onclick="triggerSchedule('${esc(sc.id)}','toggle')">${sc.enabled?'暂停':'启用'}</button>
+        </div>
+      </div>`).join('');
+    }
+    body.innerHTML = html;
+  }
+}
+
+function renderAll(){
+  renderSidebar();
+  renderCenter();
+  if(!(S.rightTab === 'state' && S.dirtyState)) renderRight();
+}
+
+async function refresh(){
+  try {
+    S.data = await api('/api/overview');
+    if(!S.selectedRunId && (S.data.runs || []).length > 0){
+      // Select the highest-attention run (waiting_approval > running > most recent root)
+      const runs = S.data.runs;
+      const pick = runs.find(r=>r.status==='waiting_approval') || runs.find(r=>r.status==='running') || runs.find(r=>!r.parent_run_id) || runs[0];
+      S.selectedRunId = pick.id;
+      S.selectedProjId = pick.project_id;
+      S.composerMode = 'steer';
+    }
+    renderAll();
+  } catch(e){}
+}
+
+$('composerInput').addEventListener('keydown', e => {
+  if(e.key === 'Enter' && !e.shiftKey && !e.isComposing){
+    e.preventDefault();
+    submitComposer();
+  }
 });
 
 function connectSSE(){
   const es = new EventSource('/api/events');
-  es.onopen = () => { $('sseDot').classList.remove('offline'); $('sseText').textContent = 'live'; };
-  es.onerror = () => { $('sseDot').classList.add('offline'); $('sseText').textContent = 'reconnecting'; };
+  es.onopen = () => $('sseDot').classList.remove('off');
+  es.onerror = () => $('sseDot').classList.add('off');
   ['run.created','run.running','run.done','run.failed','post.created','approval.created','approval.decided','schedule.triggered'].forEach(ev => {
     es.addEventListener(ev, () => refresh());
   });
