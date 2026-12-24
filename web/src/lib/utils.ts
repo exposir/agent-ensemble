@@ -60,6 +60,7 @@ export function statusLabel(status: RunStatus): string {
     pending: "排队中",
     claimed: "已认领",
     running: "运行中",
+    idle: "待命中",
     waiting_approval: "待审批",
     verifying: "验证中",
     done: "已完成",
@@ -71,12 +72,14 @@ export function statusLabel(status: RunStatus): string {
 
 export function statusTone(
   status: RunStatus,
-): "neutral" | "blue" | "amber" | "green" | "red" {
+): "neutral" | "blue" | "amber" | "green" | "red" | "purple" {
   switch (status) {
     case "running":
     case "claimed":
     case "verifying":
       return "blue";
+    case "idle":
+      return "purple";
     case "waiting_approval":
       return "amber";
     case "done":

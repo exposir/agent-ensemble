@@ -1,0 +1,197 @@
+import React, { useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  Clock,
+  ListTodo,
+  Plus,
+  XCircle,
+} from "lucide-react";
+
+import { api } from "../lib/api";
+import { useToastStore } from "../store/use-toast-store";
+import type { TeamTask } from "../types";
+import { Badge, Button, Input } from "./ui/primitives";
+
+export function TeamTaskBoardCard({
+  rootRunId,
+  tasks,
+  resolveActor,
+  allowAdd,
+  onRefresh,
+}: {
+  rootRunId: string;
+  tasks: TeamTask[];
+  resolveActor: (id?: string) => string;
+  allowAdd: boolean;
+  onRefresh: () => void;
+}) {
+  const [open, setOpen] = useState(true);
+  const [adding, setAdding] = useState(false);
+  const [title, setTitle] = useState("");
+  const [busy, setBusy] = useState(false);
+  const pushToast = useToastStore((s) => s.pushToast);
+
+  const doneCnt = tasks.filter((t) => t.status === "done").length;
+
+  const handleAddTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const t = title.trim();
+    if (!t || busy) return;
+    setBusy(true);
+    try {
+      await api.createTask({ root_run_id: rootRunId, title: t });
+      setTitle("");
+      setAdding(false);
+      pushToast("已写入共享任务池（空闲队友将自动认领）", "green");
+      onRefresh();
+    } catch (err) {
+      pushToast(`添加任务失败: ${(err as Error).message}`, "red");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (tasks.length === 0 && !adding) return null;
+
+  const renderStatus = (t: TeamTask) => {
+    switch (t.status) {
+      case "done":
+        return (
+          <Badge tone="green">
+            <CheckCircle2 className="h-3 w-3" />
+            完成
+          </Badge>
+        );
+      case "in_progress":
+        return (
+          <Badge tone="blue">
+            <Clock className="h-3 w-3" />
+            进行中
+          </Badge>
+        );
+      case "failed":
+        return (
+          <Badge tone="red">
+            <XCircle className="h-3 w-3" />
+            失败
+          </Badge>
+        );
+      default:
+        return (
+          <Badge tone="neutral">
+            <Circle className="h-3 w-3" />
+            待认领
+          </Badge>
+        );
+    }
+  };
+
+  return (
+    <section className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)]">
+      <div className="flex h-9 items-center justify-between px-3.5">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex flex-1 cursor-pointer items-center gap-2 text-left text-[12px] font-medium text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+        >
+          <ListTodo className="h-3.5 w-3.5 text-[var(--blue)]" />
+          共享任务池 ({doneCnt}/{tasks.length})
+        </button>
+        <div className="flex items-center gap-1.5">
+          {allowAdd && (
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setOpen(true);
+                setAdding((v) => !v);
+              }}
+            >
+              <Plus className="h-3 w-3" />
+              追加任务
+            </Button>
+          )}
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="cursor-pointer text-[var(--subtle-foreground)]"
+          >
+            {open ? (
+              <ChevronDown className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            className="divide-y divide-[var(--border)] border-t border-[var(--border)]"
+          >
+            {adding && (
+              <form
+                onSubmit={handleAddTask}
+                className="flex items-center gap-2 bg-[var(--surface-elevated)] px-3.5 py-2.5"
+              >
+                <Input
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="输入要投入共享任务池的新工作项..."
+                  className="flex-1"
+                  autoFocus
+                />
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="xs"
+                  disabled={busy || !title.trim()}
+                >
+                  投放
+                </Button>
+              </form>
+            )}
+
+            {tasks.map((t) => (
+              <div key={t.id} className="px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                  {renderStatus(t)}
+                  <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)]">
+                    {t.id}
+                  </span>
+                  <span className="min-w-0 flex-1 font-medium text-[var(--foreground)]">
+                    {t.title}
+                  </span>
+                  {t.owner_run_id && (
+                    <Badge tone="purple" mono>
+                      @{resolveActor(t.owner_run_id)}
+                    </Badge>
+                  )}
+                  {Array.isArray(t.blocked_by) && t.blocked_by.length > 0 && (
+                    <Badge tone="amber" mono>
+                      依赖 {t.blocked_by.join(", ")}
+                    </Badge>
+                  )}
+                </div>
+                {t.result && (
+                  <div className="mt-1.5 whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-[var(--code-bg)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted-foreground)]">
+                    {t.result}
+                  </div>
+                )}
+              </div>
+            ))}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </section>
+  );
+}

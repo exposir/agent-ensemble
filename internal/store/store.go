@@ -170,11 +170,30 @@ CREATE TABLE IF NOT EXISTS posts (
 	tag TEXT NOT NULL DEFAULT '',
 	ref TEXT NOT NULL DEFAULT '',
 	body TEXT NOT NULL,
+	delivered_to_json TEXT NOT NULL DEFAULT '[]',
 	created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_posts_channel ON posts(channel, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_posts_project ON posts(project_id, seq DESC);
+
+CREATE TABLE IF NOT EXISTS team_tasks (
+	id TEXT PRIMARY KEY,
+	root_run_id TEXT NOT NULL,
+	project_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	body TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'open',
+	priority INTEGER NOT NULL DEFAULT 50,
+	owner_run_id TEXT NOT NULL DEFAULT '',
+	blocked_by_json TEXT NOT NULL DEFAULT '[]',
+	result TEXT NOT NULL DEFAULT '',
+	created_by TEXT NOT NULL DEFAULT 'human',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_team_tasks_root ON team_tasks(root_run_id, status, priority DESC);
 
 CREATE TABLE IF NOT EXISTS approvals (
 	id TEXT PRIMARY KEY,
@@ -230,9 +249,11 @@ CREATE TABLE IF NOT EXISTS schedules (
 		`ALTER TABLE posts ADD COLUMN root_run_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN to_run TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'`,
+		`ALTER TABLE posts ADD COLUMN delivered_to_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE schedules ADD COLUMN label TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE schedules ADD COLUMN goal TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_posts_root_run ON posts(root_run_id, seq ASC)`,
+		`CREATE INDEX IF NOT EXISTS idx_team_tasks_root ON team_tasks(root_run_id, status, priority DESC)`,
 	} {
 		_, _ = s.db.Exec(stmt)
 	}
@@ -704,8 +725,8 @@ func (s *Store) SteerRun(ctx context.Context, id, message string) (Run, error) {
 	return s.SteerRunByActor(ctx, id, "human", message, false)
 }
 
-// SteerRunByActor wakes a finished run in its warm session and existing worktree on behalf of
-// a human, a peer teammate (`peer:<id>`), or the host team convergence gate (`team-gate`).
+// SteerRunByActor atomically wakes a terminal or idle run in its warm session and existing worktree
+// inside a single BEGIN IMMEDIATE transaction with CAS status check (zero lost turns).
 func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, bumpAutoSteer bool) (Run, error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
@@ -714,13 +735,20 @@ func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, 
 	if actor == "" {
 		actor = "human"
 	}
-	r, err := s.GetRun(ctx, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, err
 	}
-	if !r.Status.IsTerminal() {
+	defer func() { _ = tx.Rollback() }()
+
+	r, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, id))
+	if err != nil {
+		return Run{}, err
+	}
+	if !r.Status.IsTerminal() && r.Status != RunIdle {
 		return Run{}, fmt.Errorf("cannot steer run %s while status is %s (wait or cancel first)", id, r.Status)
 	}
+	origStatus := r.Status
 	now := time.Now().UTC()
 	nextTurn := RunTurn{
 		Seq:       len(r.Turns) + 1,
@@ -736,10 +764,16 @@ func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, 
 	if r.Depth > 0 {
 		prio = 95
 	}
-	_, err = s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE runs SET goal=?, turns_json=?, auto_steered=?, status='pending', priority=?, claimed_by='', output='', last_error='', finished_at='', updated_at=?
-		WHERE id=?`, message, marshalJSON(r.Turns), r.AutoSteered, prio, formatTime(now), id)
+		WHERE id=? AND status=?`, message, marshalJSON(r.Turns), r.AutoSteered, prio, formatTime(now), id, string(origStatus))
 	if err != nil {
+		return Run{}, err
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		return Run{}, fmt.Errorf("run %s state changed concurrently during steer", id)
+	}
+	if err := tx.Commit(); err != nil {
 		return Run{}, err
 	}
 	r.Goal = message
@@ -772,7 +806,13 @@ func (s *Store) SetRunPriority(ctx context.Context, id string, priority int) (Ru
 }
 
 func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatus, worktree, branch, output, lastErr string, costUSD float64, inTok, outTok, durMS int64) error {
-	cur, err := s.GetRun(ctx, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, id))
 	if err != nil {
 		return err
 	}
@@ -811,7 +851,7 @@ func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatu
 	if durMS > 0 {
 		last.DurationMS = durMS
 	}
-	if status.IsTerminal() {
+	if status.IsTerminal() || status == RunIdle {
 		last.FinishedAt = &nowTime
 	}
 
@@ -823,7 +863,7 @@ func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatu
 		totalDur = cur.DurationMS
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE runs
 		SET status=?,
 		    turns_json=?,
@@ -851,10 +891,27 @@ func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatu
 		fin, fin,
 		now, id,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// ---------------- Global Blackboard (Pull-Based) ----------------
+// ---------------- Global Blackboard & Peer Mailbox ----------------
+
+func scanPost(row interface{ Scan(...any) error }) (Post, error) {
+	var p Post
+	var deliveredJSON, cr string
+	if err := row.Scan(
+		&p.Seq, &p.ProjectID, &p.RootRunID, &p.Channel, &p.FromRun, &p.ToRun,
+		&p.Kind, &p.Tag, &p.Ref, &p.Body, &deliveredJSON, &cr,
+	); err != nil {
+		return Post{}, err
+	}
+	p.DeliveredTo = unmarshalStringSlice(deliveredJSON)
+	p.CreatedAt = parseTime(cr)
+	return p, nil
+}
 
 func (s *Store) PostMessage(ctx context.Context, p Post) (Post, error) {
 	if strings.TrimSpace(p.Body) == "" {
@@ -872,11 +929,14 @@ func (s *Store) PostMessage(ctx context.Context, p Post) (Post, error) {
 	if p.RootRunID == "" && strings.HasPrefix(p.FromRun, "run_") {
 		p.RootRunID = s.ResolveRootRunID(ctx, p.FromRun)
 	}
+	if len(p.DeliveredTo) == 0 && p.FromRun != "" {
+		p.DeliveredTo = []string{p.FromRun}
+	}
 	p.CreatedAt = time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO posts(project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		p.ProjectID, p.RootRunID, p.Channel, p.FromRun, p.ToRun, p.Kind, p.Tag, p.Ref, p.Body, formatTime(p.CreatedAt),
+		INSERT INTO posts(project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ProjectID, p.RootRunID, p.Channel, p.FromRun, p.ToRun, p.Kind, p.Tag, p.Ref, p.Body, marshalJSON(p.DeliveredTo), formatTime(p.CreatedAt),
 	)
 	if err != nil {
 		return Post{}, err
@@ -890,7 +950,7 @@ func (s *Store) ListTeamPosts(ctx context.Context, rootRunID string) ([]Post, er
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, created_at
+		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at
 		FROM posts WHERE root_run_id=? ORDER BY seq ASC LIMIT 200`, rootRunID)
 	if err != nil {
 		return nil, err
@@ -898,12 +958,10 @@ func (s *Store) ListTeamPosts(ctx context.Context, rootRunID string) ([]Post, er
 	defer rows.Close()
 	var out []Post
 	for rows.Next() {
-		var p Post
-		var cr string
-		if err := rows.Scan(&p.Seq, &p.ProjectID, &p.RootRunID, &p.Channel, &p.FromRun, &p.ToRun, &p.Kind, &p.Tag, &p.Ref, &p.Body, &cr); err != nil {
+		p, err := scanPost(rows)
+		if err != nil {
 			return nil, err
 		}
-		p.CreatedAt = parseTime(cr)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -936,7 +994,7 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 		clauses = append(clauses, "seq>?")
 		args = append(args, sinceSeq)
 	}
-	q := `SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, created_at FROM posts`
+	q := `SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at FROM posts`
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
@@ -954,12 +1012,10 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 	defer rows.Close()
 	var out []Post
 	for rows.Next() {
-		var p Post
-		var cr string
-		if err := rows.Scan(&p.Seq, &p.ProjectID, &p.RootRunID, &p.Channel, &p.FromRun, &p.ToRun, &p.Kind, &p.Tag, &p.Ref, &p.Body, &cr); err != nil {
+		p, err := scanPost(rows)
+		if err != nil {
 			return nil, err
 		}
-		p.CreatedAt = parseTime(cr)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -1243,11 +1299,13 @@ func (s *Store) Stats(ctx context.Context) (OverviewStats, error) {
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(budget_used_usd),0) FROM projects`).Scan(&st.Projects, &st.TotalSpendUSD)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='pending'`).Scan(&st.PendingRuns)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status IN ('claimed','running','verifying')`).Scan(&st.RunningRuns)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='idle'`).Scan(&st.IdleRuns)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='waiting_approval'`).Scan(&st.WaitingRuns)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='done'`).Scan(&st.DoneRuns)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='failed'`).Scan(&st.FailedRuns)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&st.PendingApprovals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts`).Scan(&st.TotalPosts)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_tasks WHERE status IN ('open','in_progress')`).Scan(&st.OpenTasks)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedules WHERE enabled=1`).Scan(&st.EnabledSchedules)
 	return st, nil
 }

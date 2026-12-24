@@ -71,6 +71,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/projects", s.handleProjects)
 	s.mux.HandleFunc("/api/runs", s.handleRuns)
 	s.mux.HandleFunc("/api/runs/", s.handleRunAction)
+	s.mux.HandleFunc("/api/tasks", s.handleTasks)
 	s.mux.HandleFunc("/api/board", s.handleBoard)
 	s.mux.HandleFunc("/api/approvals", s.handleApprovals)
 	s.mux.HandleFunc("/api/approvals/", s.handleApprovalDecide)
@@ -136,6 +137,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if schedules == nil {
 		schedules = []store.Schedule{}
 	}
+	tasks, _ := s.store.ListTeamTasks(ctx, "")
+	if tasks == nil {
+		tasks = []store.TeamTask{}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats":     stats,
@@ -144,6 +149,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"approvals": approvals,
 		"posts":     posts,
 		"schedules": schedules,
+		"tasks":     tasks,
 	})
 }
 
@@ -279,6 +285,14 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		}
 		s.publish("run.updated", out.ProjectID, out.ID, fmt.Sprintf("Priority %s -> %d", out.ID, out.Priority))
 		writeJSON(w, http.StatusOK, out)
+	case "close":
+		n, err := s.store.CloseTeam(ctx, id, true)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.publish("run.done", "", id, fmt.Sprintf("Closed team %s (%d peers)", id, n))
+		writeJSON(w, http.StatusOK, map[string]any{"status": "done", "closed": n})
 	case "steer":
 		var req struct {
 			Message string `json:"message"`
@@ -395,6 +409,43 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "cleaned"})
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet:
+		rootID := r.URL.Query().Get("root")
+		list, err := s.store.ListTeamTasks(ctx, rootID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if list == nil {
+			list = []store.TeamTask{}
+		}
+		writeJSON(w, http.StatusOK, list)
+	case http.MethodPost:
+		var t store.TeamTask
+		if err := json.NewDecoder(r.Body).Decode(&t); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if t.ProjectID == "" && t.RootRunID != "" {
+			if rr, err := s.store.GetRun(ctx, t.RootRunID); err == nil {
+				t.ProjectID = rr.ProjectID
+			}
+		}
+		out, err := s.store.CreateTeamTask(ctx, t)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.publish("run.updated", out.ProjectID, out.RootRunID, "Added task "+out.ID)
+		writeJSON(w, http.StatusCreated, out)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 

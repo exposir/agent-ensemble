@@ -52,11 +52,13 @@ const emptyOverview: OverviewData = {
     projects: 0,
     pending_runs: 0,
     running_runs: 0,
+    idle_runs: 0,
     waiting_runs: 0,
     done_runs: 0,
     failed_runs: 0,
     pending_approvals: 0,
     total_posts: 0,
+    open_tasks: 0,
     enabled_schedules: 0,
     total_spend_usd: 0,
   },
@@ -65,6 +67,7 @@ const emptyOverview: OverviewData = {
   approvals: [],
   posts: [],
   schedules: [],
+  tasks: [],
 };
 
 interface EnsembleState {
@@ -139,6 +142,7 @@ export const useEnsembleStore = create<EnsembleState>()(
           approvals: Array.isArray(data?.approvals) ? data.approvals : [],
           posts: Array.isArray(data?.posts) ? data.posts : [],
           schedules: Array.isArray(data?.schedules) ? data.schedules : [],
+          tasks: Array.isArray(data?.tasks) ? data.tasks : [],
         };
         let nextRunId = cur.selectedRunId;
         let nextProjId = cur.selectedProjId;
@@ -155,10 +159,12 @@ export const useEnsembleStore = create<EnsembleState>()(
           nextProjId = defP ? defP.id : null;
         }
         if (!nextRunId && runs.length > 0 && cur.overview.runs.length === 0) {
+          const roots = runs.filter((r) => !r.parent_run_id);
           const pick =
-            runs.find((r) => r.status === "waiting_approval") ||
-            runs.find((r) => r.status === "running") ||
-            runs.find((r) => !r.parent_run_id) ||
+            roots.find((r) => r.status === "waiting_approval") ||
+            roots.find((r) => r.status === "running") ||
+            roots.find((r) => r.status === "idle") ||
+            roots[0] ||
             runs[0];
           if (pick) {
             nextRunId = pick.id;

@@ -13,7 +13,7 @@ The host enforces isolated branch sandboxes, hard blocks on `git push` / main-br
 4. **Resource Meter (`ensemble meter`)**: Reports real USD spend and token counts (defaulting to `peer` + `group/deepseek1214`), depth, active runs, and elapsed time.
 
 ### What the Models Own
-1. **Autonomous Team Debate & Decision (`--mode team`, default)**: Top-level runs default to Team mode—spawning independent teammates for competing hypotheses, waking teammates in warm sessions for multi-round cross-examination via `ensemble ask-peer <teammate_id> "..."`, and recording the converged decision autonomously via `ensemble decide-team` (enforced by a host convergence gate). Use `--mode solo` for quick single-session tasks.
+1. **Flat Peer-to-Peer Agent Teams (`--mode team`, default)**: Modeled on decentralized Agent Teams rather than scripted role-play debates. Any team shares a **live peer roster** (`ensemble peers`), an atomic **shared task list** (`ensemble task add|list|claim|done` with `--blocked-by` dependency unblocking), and a **direct peer-to-peer mailbox** (`ensemble msg send <peer>` / `ensemble msg broadcast`). Teammates run asynchronously and persist in `idle` between turns—automatically waking in their warm sessions whenever another peer messages them or a downstream task unblocks, without the Lead relaying messages. Small tasks settle in one turn with zero forced debate gates; teams close cleanly (`ensemble team close`) or auto-settle on natural quiescence. Use `--mode solo` for standalone single-session runs.
 2. **On-Demand Sub-Sessions (`ensemble spawn --wait` / `ensemble wait`)**: When parallel investigation or an independent review is useful, the agent spawns child runs directly from its shell and waits for results. Using `--sandbox readonly` within the same project automatically opens the parent run's worktree so reviewers see uncommitted changes directly.
 3. **Warm Session Steering (`ensemble steer`)**: Send follow-up instructions to a finished run at high priority (`90`) inside the same worktree and persistent session without cold-starting. Every prompt/response turn is preserved in `run.turns` alongside cumulative token, cost, and duration metrics.
 4. **Live Output, Diff, Land & Cleanup**: Tail in-flight stdout/stderr and streaming `peer` output via `ensemble logs [-f] <run_id>` (or live in the Web UI), inspect full diffs including untracked files via `ensemble diff <run_id>`, merge completed worktrees cleanly into the main repo via `ensemble land <run_id>`, and prune finished sandboxes via `ensemble clean` / `ensemble gc`.
@@ -54,9 +54,13 @@ ensemble land run_xxxxxxxx   # commits worktree changes, merges into myapp, and 
 
 # 6. CLI commands available to agents inside their shell:
 ensemble meter
-ensemble spawn --label blind-review --sandbox readonly --wait "Audit internal/limit for race conditions"
-ensemble post --tag finding --ref "limit.go:42" "Verified monotonic clock behavior"
-ensemble board --grep "monotonic" --tail 10
+ensemble peers
+ensemble task add --title "Audit lock paths" --blocked-by task_xxxx "Verify concurrent access"
+ensemble task claim
+ensemble msg send reviewer --kind critique --ref "limit.go:42" "Does monotonic clock hold across sleep?"
+ensemble msg broadcast "Benchmarks finished; ready to synthesize"
+ensemble spawn --label blind-review --sandbox readonly "Claim open audit task and challenge peers directly"
+ensemble team close --chosen "Adopt token bucket with monotonic clock" --ref "limit.go:42"
 ensemble approve --title "Push branch to origin" --exec "git push -u origin HEAD" --recommend A --wait
 
 # 7. Review and resolve pending approvals (host executes --exec on approval)

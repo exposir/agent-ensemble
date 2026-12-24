@@ -79,6 +79,7 @@ func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 
 	parentRun, err := st.CreateRun(ctx, store.Run{
 		ProjectID: proj.ID,
+		Mode:      store.RunModeSolo,
 		Label:     "parent",
 		Goal:      parentScript,
 	})
@@ -127,8 +128,8 @@ func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
 		t.Fatal(err)
 	}
-	if ov.Stats.DoneRuns != 2 || ov.Stats.TotalPosts != 2 {
-		t.Fatalf("expected 2 done runs and 2 board posts (parent post + child auto-hypothesis), got %+v", ov.Stats)
+	if ov.Stats.DoneRuns != 2 || ov.Stats.TotalPosts != 1 {
+		t.Fatalf("expected 2 done runs and 1 board post, got %+v", ov.Stats)
 	}
 	foundChild := false
 	for _, r := range ov.Runs {
@@ -296,14 +297,14 @@ func TestMultiAgentPeerCrossExaminationAndAutonomousDecision(t *testing.T) {
 	}
 	defer st.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx := context.Background()
+	dCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{
 		PollInterval: 30 * time.Millisecond,
 		MaxGlobal:    6,
 	}, log.New(io.Discard, "", 0))
-	go func() { _ = d.Run(ctx) }()
 
 	proj, _ := st.GetProject(ctx, "teamrepo")
 
@@ -318,43 +319,72 @@ func TestMultiAgentPeerCrossExaminationAndAutonomousDecision(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Teammate run (initially outputs round-1 proposal, then gets woken via ask-peer for round-2 rebuttal!).
+	// Seed shared tasks with dependency t1 -> t2 so the team stays open in idle after Turn 1.
+	t1, err := st.CreateTeamTask(ctx, store.TeamTask{RootRunID: lead.ID, ProjectID: proj.ID, Title: "Audit cache locking", CreatedBy: lead.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t2, err := st.CreateTeamTask(ctx, store.TeamTask{RootRunID: lead.ID, ProjectID: proj.ID, Title: "Verify sharded mutex benchmark", BlockedBy: []string{t1.ID}, CreatedBy: lead.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Teammate run enters persistent idle after Turn 1.
 	mate, err := st.CreateRun(ctx, store.Run{
-		ProjectID:    proj.ID,
-		ParentRunID:  lead.ID,
-		Depth:        1,
-		Mode:         store.RunModeSolo,
-		Label:        "proposer",
-		SandboxMode:  store.SandboxReadonly,
-		Goal:         `echo "PROPOSAL: global RWLock"`,
+		ProjectID:   proj.ID,
+		ParentRunID: lead.ID,
+		Depth:       1,
+		Mode:        store.RunModeSolo,
+		Label:       "proposer",
+		SandboxMode: store.SandboxReadonly,
+		Goal:        `echo "PROPOSAL: global RWLock"`,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := waitForRuns(ctx, st, []string{lead.ID, mate.ID}, 8*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	// Run Turn 1 of lead + mate cleanly to idle (without auto-waking ShellRunner with markdown task prompts).
+	d.Tick(dCtx)
+	d.WaitIdle()
 
-	// Cross-examine teammate via CLI `ask-peer` (Note: ShellRunner executes Goal as shell script,
-	// so pass a valid shell rebuttal command when testing with ShellRunner; LLM runners pass natural prose).
+	// Exercise the full flat Peer-to-Peer Mesh CLI: peers, shared task list with blocked_by,
+	// direct peer-to-peer mailbox send/broadcast/inbox, decide-team, and team close!
 	t.Setenv("ENSEMBLE_RUN_ID", lead.ID)
 	t.Setenv("ENSEMBLE_ROOT_RUN_ID", lead.ID)
 	t.Setenv("ENSEMBLE_PROJECT", "teamrepo")
-	// Note: cmdAskPeer embeds Recent Team Discussion Context before Goal, so for LLM runners it's natural text;
-	// verify store+API+decide-team directly and test cmdDecideTeam & team debate posts end-to-end:
-	runMain([]string{"--home", homeDir, "post", "--kind", "hypothesis", "--ref", "cache.go:1", "Proposal A: RWLock vs Proposal B: 16-way sharded mutex"})
-	runMain([]string{"--home", homeDir, "post", "--kind", "critique", "--to", "proposer", "--ref", "cache.go:1", "RWLock starves writers under 50% write ratio"})
-	runMain([]string{"--home", homeDir, "post", "--kind", "rebuttal", "--to", "skeptic", "Verified benchmark: conceding RWLock, adopting 16-way sharded mutex"})
-	runMain([]string{"--home", homeDir, "decide-team", "--title", "Cache Concurrency Strategy", "--chosen", "16-way sharded sync.Mutex", "--rejected", "Global sync.RWMutex (writer starvation under burst load)", "--ref", "cache.go:1"})
+
+	runMain([]string{"--home", homeDir, "peers"})
+	runMain([]string{"--home", homeDir, "task", "list"})
+	runMain([]string{"--home", homeDir, "task", "claim", t1.ID})
+	runMain([]string{"--home", homeDir, "task", "done", t1.ID, "--result", "Found RWLock writer starvation"})
+
+	// Direct peer-to-peer message from mate -> lead, plus broadcast!
+	t.Setenv("ENSEMBLE_RUN_ID", mate.ID)
+	runMain([]string{"--home", homeDir, "task", "claim", t2.ID})
+	runMain([]string{"--home", homeDir, "task", "done", t2.ID, "--result", "16-way sharded mutex 3.2x faster"})
+	runMain([]string{"--home", homeDir, "msg", "send", "lead", "--kind", "rebuttal", "--ref", "cache.go:1", "Benchmark verified: conceding RWLock, adopting 16-way sharded mutex"})
+	runMain([]string{"--home", homeDir, "msg", "broadcast", "--ref", "cache.go:1", "All tasks verified; ready to close"})
+
+	t.Setenv("ENSEMBLE_RUN_ID", lead.ID)
+	runMain([]string{"--home", homeDir, "msg", "inbox"})
+	runMain([]string{"--home", homeDir, "team", "close", "--chosen", "16-way sharded sync.Mutex", "--rejected", "Global sync.RWMutex (writer starvation)", "--ref", "cache.go:1"})
 	t.Setenv("ENSEMBLE_RUN_ID", "")
 	t.Setenv("ENSEMBLE_ROOT_RUN_ID", "")
 	t.Setenv("ENSEMBLE_PROJECT", "")
 
-	// Verify team debate stream & decision were recorded AND appended to STATE.md!
+	// Verify team mailbox stream, shared tasks, team closure, and STATE.md update!
 	teamPosts, err := st.ListTeamPosts(ctx, lead.ID)
-	if err != nil || len(teamPosts) != 5 || !st.HasDecisionPost(ctx, lead.ID) {
-		t.Fatalf("expected 5 ordered team debate/decision posts, got %d: %+v", len(teamPosts), teamPosts)
+	if err != nil || len(teamPosts) != 3 || !st.HasDecisionPost(ctx, lead.ID) {
+		t.Fatalf("expected 3 ordered team mailbox/decision posts, got %d: %+v", len(teamPosts), teamPosts)
+	}
+	openCnt, inProgCnt, doneCnt, _ := st.CountTeamTasksByStatus(ctx, lead.ID)
+	if openCnt != 0 || inProgCnt != 0 || doneCnt != 2 {
+		t.Fatalf("expected 2 done shared tasks, got open=%d in_progress=%d done=%d", openCnt, inProgCnt, doneCnt)
+	}
+	closedLead, _ := st.GetRun(ctx, lead.ID)
+	closedMate, _ := st.GetRun(ctx, mate.ID)
+	if closedLead.Status != store.RunDone || closedMate.Status != store.RunDone {
+		t.Fatalf("expected team close to mark all peers Done, got lead=%s mate=%s", closedLead.Status, closedMate.Status)
 	}
 	stateBytes, _ := os.ReadFile(st.StateFilePath("teamrepo"))
 	if !strings.Contains(string(stateBytes), "16-way sharded sync.Mutex") {

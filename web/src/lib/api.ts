@@ -10,6 +10,7 @@ import type {
   RunMode,
   SandboxMode,
   StateFileResponse,
+  TeamTask,
 } from "../types";
 
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -71,6 +72,24 @@ export const api = {
       `/api/runs/${encodeURIComponent(id)}/cancel`,
       { method: "POST" },
     ),
+
+  closeTeam: (id: string) =>
+    requestJSON<{ status: string; closed: number }>(
+      `/api/runs/${encodeURIComponent(id)}/close`,
+      { method: "POST" },
+    ),
+
+  createTask: (payload: {
+    root_run_id: string;
+    title: string;
+    body?: string;
+    blocked_by?: string[];
+  }) =>
+    requestJSON<TeamTask>("/api/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
 
   setRunPriority: (id: string, priority: number) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}/priority`, {

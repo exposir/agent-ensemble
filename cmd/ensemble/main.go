@@ -58,8 +58,16 @@ func runMain(args []string) {
 		fmt.Printf("Initialized agent-ensemble home at %s\nDB: %s\n", st.HomeDir(), st.DBPath())
 	case "project":
 		cmdProject(ctx, st, rest)
-	case "goal", "spawn", "team":
+	case "goal", "spawn":
 		cmdSpawn(ctx, st, cmd, rest)
+	case "team":
+		cmdTeamCommand(ctx, st, rest)
+	case "peers", "peer":
+		cmdPeers(ctx, st, rest)
+	case "task", "tasks":
+		cmdTask(ctx, st, rest)
+	case "msg", "mail":
+		cmdMsg(ctx, st, rest)
 	case "steer":
 		cmdSteer(ctx, st, rest)
 	case "ask-peer":
@@ -127,8 +135,12 @@ Workspace & Host:
   status [--json]                             Show global overview
 
 Live Runtime Levers (usable by both humans and live agents in shell):
-  team|goal|spawn [--project P] "<goal>"      Queue an autonomous run (root runs default to --mode team; children default to solo)
-  ask-peer <teammate_id> "<challenge>"        Wake a teammate in its warm session for cross-examination & return its rebuttal
+  team|goal|spawn [--project P] "<goal>"      Queue an autonomous run (root defaults to flat peer-to-peer team; spawn is async by default)
+  peers [--root RUN] [--json]                 List live team roster (lead + persistent teammates & statuses)
+  task add|list|claim|done|fail [flags]       Shared team task list with --blocked-by dependencies & atomic self-claiming
+  msg send|broadcast|inbox [flags]            Direct peer-to-peer mailbox messaging (auto-wakes idle recipients)
+  team close [--summary "..."]                Close an active team and transition all idle peers cleanly to done
+  ask-peer <teammate_id> "<challenge>"        Legacy sync peer challenge (prefer 'msg send' for flat async peer-to-peer mesh)
   decide-team --chosen "..." --rejected "..." Record the team's converged autonomous decision (and append to STATE.md)
   steer <run_id> [--wait] "<follow-up>"       Continue a finished run in its same worktree & warm session (priority 90)
   wait [--timeout 30m] <run_id...>            Wait for parallel runs to reach terminal state
@@ -379,7 +391,7 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 		fatal("%v", err)
 	}
 	final := res[0]
-	if final.Status != store.RunDone {
+	if final.Status != store.RunDone && final.Status != store.RunIdle {
 		fmt.Fprintf(os.Stderr, "run %s ended with status=%s error=%s\n", final.ID, final.Status, final.LastError)
 		if final.Output != "" {
 			fmt.Println(final.Output)
@@ -631,7 +643,7 @@ func cmdSteer(ctx context.Context, st *store.Store, args []string) {
 		fatal("%v", err)
 	}
 	final := res[0]
-	if final.Status != store.RunDone {
+	if final.Status != store.RunDone && final.Status != store.RunIdle {
 		fmt.Fprintf(os.Stderr, "run %s ended with status=%s error=%s\n", final.ID, final.Status, final.LastError)
 		if final.Output != "" {
 			fmt.Println(final.Output)
@@ -685,7 +697,8 @@ func waitForRuns(ctx context.Context, st *store.Store, ids []string, timeout tim
 				return nil, err
 			}
 			out = append(out, r)
-			if !r.Status.IsTerminal() {
+			turnSettled := r.Status == store.RunIdle && len(r.Turns) > 0 && r.Turns[len(r.Turns)-1].FinishedAt != nil
+			if !r.Status.IsTerminal() && !turnSettled {
 				allDone = false
 			}
 		}

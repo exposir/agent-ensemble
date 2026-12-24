@@ -6,8 +6,10 @@ import {
   ChevronDown,
   ChevronRight,
   Layers,
+  ListTodo,
+  Mail,
   MessageSquareMore,
-  Scale,
+  Radio,
   ShieldCheck,
   Terminal,
   Users,
@@ -28,6 +30,7 @@ import { useEnsembleStore } from "../store/use-ensemble-store";
 import type { Post } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
 import { ComposerBar } from "./ComposerBar";
+import { TeamTaskBoardCard } from "./TeamTaskBoardCard";
 import { Badge, Button, StatusDot } from "./ui/primitives";
 import { WorktreeDiffCard } from "./WorktreeDiffCard";
 
@@ -109,6 +112,13 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     () => teamPosts.filter((p) => p.kind !== "decision"),
     [teamPosts],
   );
+  const teamTasks = useMemo(
+    () =>
+      rootRunId
+        ? overview.tasks.filter((t) => t.root_run_id === rootRunId)
+        : [],
+    [overview.tasks, rootRunId],
+  );
 
   const runApprovals = useMemo(
     () =>
@@ -169,30 +179,60 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   }, [curRun]);
 
   const renderPostBadge = (p: Post) => {
+    const toLabel =
+      p.to_run === "*" ? "全队广播" : p.to_run ? resolveActor(p.to_run) : "";
     switch (p.kind) {
+      case "broadcast":
+        return (
+          <Badge tone="blue">
+            <Radio className="h-3 w-3" />
+            {resolveActor(p.from_run)} → 全队
+          </Badge>
+        );
+      case "message":
+        return (
+          <Badge tone="blue">
+            <Mail className="h-3 w-3" />
+            直连 {resolveActor(p.from_run)}
+            {toLabel ? ` → ${toLabel}` : ""}
+          </Badge>
+        );
       case "critique":
         return (
           <Badge tone="amber">
-            交叉质询 {resolveActor(p.from_run)}
-            {p.to_run ? ` → ${resolveActor(p.to_run)}` : ""}
+            质询 {resolveActor(p.from_run)}
+            {toLabel ? ` → ${toLabel}` : ""}
           </Badge>
         );
       case "rebuttal":
         return (
           <Badge tone="purple">
-            反驳回应 {resolveActor(p.from_run)}
-            {p.to_run ? ` → ${resolveActor(p.to_run)}` : ""}
+            回应 {resolveActor(p.from_run)}
+            {toLabel ? ` → ${toLabel}` : ""}
           </Badge>
         );
+      case "finding":
       case "hypothesis":
         return (
-          <Badge tone="blue">立场提案 · {resolveActor(p.from_run)}</Badge>
+          <Badge tone="blue">实证发现 · {resolveActor(p.from_run)}</Badge>
         );
       default:
         return (
           <Badge tone="neutral">黑板同步 · {resolveActor(p.from_run)}</Badge>
         );
     }
+  };
+
+  const renderTurnLabel = (
+    createdBy: string | undefined,
+    seq: number,
+    isFirst: boolean,
+  ) => {
+    if (isFirst) return `Turn #${seq || 1}`;
+    if (createdBy === "mailbox") return `邮箱唤醒 #${seq}`;
+    if (createdBy === "task-board") return `任务解锁唤醒 #${seq}`;
+    if (createdBy === "team-quiesced") return `全队收敛汇总 #${seq}`;
+    return `Steer #${seq}`;
   };
 
   return (
@@ -221,23 +261,24 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
               <div className="grid gap-2.5 pt-2 sm:grid-cols-3">
                 <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
                   <div className="mb-1 flex items-center gap-1.5 text-[12px] font-medium">
-                    <Users className="h-3.5 w-3.5 text-[var(--purple)]" />
-                    多视角并行博弈
+                    <Mail className="h-3.5 w-3.5 text-[var(--purple)]" />
+                    平级点对点邮箱直连
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--subtle-foreground)]">
-                    主控 Lead 自动派生不同立场队友并行取证，通过{" "}
-                    <code>ask-peer</code> 多轮热会话交叉质询。
+                    队友间通过 <code>msg send</code> / <code>broadcast</code>{" "}
+                    直连互怼，收到邮件自动从 <code>idle</code>{" "}
+                    热唤醒，不经 Lead 转述。
                   </p>
                 </div>
 
                 <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
                   <div className="mb-1 flex items-center gap-1.5 text-[12px] font-medium">
-                    <Scale className="h-3.5 w-3.5 text-[var(--green)]" />
-                    零介入自治拍板
+                    <ListTodo className="h-3.5 w-3.5 text-[var(--green)]" />
+                    共享任务池原子自认领
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--subtle-foreground)]">
-                    证据收敛后调用 <code>decide-team</code>{" "}
-                    直接落盘架构决策与验证结论，无需人工盯盘。
+                    共享 <code>team_tasks</code> 支持依赖解锁，空闲队友自动醒来{" "}
+                    <code>task claim</code> 推进，全队自然收敛。
                   </p>
                 </div>
 
@@ -279,10 +320,23 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                   <React.Fragment key={t.seq || idx}>
                     <div className="ml-auto w-full max-w-[86%] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-4 py-3">
                       <div className="mb-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[var(--subtle-foreground)]">
-                        <Badge tone={isFirst ? "neutral" : "blue"} mono>
-                          {isFirst
-                            ? `Turn #${t.seq || 1}`
-                            : `Steer #${t.seq || idx + 1}`}
+                        <Badge
+                          tone={
+                            isFirst
+                              ? "neutral"
+                              : t.created_by === "mailbox"
+                                ? "purple"
+                                : t.created_by === "team-quiesced"
+                                  ? "green"
+                                  : "blue"
+                          }
+                          mono
+                        >
+                          {renderTurnLabel(
+                            t.created_by,
+                            t.seq || idx + 1,
+                            isFirst,
+                          )}
                         </Badge>
                         <span>{t.created_by || curRun.created_by}</span>
                         <span>·</span>
@@ -306,6 +360,16 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                       )}
                     </div>
 
+                    {isFirst && !curRun.parent_run_id && (
+                      <TeamTaskBoardCard
+                        rootRunId={rootRunId}
+                        tasks={teamTasks}
+                        resolveActor={resolveActor}
+                        allowAdd={!isTerminalStatus(curRun.status)}
+                        onRefresh={onRefresh}
+                      />
+                    )}
+
                     {isFirst && childRuns.length > 0 && (
                       <section className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)]">
                         <button
@@ -315,7 +379,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         >
                           <span className="flex items-center gap-2">
                             <Users className="h-3.5 w-3.5 text-[var(--purple)]" />
-                            派生讨论队友 ({childRuns.length})
+                            平级常驻队友 ({childRuns.length})
                           </span>
                           {teammatesOpen ? (
                             <ChevronDown className="h-3.5 w-3.5 text-[var(--subtle-foreground)]" />
@@ -379,7 +443,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                           >
                             <span className="flex items-center gap-2">
                               <MessageSquareMore className="h-3.5 w-3.5 text-[var(--amber)]" />
-                              多智能体交叉辩论与质询 ({debatePosts.length})
+                              点对点邮箱与协作记录 ({debatePosts.length})
                             </span>
                             {debateOpen ? (
                               <ChevronDown className="h-3.5 w-3.5 text-[var(--subtle-foreground)]" />
@@ -453,8 +517,10 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         </section>
                       ))}
 
-                    {isLast && !isTerminalStatus(curRun.status) && (
-                      <section className="rounded-[var(--radius-lg)] border border-[var(--blue-border)] bg-[var(--surface)] p-3">
+                    {isLast &&
+                      !isTerminalStatus(curRun.status) &&
+                      curRun.status !== "idle" && (
+                        <section className="rounded-[var(--radius-lg)] border border-[var(--blue-border)] bg-[var(--surface)] p-3">
                         <div className="mb-2 flex items-center justify-between text-[11.5px]">
                           <span className="flex items-center gap-2 font-medium text-[var(--blue)]">
                             <StatusDot status="running" />

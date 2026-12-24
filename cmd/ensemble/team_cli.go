@@ -1,0 +1,449 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/exposir/agent-ensemble/internal/store"
+)
+
+func resolveActiveRootID(ctx context.Context, st *store.Store, explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return st.ResolveRootRunID(ctx, s)
+	}
+	if s := strings.TrimSpace(os.Getenv("ENSEMBLE_ROOT_RUN_ID")); s != "" {
+		return st.ResolveRootRunID(ctx, s)
+	}
+	if s := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID")); s != "" {
+		return st.ResolveRootRunID(ctx, s)
+	}
+	return ""
+}
+
+func cmdPeers(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("peers", flag.ExitOnError)
+	rootFlag := fs.String("root", "", "root run ID (defaults to current team)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	rootID := resolveActiveRootID(ctx, st, *rootFlag)
+	if rootID == "" {
+		fatal("usage: ensemble peers --root <root_run_id> (or run inside a team agent shell)")
+	}
+	peers, err := st.ListTeamPeers(ctx, rootID)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(peers, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	if len(peers) == 0 {
+		fmt.Println("No peers in team.")
+		return
+	}
+	tasks, _ := st.ListTeamTasks(ctx, rootID)
+	inProgByOwner := map[string]string{}
+	for _, t := range tasks {
+		if t.Status == store.TaskInProgress && t.OwnerRunID != "" {
+			inProgByOwner[t.OwnerRunID] = fmt.Sprintf("%s:%s", t.ID, trimLine(t.Title, 40))
+		}
+	}
+	for _, p := range peers {
+		role := "peer"
+		if p.Depth == 0 {
+			role = "lead"
+		}
+		name := p.Label
+		if name == "" {
+			name = p.ID
+		}
+		curTask := ""
+		if ct, ok := inProgByOwner[p.ID]; ok {
+			curTask = "  working=" + ct
+		}
+		fmt.Printf("%-22s %-13s role=%-4s status=%-10s turns=%-2d branch=%s%s\n",
+			name, p.ID, role, p.Status, len(p.Turns), p.BranchName, curTask)
+	}
+}
+
+func cmdTask(ctx context.Context, st *store.Store, args []string) {
+	if len(args) == 0 {
+		fatal("usage: ensemble task <add|list|claim|done|fail> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "add":
+		fs := flag.NewFlagSet("task add", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		title := fs.String("title", "", "short task title")
+		blockedBy := fs.String("blocked-by", "", "comma-separated dependency task IDs")
+		prio := fs.Int("priority", 50, "task priority (higher claimed first)")
+		_ = fs.Parse(rest)
+
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		if rootID == "" {
+			fatal("task add requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
+		tTitle := strings.TrimSpace(*title)
+		if tTitle == "" {
+			tTitle = trimLine(body, 96)
+		}
+		if tTitle == "" {
+			fatal("usage: ensemble task add [--title \"...\"] [--blocked-by task_a,task_b] \"<details>\"")
+		}
+		var deps []string
+		for _, d := range strings.Split(*blockedBy, ",") {
+			if s := strings.TrimSpace(d); s != "" {
+				deps = append(deps, s)
+			}
+		}
+		var projID string
+		if rr, err := st.GetRun(ctx, rootID); err == nil {
+			projID = rr.ProjectID
+		}
+		createdBy := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+		if createdBy == "" {
+			createdBy = "human"
+		}
+		t, err := st.CreateTeamTask(ctx, store.TeamTask{
+			RootRunID: rootID,
+			ProjectID: projID,
+			Title:     tTitle,
+			Body:      body,
+			Priority:  *prio,
+			BlockedBy: deps,
+			CreatedBy: createdBy,
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("%s\t[%s]\t%s\n", t.ID, t.Status, t.Title)
+
+	case "list", "ls":
+		fs := flag.NewFlagSet("task list", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		asJSON := fs.Bool("json", false, "output JSON")
+		_ = fs.Parse(rest)
+
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		tasks, err := st.ListTeamTasks(ctx, rootID)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if *asJSON {
+			b, _ := json.MarshalIndent(tasks, "", "  ")
+			fmt.Println(string(b))
+			return
+		}
+		if len(tasks) == 0 {
+			fmt.Println("No tasks on shared board.")
+			return
+		}
+		for _, t := range tasks {
+			owner := t.OwnerRunID
+			if owner == "" {
+				owner = "-"
+			}
+			deps := ""
+			if len(t.BlockedBy) > 0 {
+				deps = fmt.Sprintf(" blocked_by=%v", t.BlockedBy)
+			}
+			fmt.Printf("%-14s %-11s prio=%-3d owner=%-13s %s%s\n", t.ID, t.Status, t.Priority, owner, t.Title, deps)
+			if t.Result != "" {
+				fmt.Printf("   result: %s\n", trimLine(t.Result, 180))
+			}
+		}
+
+	case "claim":
+		fs := flag.NewFlagSet("task claim", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		ownerFlag := fs.String("owner", os.Getenv("ENSEMBLE_RUN_ID"), "claiming run ID")
+		_ = fs.Parse(rest)
+
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		owner := strings.TrimSpace(*ownerFlag)
+		if owner == "" {
+			owner = "human"
+		}
+		taskID := ""
+		if fs.NArg() > 0 {
+			taskID = strings.TrimSpace(fs.Arg(0))
+		}
+		if rootID == "" && taskID != "" {
+			if t, err := st.GetTeamTask(ctx, taskID); err == nil {
+				rootID = t.RootRunID
+			}
+		}
+		if rootID == "" {
+			fatal("task claim requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		claimed, err := st.ClaimTeamTask(ctx, rootID, owner, taskID)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if claimed == nil {
+			fmt.Println("No unblocked open tasks available.")
+			return
+		}
+		fmt.Printf("Claimed %s: %s\n", claimed.ID, claimed.Title)
+		if claimed.Body != "" && claimed.Body != claimed.Title {
+			fmt.Println(claimed.Body)
+		}
+
+	case "done", "fail":
+		if len(rest) < 1 {
+			fatal("usage: ensemble task %s <task_id> [--result \"...\"]", sub)
+		}
+		taskID := rest[0]
+		fs := flag.NewFlagSet("task "+sub, flag.ExitOnError)
+		result := fs.String("result", "", "summary of outcome / evidence")
+		_ = fs.Parse(rest[1:])
+		resText := strings.TrimSpace(*result)
+		if resText == "" && fs.NArg() > 0 {
+			resText = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		}
+		stVal := store.TaskDone
+		if sub == "fail" {
+			stVal = store.TaskFailed
+		}
+		t, err := st.CompleteTeamTask(ctx, taskID, stVal, resText)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Marked %s as %s\n", t.ID, t.Status)
+		if stVal == store.TaskDone {
+			if unblocked, _ := st.ListUnblockedOpenTasks(ctx, t.RootRunID); len(unblocked) > 0 {
+				var ids []string
+				for _, u := range unblocked {
+					ids = append(ids, fmt.Sprintf("%s(%s)", u.ID, trimLine(u.Title, 40)))
+				}
+				fmt.Printf("Unblocked open tasks: %s\n", strings.Join(ids, ", "))
+			}
+		}
+
+	default:
+		fatal("unknown task subcommand: %s (expected add|list|claim|done|fail)", sub)
+	}
+}
+
+func cmdMsg(ctx context.Context, st *store.Store, args []string) {
+	if len(args) == 0 {
+		fatal("usage: ensemble msg <send|broadcast|inbox> [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "send":
+		if len(rest) < 1 {
+			fatal("usage: ensemble msg send <peer_name_or_id|lead> [--kind message|critique|rebuttal|finding] [--ref file:line] \"<message>\"")
+		}
+		targetRef := rest[0]
+		fs := flag.NewFlagSet("msg send", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		kind := fs.String("kind", "message", "message kind (message|critique|rebuttal|finding)")
+		ref := fs.String("ref", "", "optional file:line or commit reference")
+		_ = fs.Parse(rest[1:])
+		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
+		if body == "" {
+			fatal("message body is required")
+		}
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		if rootID == "" && strings.HasPrefix(targetRef, "run_") {
+			rootID = st.ResolveRootRunID(ctx, targetRef)
+		}
+		if rootID == "" {
+			fatal("msg send requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		target, err := st.ResolveTeamPeer(ctx, rootID, targetRef)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fromRun := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+		if fromRun == "" {
+			fromRun = "human"
+		}
+		p, err := st.PostMessage(ctx, store.Post{
+			ProjectID: target.ProjectID,
+			RootRunID: rootID,
+			Channel:   "team:" + rootID,
+			FromRun:   fromRun,
+			ToRun:     target.ID,
+			Kind:      *kind,
+			Tag:       *kind,
+			Ref:       strings.TrimSpace(*ref),
+			Body:      body,
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		targetName := target.ID
+		if target.Label != "" {
+			targetName = fmt.Sprintf("%s(%s)", target.Label, target.ID)
+		}
+		fmt.Printf("Sent #%d to %s (auto-delivered when peer is idle)\n", p.Seq, targetName)
+
+	case "broadcast":
+		fs := flag.NewFlagSet("msg broadcast", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		kind := fs.String("kind", "broadcast", "message kind")
+		ref := fs.String("ref", "", "optional file:line or commit reference")
+		_ = fs.Parse(rest)
+		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
+		if body == "" {
+			fatal("broadcast message body is required")
+		}
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		if rootID == "" {
+			fatal("msg broadcast requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		var projID string
+		if rr, err := st.GetRun(ctx, rootID); err == nil {
+			projID = rr.ProjectID
+		}
+		fromRun := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+		if fromRun == "" {
+			fromRun = "human"
+		}
+		p, err := st.PostMessage(ctx, store.Post{
+			ProjectID: projID,
+			RootRunID: rootID,
+			Channel:   "team:" + rootID,
+			FromRun:   fromRun,
+			ToRun:     "*",
+			Kind:      *kind,
+			Tag:       *kind,
+			Ref:       strings.TrimSpace(*ref),
+			Body:      body,
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Broadcast #%d to team %s\n", p.Seq, rootID)
+
+	case "inbox":
+		fs := flag.NewFlagSet("msg inbox", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		ack := fs.Bool("ack", true, "mark fetched messages as delivered/read")
+		_ = fs.Parse(rest)
+		runID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		if runID == "" {
+			runID = rootID
+		}
+		if rootID == "" || runID == "" {
+			fatal("msg inbox requires ENSEMBLE_RUN_ID or --root")
+		}
+		var (
+			msgs []store.Post
+			err  error
+		)
+		if *ack {
+			msgs, err = st.PopUndeliveredMail(ctx, rootID, runID)
+		} else {
+			msgs, err = st.PeekUndeliveredMail(ctx, rootID, runID)
+		}
+		if err != nil {
+			fatal("%v", err)
+		}
+		if len(msgs) == 0 {
+			fmt.Println("No unread messages.")
+			return
+		}
+		for _, m := range msgs {
+			scope := "direct"
+			if m.ToRun == "*" {
+				scope = "broadcast"
+			}
+			fmt.Printf("#%d [%s %s] from=%s: %s\n", m.Seq, m.Kind, scope, m.FromRun, m.Body)
+		}
+
+	default:
+		fatal("unknown msg subcommand: %s (expected send|broadcast|inbox)", sub)
+	}
+}
+
+func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
+	if len(args) > 0 && args[0] == "close" {
+		fs := flag.NewFlagSet("team close", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root run ID")
+		summary := fs.String("summary", "", "optional final summary / decision")
+		chosen := fs.String("chosen", "", "optional winning decision")
+		rejected := fs.String("rejected", "", "optional falsified alternatives")
+		ref := fs.String("ref", "", "optional file:line or test reference")
+		_ = fs.Parse(args[1:])
+
+		rootID := resolveActiveRootID(ctx, st, *rootFlag)
+		if rootID == "" && fs.NArg() > 0 && strings.HasPrefix(fs.Arg(0), "run_") {
+			rootID = st.ResolveRootRunID(ctx, fs.Arg(0))
+		}
+		if rootID == "" {
+			fatal("usage: ensemble team close [--root <root_run_id>] [--summary \"...\"]")
+		}
+
+		decText := strings.TrimSpace(*chosen)
+		if decText == "" {
+			decText = strings.TrimSpace(*summary)
+		}
+		if decText != "" {
+			var body strings.Builder
+			fmt.Fprintf(&body, "最终决策：%s", decText)
+			if strings.TrimSpace(*rejected) != "" {
+				fmt.Fprintf(&body, "\n排除方案与依据：%s", strings.TrimSpace(*rejected))
+			}
+			var proj store.Project
+			var pid string
+			if rr, err := st.GetRun(ctx, rootID); err == nil {
+				pid = rr.ProjectID
+				if p, perr := st.GetProject(ctx, pid); perr == nil {
+					proj = p
+				}
+			}
+			from := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+			if from == "" {
+				from = rootID
+			}
+			_, _ = st.PostMessage(ctx, store.Post{
+				ProjectID: pid,
+				RootRunID: rootID,
+				Channel:   "team:" + rootID,
+				FromRun:   from,
+				Kind:      "decision",
+				Tag:       "decision",
+				Ref:       strings.TrimSpace(*ref),
+				Body:      body.String(),
+			})
+			if proj.Name != "" {
+				if statePath, err := st.EnsureStateFile(proj); err == nil {
+					entry := fmt.Sprintf("\n- [%s] (%s) %s\n", time.Now().Format("2006-01-02 15:04"), from, decText)
+					if f, err := os.OpenFile(statePath, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+						_, _ = f.WriteString(entry)
+						_ = f.Close()
+					}
+				}
+			}
+		}
+
+		n, err := st.CloseTeam(ctx, rootID, true)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Closed team %s (%d peer(s) transitioned to done)\n", rootID, n)
+		return
+	}
+	if len(args) > 0 && args[0] == "status" {
+		cmdPeers(ctx, st, args[1:])
+		return
+	}
+	cmdSpawn(ctx, st, "team", args)
+}

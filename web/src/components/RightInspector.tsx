@@ -225,12 +225,17 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     switch (kind) {
       case "decision":
         return { tone: "green" as const, label: "自治决策" };
+      case "broadcast":
+        return { tone: "blue" as const, label: "全队广播" };
+      case "message":
+        return { tone: "blue" as const, label: "直连邮件" };
       case "critique":
-        return { tone: "amber" as const, label: "交叉质询" };
+        return { tone: "amber" as const, label: "质询" };
       case "rebuttal":
-        return { tone: "purple" as const, label: "反驳回应" };
+        return { tone: "purple" as const, label: "回应" };
+      case "finding":
       case "hypothesis":
-        return { tone: "blue" as const, label: "立场提案" };
+        return { tone: "blue" as const, label: "实证发现" };
       default:
         return { tone: "neutral" as const, label: "记录" };
     }

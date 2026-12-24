@@ -13,7 +13,7 @@
 4. **资源计量（`ensemble meter`）**：默认走 `peer` + `group/deepseek1214`（DeepSeek-V4.1-Flash-1214），汇总真实花费、Token 用量、派生深度与运行耗时。
 
 ### 模型侧负责什么
-1. **多智能体讨论与自主决策（默认 `--mode team`）**：顶层任务默认启用 Team 模式——针对问题拆出多个对立假设或审查视角并发拉起队友（`ensemble spawn`），通过 `ensemble ask-peer <队友ID> "..."` 热唤醒队友展开多轮交叉质询与反驳，最终由模型团队自主收敛并通过 `ensemble decide-team` 落锤记录结论（宿主侧带收敛检查门禁，防止模型偷懒跳过讨论）；简单小事可切 `--mode solo` 单会话直跑。
+1. **平级网状多智能体协作（默认 `--mode team`）**：对标去中心化 Agent Teams 范式，不做预设人设的剧本式辩论，也没有强逼凑人头的硬门禁。团队内所有成员共享实时成员名单（`ensemble peers`）、带依赖解锁的原子共享任务池（`ensemble task add|list|claim|done` + `--blocked-by`）和点对点直连邮箱（`ensemble msg send <队友>` / `ensemble msg broadcast`）。异步派生的队友在每轮结束后进入 `idle` 待命态，一旦收到其他队友直发邮件或下游任务解锁即自动热唤醒继续推进，无需 Lead 居中传话；简单任务一轮直出即完成，多队友任务在全部任务完成且全队空闲后自动结束归档（`ensemble team close`）。单兵任务可用 `--mode solo`。
 2. **按需并发与独立复核（`ensemble spawn --wait` / `ensemble wait`）**：需要并行调研或找一个干净上下文做代码审查时，模型直接在自己的 shell 里调用 `ensemble spawn` 拉起子会话并等待结果。同项目下使用 `--sandbox readonly` 时，子会话会自动进入父会话当前的 worktree，直接查看未提交改动。
 3. **在原会话里继续追问（`ensemble steer`）**：可以给已结束的任务追加补充要求，以更高优先级（`90`）在同一个 worktree 和同一个持久会话里接着跑，不用重新冷启动；每一轮提问与回复都完整保存在 `run.turns` 中，耗时、费用与 Token 按轮累加。
 4. **实时日志、Diff 查看、合入主仓与沙盒清理**：运行中可通过 `ensemble logs [-f] <run_id>` 或 Web 控制台实时查看输出流（含 `peer` 增量输出）并随时取消子进程；跑完后用 `ensemble diff <run_id>` 查看完整改动（含未提交与未跟踪新文件），确认无误后用 `ensemble land <run_id>` 自动提交并合入主仓库，或用 `ensemble clean` / `ensemble gc` 回收旧沙盒。
@@ -54,9 +54,13 @@ ensemble land run_xxxxxxxx   # 自动提交沙盒内改动、合并回 myapp 并
 
 # 6. 模型在运行中可直接调用的命令行工具：
 ensemble meter
-ensemble spawn --label blind-review --sandbox readonly --wait "审查 internal/limit 是否存在并发竞态"
-ensemble post --tag finding --ref "limit.go:42" "已确认使用单调时钟"
-ensemble board --grep "monotonic" --tail 10
+ensemble peers
+ensemble task add --title "审查并发锁路径" --blocked-by task_xxxx "核查竞态与死锁风险"
+ensemble task claim
+ensemble msg send reviewer --kind critique --ref "limit.go:42" "单调时钟在休眠唤醒后是否保持一致？"
+ensemble msg broadcast "压测完成，准备收敛"
+ensemble spawn --label blind-review --sandbox readonly "认领共享任务池中的审查项并直接与队友交叉核验"
+ensemble team close --chosen "采用单调时钟令牌桶实现" --ref "limit.go:42"
 ensemble approve --title "推送分支到远端" --exec "git push -u origin HEAD" --recommend A --wait
 
 # 7. 查看并处理待审批项（批准后由宿主机执行 --exec）

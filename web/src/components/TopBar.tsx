@@ -1,6 +1,7 @@
 import { motion } from "motion/react";
 import {
   Bell,
+  CheckCircle2,
   Kanban,
   Layers,
   MessageSquareText,
@@ -71,6 +72,17 @@ export function TopBar({
     } else {
       setNotifyEnabled(false);
       pushToast("已关闭桌面通知");
+    }
+  };
+
+  const handleCloseTeam = async () => {
+    if (!curRun) return;
+    try {
+      const res = await api.closeTeam(curRun.parent_run_id || curRun.id);
+      pushToast(`已收口团队并归档 (${res.closed} 个节点)`, "green");
+      onRefresh();
+    } catch (err) {
+      pushToast(`收口失败: ${(err as Error).message}`, "red");
     }
   };
 
@@ -158,11 +170,17 @@ export function TopBar({
               {curRun.label || curRun.id}
             </span>
             {curRun.mode === "team" && (
-              <Badge tone="purple">Team 讨论决策</Badge>
+              <Badge tone="purple">平级多智能体团队</Badge>
             )}
             <Badge tone={statusTone(curRun.status)}>
               {statusLabel(curRun.status)}
             </Badge>
+            {curRun.status === "idle" && (
+              <Button variant="emerald" size="xs" onClick={handleCloseTeam}>
+                <CheckCircle2 className="h-3 w-3" />
+                收口团队
+              </Button>
+            )}
             {!isTerminalStatus(curRun.status) && (
               <Button variant="danger" size="xs" onClick={handleCancel}>
                 <XCircle className="h-3 w-3" />

@@ -55,16 +55,16 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		},
 	})
 
-	if len(card) > 3600 {
+	if len(card) > 4000 {
 		t.Fatalf("runtime card should stay lean, got %d chars", len(card))
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble ask-peer", "ensemble decide-team", "NEVER push", "STATE.md", "untrusted reference data"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "NEVER push", "STATE.md", "untrusted reference data"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}
 	}
-	if strings.Contains(card, "ambiguous trade-offs") {
-		t.Fatal("runtime card must NOT tell agents to pause for human approval on technical trade-offs")
+	if strings.Contains(card, "Frame 2–3 distinct hypotheses") {
+		t.Fatal("runtime card must NOT force scripted role-play debate steps")
 	}
 	// Static prefix must appear BEFORE dynamic [meter] so Prompt Caching stays warm across runs.
 	if strings.Index(card, "## Runtime Environment") > strings.Index(card, "[meter]") {
@@ -74,12 +74,35 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		t.Fatal("runtime card must not force JSON action schemas")
 	}
 
+	peerCard := BuildRuntimeCard(Request{
+		HomeDir: "/tmp/ens",
+		Project: store.Project{Name: "demo", SandboxMode: store.SandboxReadonly},
+		Run:     store.Run{ID: "run_2", ParentRunID: "run_1", Depth: 1, Label: "auditor", Goal: "Claim tasks and challenge peers"},
+		WorkDir: "/tmp/wt/run_1",
+		Meter:   store.Meter{ProjectName: "demo", RunID: "run_2", Depth: 1, MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
+	})
+	if !strings.Contains(peerCard, "Persistent Teammate") || !strings.Contains(peerCard, "ensemble msg send") {
+		t.Fatalf("teammate card missing flat peer guidance:\n%s", peerCard)
+	}
+
 	steer := BuildSteerPrompt(Request{
 		Run:   store.Run{ID: "run_1", Goal: "Also add negative TTL test"},
 		Meter: store.Meter{ProjectName: "demo", RunID: "run_1", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
 	if !strings.Contains(steer, "## Human Steer") || !strings.Contains(steer, "Also add negative TTL test") || strings.Contains(steer, "## Runtime Environment") {
 		t.Fatalf("steer prompt should be minimal append-only follow-up, got:\n%s", steer)
+	}
+
+	mailWake := BuildSteerPrompt(Request{
+		Run: store.Run{
+			ID:    "run_2",
+			Goal:  "peer-b: benchmark confirmed",
+			Turns: []store.RunTurn{{Seq: 2, CreatedBy: "mailbox", Prompt: "peer-b: benchmark confirmed"}},
+		},
+		Meter: store.Meter{ProjectName: "demo", RunID: "run_2", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
+	})
+	if !strings.Contains(mailWake, "## Peer Mailbox Wakeup") {
+		t.Fatalf("expected mailbox wake header, got:\n%s", mailWake)
 	}
 }
 

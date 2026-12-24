@@ -62,9 +62,9 @@ func (b *Broker) Publish(ev Event) {
 }
 
 type Config struct {
-	PollInterval    time.Duration
-	MaxGlobal       int
-	EnforceTeamGate bool
+	PollInterval time.Duration
+	MaxGlobal    int
+	MaxTeamTurns int
 }
 
 // Daemon is the thin outer host loop:
@@ -119,11 +119,30 @@ func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
 			return err
 		}
 	}
+	_, _ = d.store.ReleaseOwnerTasks(ctx, runID)
 	d.mu.Lock()
 	cancelFn := d.active[runID]
 	d.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
+	}
+	// If cancelling a team root, also cancel any non-terminal teammates so idle peers don't linger.
+	if r.Depth == 0 {
+		if peers, err := d.store.ListTeamPeers(ctx, runID); err == nil {
+			for _, p := range peers {
+				if p.ID == runID || p.Status.IsTerminal() {
+					continue
+				}
+				_ = d.store.UpdateRunStatus(ctx, p.ID, store.RunCancelled, "", "", "", "parent team cancelled", 0, 0)
+				_, _ = d.store.ReleaseOwnerTasks(ctx, p.ID)
+				d.mu.Lock()
+				childCancel := d.active[p.ID]
+				d.mu.Unlock()
+				if childCancel != nil {
+					childCancel()
+				}
+			}
+		}
 	}
 	d.broker.Publish(Event{
 		Type:      "run.cancelled",
@@ -191,6 +210,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 func (d *Daemon) Tick(ctx context.Context) {
 	d.syncExternalCancels(ctx)
 	d.processDueSchedules(ctx)
+	d.processTeamEvents(ctx)
 	d.dispatchPendingRuns(ctx)
 }
 
@@ -336,12 +356,14 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	if runCtx.Err() != nil {
 		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status == store.RunCancelled {
 			_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunCancelled, lease.WorkDir, lease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+			d.cleanupFailedRun(ctx, run)
 			return
 		}
 	}
 
 	if runErr != nil {
 		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+		d.cleanupFailedRun(ctx, run)
 		d.broker.Publish(Event{Type: "run.failed", ProjectID: proj.ID, RefID: run.ID, Message: runErr.Error()})
 		return
 	}
@@ -351,6 +373,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	vres := verifier.Run(runCtx, lease, policy, run.VerifyCmd)
 	if !vres.Passed {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
+		d.cleanupFailedRun(ctx, run)
 		if len(vres.ProtectedViolation) > 0 {
 			_, _ = d.store.CreateApproval(ctx, store.Approval{
 				ProjectID:   proj.ID,
@@ -368,73 +391,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		return
 	}
 
-	// Team convergence gate: ensure autonomous TEAM runs actually spawn >=2 teammates
-	// and record an explicit autonomous decision (`decide-team`) before closing.
-	if d.shouldEnforceTeamGate(run) {
-		children := d.store.CountChildRuns(ctx, run.ID)
-		hasDecision := d.store.HasDecisionPost(ctx, run.ID)
-		if children < 2 || !hasDecision {
-			gateMsg := fmt.Sprintf("[team-gate] This run is in autonomous TEAM mode (spawned_teammates=%d, decision_recorded=%v). Before finishing: (1) ensure at least 2 distinct teammates have investigated/challenged competing angles via `ensemble spawn` and `ensemble ask-peer`, and (2) record the final autonomous decision via `ensemble decide-team --chosen \"...\" --rejected \"...\" --ref \"...\"` without asking the human.", children, hasDecision)
-			_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, resp.Duration.Milliseconds())
-			if _, err := d.store.SteerRunByActor(ctx, run.ID, "team-gate", gateMsg, true); err == nil {
-				d.broker.Publish(Event{
-					Type:      "run.created",
-					ProjectID: proj.ID,
-					RefID:     run.ID,
-					Message:   "Team convergence gate triggered warm follow-up on " + run.ID,
-				})
-				return
-			}
-		}
-	}
-
-	// Record spawned child teammate's initial findings on the team debate stream automatically
-	// so the multi-agent discussion timeline captures Round-1 hypotheses even if the child only wrote to stdout.
-	if run.Depth > 0 && resp.Output != "" {
-		rootID := d.store.ResolveRootRunID(ctx, run.ID)
-		fromName := run.ID
-		if run.Label != "" {
-			fromName = fmt.Sprintf("%s(%s)", run.Label, run.ID)
-		}
-		existing, _ := d.store.ListTeamPosts(ctx, rootID)
-		alreadyPosted := false
-		for _, p := range existing {
-			if p.FromRun == fromName || p.FromRun == run.ID {
-				alreadyPosted = true
-				break
-			}
-		}
-		if !alreadyPosted {
-			_, _ = d.store.PostMessage(ctx, store.Post{
-				ProjectID: proj.ID,
-				RootRunID: rootID,
-				Channel:   "team:" + rootID,
-				FromRun:   fromName,
-				Kind:      "hypothesis",
-				Tag:       "hypothesis",
-				Body:      resp.Output,
-			})
-		}
-	}
-
-	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, resp.Duration.Milliseconds())
-	d.broker.Publish(Event{
-		Type:      "run.done",
-		ProjectID: proj.ID,
-		RefID:     run.ID,
-		Message:   fmt.Sprintf("Completed %s in %s", run.ID, resp.Duration.Round(time.Millisecond)),
-	})
-}
-
-func (d *Daemon) shouldEnforceTeamGate(run store.Run) bool {
-	if run.Depth != 0 || run.Mode != store.RunModeTeam || run.AutoSteered >= 1 {
-		return false
-	}
-	if d.cfg.EnforceTeamGate {
-		return true
-	}
-	name := d.runner.Name()
-	return name == "peer" || name == "claude"
+	d.finishRunTurn(ctx, proj, run, lease, resp)
 }
 
 func MarshalEventSSE(ev Event) string {

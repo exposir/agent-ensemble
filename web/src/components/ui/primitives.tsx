@@ -231,13 +231,15 @@ export function StatusDot({
   const color =
     status === "running" || status === "claimed" || status === "verifying"
       ? "bg-[var(--blue)] shadow-[0_0_0_3px_var(--blue-bg)]"
-      : status === "waiting_approval"
-        ? "bg-[var(--amber)] shadow-[0_0_0_3px_var(--amber-bg)]"
-        : status === "done"
-          ? "bg-[var(--green)]"
-          : status === "failed" || status === "cancelled"
-            ? "bg-[var(--red)]"
-            : "bg-[var(--subtle-foreground)]";
+      : status === "idle"
+        ? "bg-[var(--purple)] shadow-[0_0_0_3px_var(--purple-bg)]"
+        : status === "waiting_approval"
+          ? "bg-[var(--amber)] shadow-[0_0_0_3px_var(--amber-bg)]"
+          : status === "done"
+            ? "bg-[var(--green)]"
+            : status === "failed" || status === "cancelled"
+              ? "bg-[var(--red)]"
+              : "bg-[var(--subtle-foreground)]";
   return (
     <span
       className={cn("inline-block h-1.5 w-1.5 shrink-0 rounded-full", color, className)}

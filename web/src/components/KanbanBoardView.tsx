@@ -220,6 +220,7 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
         (r) =>
           r.status === "claimed" ||
           r.status === "running" ||
+          r.status === "idle" ||
           r.status === "verifying",
       ),
     [rootRuns],

@@ -30,11 +30,21 @@ const (
 	RunPending         RunStatus = "pending"
 	RunClaimed         RunStatus = "claimed"
 	RunRunning         RunStatus = "running"
+	RunIdle            RunStatus = "idle"
 	RunWaitingApproval RunStatus = "waiting_approval"
 	RunVerifying       RunStatus = "verifying"
 	RunDone            RunStatus = "done"
 	RunFailed          RunStatus = "failed"
 	RunCancelled       RunStatus = "cancelled"
+)
+
+type TaskStatus string
+
+const (
+	TaskOpen       TaskStatus = "open"
+	TaskInProgress TaskStatus = "in_progress"
+	TaskDone       TaskStatus = "done"
+	TaskFailed     TaskStatus = "failed"
 )
 
 func (s RunStatus) IsTerminal() bool {
@@ -118,21 +128,39 @@ type Run struct {
 	UpdatedAt    time.Time   `json:"updated_at"`
 }
 
-// Post is a lightweight, searchable entry on the shared blackboard and team discussion stream.
-// Kind distinguishes general notes ("post") from structured multi-agent debate turns
-// ("hypothesis", "critique", "rebuttal", "decision").
+// Post is a unified entry on the shared blackboard and peer-to-peer team mailbox.
+// Direct messages set ToRun to the target run ID; team broadcasts set ToRun="*".
+// DeliveredTo tracks which peer run IDs have already received this message.
 type Post struct {
-	Seq       int64     `json:"seq"`
-	ProjectID string    `json:"project_id,omitempty"`
-	RootRunID string    `json:"root_run_id,omitempty"`
-	Channel   string    `json:"channel"`
-	FromRun   string    `json:"from_run"`
-	ToRun     string    `json:"to_run,omitempty"`
-	Kind      string    `json:"kind,omitempty"`
-	Tag       string    `json:"tag,omitempty"`
-	Ref       string    `json:"ref,omitempty"`
-	Body      string    `json:"body"`
-	CreatedAt time.Time `json:"created_at"`
+	Seq         int64     `json:"seq"`
+	ProjectID   string    `json:"project_id,omitempty"`
+	RootRunID   string    `json:"root_run_id,omitempty"`
+	Channel     string    `json:"channel"`
+	FromRun     string    `json:"from_run"`
+	ToRun       string    `json:"to_run,omitempty"`
+	Kind        string    `json:"kind,omitempty"`
+	Tag         string    `json:"tag,omitempty"`
+	Ref         string    `json:"ref,omitempty"`
+	Body        string    `json:"body"`
+	DeliveredTo []string  `json:"delivered_to,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// TeamTask is a shared work item on a team's self-claim task board with optional dependencies.
+type TeamTask struct {
+	ID         string     `json:"id"`
+	RootRunID  string     `json:"root_run_id"`
+	ProjectID  string     `json:"project_id"`
+	Title      string     `json:"title"`
+	Body       string     `json:"body,omitempty"`
+	Status     TaskStatus `json:"status"`
+	Priority   int        `json:"priority"`
+	OwnerRunID string     `json:"owner_run_id,omitempty"`
+	BlockedBy  []string   `json:"blocked_by,omitempty"`
+	Result     string     `json:"result,omitempty"`
+	CreatedBy  string     `json:"created_by"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
 }
 
 // Approval represents a human-in-the-loop capability gate for irreversible/external actions
@@ -194,11 +222,13 @@ type OverviewStats struct {
 	Projects         int     `json:"projects"`
 	PendingRuns      int     `json:"pending_runs"`
 	RunningRuns      int     `json:"running_runs"`
+	IdleRuns         int     `json:"idle_runs"`
 	WaitingRuns      int     `json:"waiting_runs"`
 	DoneRuns         int     `json:"done_runs"`
 	FailedRuns       int     `json:"failed_runs"`
 	PendingApprovals int     `json:"pending_approvals"`
 	TotalPosts       int     `json:"total_posts"`
+	OpenTasks        int     `json:"open_tasks"`
 	EnabledSchedules int     `json:"enabled_schedules"`
 	TotalSpendUSD    float64 `json:"total_spend_usd"`
 }

@@ -5,11 +5,14 @@ export type RunStatus =
   | "pending"
   | "claimed"
   | "running"
+  | "idle"
   | "waiting_approval"
   | "verifying"
   | "done"
   | "failed"
   | "cancelled";
+
+export type TaskStatus = "open" | "in_progress" | "done" | "failed";
 
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
@@ -78,6 +81,9 @@ export interface Run {
 
 export type PostKind =
   | "post"
+  | "message"
+  | "broadcast"
+  | "finding"
   | "hypothesis"
   | "critique"
   | "rebuttal"
@@ -94,7 +100,24 @@ export interface Post {
   tag?: string;
   ref?: string;
   body: string;
+  delivered_to?: string[];
   created_at: string;
+}
+
+export interface TeamTask {
+  id: string;
+  root_run_id: string;
+  project_id: string;
+  title: string;
+  body?: string;
+  status: TaskStatus;
+  priority: number;
+  owner_run_id?: string;
+  blocked_by?: string[];
+  result?: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Approval {
@@ -135,11 +158,13 @@ export interface OverviewStats {
   projects: number;
   pending_runs: number;
   running_runs: number;
+  idle_runs: number;
   waiting_runs: number;
   done_runs: number;
   failed_runs: number;
   pending_approvals: number;
   total_posts: number;
+  open_tasks: number;
   enabled_schedules: number;
   total_spend_usd: number;
 }
@@ -151,6 +176,7 @@ export interface OverviewData {
   approvals: Approval[];
   posts: Post[];
   schedules: Schedule[];
+  tasks: TeamTask[];
 }
 
 export interface DiffReport {

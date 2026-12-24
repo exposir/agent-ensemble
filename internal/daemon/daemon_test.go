@@ -282,7 +282,7 @@ func TestLiveLogStreamingAndSubprocessCancellation(t *testing.T) {
 	}
 }
 
-func TestTeamConvergenceGateDeadlockFreedomAndCrashRecovery(t *testing.T) {
+func TestDecentralizedPeerMailboxTaskBoardAndNaturalQuiescence(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -290,9 +290,9 @@ func TestTeamConvergenceGateDeadlockFreedomAndCrashRecovery(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Intentionally set MaxParallel=1 to prove a waiting Team Lead never deadlocks its own spawned teammates!
+	// Intentionally set MaxParallel=1 to verify idle peers consume 0 slots and never deadlock.
 	proj, err := st.UpsertProject(ctx, store.Project{
-		Name:        "teamgate",
+		Name:        "meshdemo",
 		Path:        t.TempDir(),
 		SandboxMode: store.SandboxNone,
 		MaxParallel: 1,
@@ -310,78 +310,231 @@ func TestTeamConvergenceGateDeadlockFreedomAndCrashRecovery(t *testing.T) {
 	}
 	_ = st.UpdateRunStatus(ctx, orphan.ID, store.RunDone, "", "", "healed", "", 0, 10)
 
-	// 2. Team convergence gate + MaxParallel=1 parent-child deadlock freedom.
+	// 2. High-agency fast path: a TEAM root that solves directly without spawning teammates settles immediately to Done.
+	var peerAID, peerBID, task1ID, task2ID string
+	var peerAGotReplyFromB, leadGotQuiescence bool
+
 	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
-		if req.Run.Depth > 0 {
-			return runner.Response{Output: "teammate findings for " + req.Run.Label}, nil
-		}
-		// Turn 1: Lead forgets to spawn teammates or record decision -> EnforceTeamGate must auto-steer it!
-		if len(req.Run.Turns) == 1 {
-			return runner.Response{Output: "premature solo answer"}, nil
-		}
-		// Turn 2 (woken by team-gate): Lead spawns 2 teammates, waits for both while occupying the project,
-		// and records an autonomous decision without human intervention.
-		c1, err := st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "proposer", Goal: "propose"})
-		if err != nil {
-			return runner.Response{}, err
-		}
-		c2, err := st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "skeptic", Goal: "challenge"})
-		if err != nil {
-			return runner.Response{}, err
-		}
-		// Block until both children complete (proving MaxParallel=1 does not deadlock!).
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			g1, _ := st.GetRun(rctx, c1.ID)
-			g2, _ := st.GetRun(rctx, c2.ID)
-			if g1.Status == store.RunDone && g2.Status == store.RunDone {
-				break
+		switch req.Run.Label {
+		case "fast-lead":
+			return runner.Response{Output: "solved directly without artificial debate"}, nil
+
+		case "mesh-lead":
+			if len(req.Run.Turns) == 1 {
+				// Seed shared task board with dependency chain: t1 -> t2.
+				t1, err := st.CreateTeamTask(rctx, store.TeamTask{
+					RootRunID: req.Run.ID, ProjectID: proj.ID, Title: "Investigate write lock", CreatedBy: req.Run.ID,
+				})
+				if err != nil {
+					return runner.Response{}, err
+				}
+				t2, err := st.CreateTeamTask(rctx, store.TeamTask{
+					RootRunID: req.Run.ID, ProjectID: proj.ID, Title: "Benchmark & verify fix", BlockedBy: []string{t1.ID}, CreatedBy: req.Run.ID,
+				})
+				if err != nil {
+					return runner.Response{}, err
+				}
+				task1ID, task2ID = t1.ID, t2.ID
+
+				// Spawn 2 async persistent peers; Lead immediately yields to idle without acting as middleman.
+				pa, err := st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "peer-a", Goal: "Claim open task and message peers directly"})
+				if err != nil {
+					return runner.Response{}, err
+				}
+				pb, err := st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "peer-b", Goal: "Collaborate with peer-a via mailbox and shared tasks"})
+				if err != nil {
+					return runner.Response{}, err
+				}
+				peerAID, peerBID = pa.ID, pb.ID
+				return runner.Response{Output: "seeded tasks and spawned peer-a & peer-b"}, nil
 			}
-			if time.Now().After(deadline) {
-				return runner.Response{}, context.DeadlineExceeded
+			// Turn 2: woken automatically by team-quiesced after peers finished all tasks & direct debate!
+			if strings.Contains(req.Run.Goal, "All teammates are now idle") {
+				leadGotQuiescence = true
 			}
-			time.Sleep(25 * time.Millisecond)
+			return runner.Response{Output: "verified peer findings and closing cleanly"}, nil
+
+		case "peer-a":
+			if len(req.Run.Turns) == 1 {
+				claimed, err := st.ClaimTeamTask(rctx, req.Run.ParentRunID, req.Run.ID, "")
+				if err != nil || claimed == nil || claimed.ID != task1ID {
+					return runner.Response{}, context.Canceled
+				}
+				_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "Found _txlock=immediate root cause")
+				// Direct peer-to-peer message from peer-a -> peer-b (zero Lead brokering!)
+				_, _ = st.PostMessage(rctx, store.Post{
+					ProjectID: proj.ID, RootRunID: req.Run.ParentRunID, Channel: "team:" + req.Run.ParentRunID,
+					FromRun: req.Run.ID, ToRun: peerBID, Kind: "message",
+					Body: "Hey peer-b, task1 is done so task2 is unblocked. Does single-conn hurt concurrent reads?",
+				})
+				return runner.Response{Output: "completed task1 and messaged peer-b directly"}, nil
+			}
+			// Turn 2: automatically woken from idle by peer-b's direct rebuttal!
+			if strings.Contains(req.Run.Goal, "WAL concurrent reads are unaffected") {
+				peerAGotReplyFromB = true
+			}
+			return runner.Response{Output: "acknowledged peer-b benchmark proof; consensus reached"}, nil
+
+		case "peer-b":
+			// First turn or mailbox/task-board wakeup: claim task2 once unblocked and reply directly to peer-a!
+			if claimed, _ := st.ClaimTeamTask(rctx, req.Run.ParentRunID, req.Run.ID, ""); claimed != nil {
+				if claimed.ID == task2ID {
+					_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "WAL concurrent reads are unaffected")
+					_, _ = st.PostMessage(rctx, store.Post{
+						ProjectID: proj.ID, RootRunID: req.Run.ParentRunID, Channel: "team:" + req.Run.ParentRunID,
+						FromRun: req.Run.ID, ToRun: peerAID, Kind: "rebuttal",
+						Body: "Verified: WAL concurrent reads are unaffected under our workload.",
+					})
+					return runner.Response{Output: "completed task2 and replied directly to peer-a"}, nil
+				}
+			}
+			return runner.Response{Output: "waiting for unblocked tasks or peer mail"}, nil
 		}
-		_, err = st.PostMessage(rctx, store.Post{
-			ProjectID: proj.ID,
-			RootRunID: req.Run.ID,
-			Channel:   "team:" + req.Run.ID,
-			FromRun:   req.Run.ID,
-			Kind:      "decision",
-			Body:      "最终决策：采纳无锁分片方案",
-		})
-		if err != nil {
-			return runner.Response{}, err
-		}
-		return runner.Response{Output: "converged team solution"}, nil
+		return runner.Response{Output: "ok"}, nil
 	}}
 
 	pctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	d := New(st, r, Config{PollInterval: 25 * time.Millisecond, MaxGlobal: 4, EnforceTeamGate: true}, log.New(io.Discard, "", 0))
+	d := New(st, r, Config{PollInterval: 20 * time.Millisecond, MaxGlobal: 4}, log.New(io.Discard, "", 0))
 	go func() { _ = d.Run(pctx) }()
 
-	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Goal: "Design lock-free shard map"})
+	// Verify fast-lead settles in 1 turn with zero artificial team-gate!
+	fast, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "fast-lead", Goal: "Quick typo fix"})
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		cur, _ := st.GetRun(ctx, fast.ID)
+		if cur.Status == store.RunDone {
+			if len(cur.Turns) != 1 {
+				t.Fatalf("expected fast-lead to finish in 1 turn without forced debate, got %d", len(cur.Turns))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for fast-lead, status=%s", cur.Status)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Verify full decentralized peer-to-peer mesh collaboration!
+	root, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "mesh-lead", Goal: "Investigate & fix SQLite contention"})
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		cur, _ := st.GetRun(ctx, root.ID)
+		if cur.Status == store.RunDone {
+			break
+		}
+		if cur.Status == store.RunFailed {
+			t.Fatalf("mesh-lead failed: %s", cur.LastError)
+		}
+		if time.Now().After(deadline) {
+			pa, _ := st.GetRun(ctx, peerAID)
+			pb, _ := st.GetRun(ctx, peerBID)
+			tasks, _ := st.ListTeamTasks(ctx, root.ID)
+			t.Fatalf("timed out waiting for mesh quiescence; lead=%s peerA=%s peerB=%s tasks=%+v", cur.Status, pa.Status, pb.Status, tasks)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if !peerAGotReplyFromB {
+		t.Fatal("expected peer-a to be woken directly from idle by peer-b's mailbox message without Lead brokering")
+	}
+	if !leadGotQuiescence {
+		t.Fatal("expected Lead to be woken automatically on natural team quiescence")
+	}
+	pa, _ := st.GetRun(ctx, peerAID)
+	pb, _ := st.GetRun(ctx, peerBID)
+	if pa.Status != store.RunDone || pb.Status != store.RunDone {
+		t.Fatalf("expected all peers closed cleanly to Done, got peerA=%s peerB=%s", pa.Status, pb.Status)
+	}
+	openCnt, inProgCnt, doneCnt, _ := st.CountTeamTasksByStatus(ctx, root.ID)
+	if openCnt != 0 || inProgCnt != 0 || doneCnt != 2 {
+		t.Fatalf("expected 2 done tasks and 0 remaining, got open=%d in_progress=%d done=%d", openCnt, inProgCnt, doneCnt)
+	}
+}
+
+func TestMeshLivenessAndAtomicityHardening(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "harden",
+		Path:        t.TempDir(),
+		SandboxMode: store.SandboxNone,
+		MaxParallel: 4,
+		MaxDepth:    2,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(8 * time.Second)
-	for {
-		cur, _ := st.GetRun(ctx, root.ID)
-		if cur.Status == store.RunDone && st.HasDecisionPost(ctx, root.ID) {
-			if cur.AutoSteered != 1 || len(cur.Turns) != 2 {
-				t.Fatalf("expected 1 team-gate auto-steer and 2 turns, got auto_steered=%d turns=%d", cur.AutoSteered, len(cur.Turns))
-			}
-			break
-		}
-		if cur.Status == store.RunFailed {
-			t.Fatalf("team root run failed: %s", cur.LastError)
-		}
-		if time.Now().After(deadline) {
-			cur, _ := st.GetRun(ctx, root.ID)
-			t.Fatalf("timed out waiting for team convergence; cur=%+v", cur)
-		}
-		time.Sleep(30 * time.Millisecond)
+	root, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "lead", Goal: "root", Status: store.RunIdle})
+	p1, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Label: "child1", Goal: "c1", Status: store.RunIdle})
+	p2, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: p1.ID, Depth: 2, Label: "grandchild", Goal: "c2", Status: store.RunIdle})
+
+	// 1. Recursive membership includes depth-2 grandchildren.
+	peers, err := st.ListTeamPeers(ctx, root.ID)
+	if err != nil || len(peers) != 3 {
+		t.Fatalf("expected 3 recursive team peers (lead+child+grandchild), got %d err=%v", len(peers), err)
+	}
+
+	// 2. Atomic WakeIdleRunWithMail: if peer was concurrently steered to pending, mail must NOT be marked delivered!
+	_, _ = st.PostMessage(ctx, store.Post{
+		ProjectID: proj.ID, RootRunID: root.ID, Channel: "team:" + root.ID,
+		FromRun: root.ID, ToRun: p1.ID, Kind: "message", Body: "critical evidence",
+	})
+	if _, err := st.SteerRun(ctx, p1.ID, "concurrent human steer"); err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := st.WakeIdleRunWithMail(ctx, root.ID, p1.ID, 10, 95, func(u []store.Post) string { return u[0].Body })
+	if err != nil || delivered != 0 {
+		t.Fatalf("expected 0 delivered while p1 is pending, got %d err=%v", delivered, err)
+	}
+	unread, _ := st.PeekUndeliveredMail(ctx, root.ID, p1.ID)
+	if len(unread) != 1 {
+		t.Fatalf("expected mail preserved undelivered after CAS abort, got %d", len(unread))
+	}
+
+	// 3. Stranded task release + failed dependency propagation prevents quiescence livelock.
+	tA, _ := st.CreateTeamTask(ctx, store.TeamTask{RootRunID: root.ID, ProjectID: proj.ID, Title: "Task A", CreatedBy: root.ID})
+	tB, _ := st.CreateTeamTask(ctx, store.TeamTask{RootRunID: root.ID, ProjectID: proj.ID, Title: "Task B", BlockedBy: []string{tA.ID}, CreatedBy: root.ID})
+	if _, err := st.ClaimTeamTask(ctx, root.ID, p2.ID, tA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if rel, err := st.ReleaseOwnerTasks(ctx, p2.ID); err != nil || rel != 1 {
+		t.Fatalf("expected 1 stranded task released, got %d err=%v", rel, err)
+	}
+	_, _ = st.CompleteTeamTask(ctx, tA.ID, store.TaskFailed, "upstream failed")
+	if failedCnt, err := st.FailUnsatisfiableTasks(ctx, root.ID); err != nil || failedCnt != 1 {
+		t.Fatalf("expected 1 unsatisfiable downstream task failed, got %d err=%v", failedCnt, err)
+	}
+	gotB, _ := st.GetTeamTask(ctx, tB.ID)
+	if gotB.Status != store.TaskFailed {
+		t.Fatalf("expected Task B marked failed, got %s", gotB.Status)
+	}
+
+	// 4. Non-forced CloseTeam (quiescence) must NOT kill a freshly steered pending peer;
+	//    forced CloseTeam (explicit `team close`) closes running Lead + idle grandchildren.
+	if _, err := st.CloseTeam(ctx, root.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	gotP1, _ := st.GetRun(ctx, p1.ID)
+	gotP2, _ := st.GetRun(ctx, p2.ID)
+	if gotP1.Status != store.RunPending {
+		t.Fatalf("non-forced CloseTeam must not clobber pending steered peer, got %s", gotP1.Status)
+	}
+	if gotP2.Status != store.RunDone {
+		t.Fatalf("recursive CloseTeam must close idle depth-2 grandchild, got %s", gotP2.Status)
+	}
+	_ = st.UpdateRunStatus(ctx, root.ID, store.RunRunning, "", "", "", "", 0, 0)
+	if _, err := st.CloseTeam(ctx, root.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	gotRoot, _ := st.GetRun(ctx, root.ID)
+	if gotRoot.Status != store.RunDone {
+		t.Fatalf("explicit CloseTeam(includeRunning=true) must mark running Lead done, got %s", gotRoot.Status)
 	}
 }
