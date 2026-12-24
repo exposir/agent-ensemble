@@ -86,6 +86,17 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 		t.Fatalf("unexpected steered run: %+v", steered)
 	}
 
+	prioResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/priority", "application/json",
+		bytes.NewBufferString(`{"priority":75}`))
+	if err != nil || prioResp.StatusCode != 200 {
+		t.Fatalf("set priority failed: resp=%v err=%v", prioResp, err)
+	}
+	prioResp.Body.Close()
+	reprio, _ := st.GetRun(context.Background(), run.ID)
+	if reprio.Priority != 75 {
+		t.Fatalf("expected priority 75, got %d", reprio.Priority)
+	}
+
 	// 3. Create approval with host ExecCmd and approve via API -> host executes command out-of-band!
 	apr, err := st.CreateApproval(context.Background(), store.Approval{
 		ProjectID:   proj.ID,

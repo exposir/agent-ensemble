@@ -1,9 +1,18 @@
-.PHONY: build install test race vet clean
+.PHONY: web web-test build app install test race vet clean
 
 BIN := bin/ensemble
 
+web:
+	cd web && npm run build
+
+web-test:
+	cd web && npm test
+
 build:
 	./scripts/build.sh $(BIN)
+
+app: build
+	./macos/build_app.sh
 
 install: build
 	mkdir -p $(HOME)/.local/bin
@@ -20,4 +29,4 @@ race: vet
 	go test -race -count=1 ./...
 
 clean:
-	rm -rf bin/ coverage.out
+	rm -rf bin/ dist/ macos/build/ coverage.out

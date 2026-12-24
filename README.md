@@ -22,9 +22,11 @@ The host enforces isolated branch sandboxes, hard blocks on `git push` / main-br
 ## Build & Install
 
 ```bash
-make build
-make install   # symlinks ~/.local/bin/ensemble -> bin/ensemble
-make race      # run all unit, concurrency, and end-to-end tests with -race
+make web       # build React 19 + shadcn/ui Nova frontend into internal/web/static/dist
+make build     # build signed single-binary CLI & daemon (bin/ensemble)
+make install   # symlink ~/.local/bin/ensemble -> bin/ensemble
+make app       # package & sign native macOS app (dist/Agent Ensemble.app + /Applications/Agent Ensemble.app)
+make race      # run all Go unit, concurrency, and end-to-end tests with -race
 ```
 
 ## Quickstart
@@ -76,4 +78,6 @@ ensemble schedule add --project myapp --name "Daily Health Check" --every 24h --
 - `internal/runner` — Cache-stable runtime prompt, live log streaming & `peer` delta tailing, real usage/cost tracking, and `peer` / `claude` / `shell` runners
 - `internal/daemon` — Event-driven scheduling loop, live subprocess cancellation, and SSE broker
 - `internal/service` — macOS `launchd` user service plist generator and manager
-- `internal/web` — Embedded 3-pane Web workspace (live output stream, inline diff & land, multi-turn chat, approval gateway, `STATE.md` editor) and JSON/SSE API
+- `internal/web` — Go static asset server (`//go:embed all:static/dist`) and JSON/SSE API
+- `web` — React 19 + TypeScript + Tailwind v4 dashboard built on `shadcn/ui Nova` tokens, `lucide-react`, `motion`, `react-resizable-panels`, `@dnd-kit`, and `zustand` (3-pane Workspace stream + 4-column drag-to-reprioritize Kanban board)
+- `macos` — Native macOS AppKit + `WKWebView` desktop shell (`Agent Ensemble.app`) with inset transparent titlebar, menu bar status item, and automatic local daemon bootstrap

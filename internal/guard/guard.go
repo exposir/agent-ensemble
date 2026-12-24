@@ -215,91 +215,114 @@ is_protected_branch() {
   return 1
 }
 
+is_protected_repo() {
+  if [ -z "${ENSEMBLE_REPO_ROOT:-}" ]; then
+    return 0
+  fi
+  cdir="$("$REAL_GIT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || "$REAL_GIT" rev-parse --git-common-dir 2>/dev/null || true)"
+  case "$cdir" in
+    "$ENSEMBLE_REPO_ROOT/.git"|"$ENSEMBLE_REPO_ROOT/.git/"*|*"/.git/modules/"*)
+      return 0
+      ;;
+  esac
+  cur_pwd="$(pwd -P 2>/dev/null || pwd)"
+  case "$cur_pwd" in
+    "$ENSEMBLE_REPO_ROOT"|"$ENSEMBLE_REPO_ROOT/"*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
 case "$sub" in
   push|send-pack|http-push)
     echo "[ensemble-guard] BLOCKED: 'git $sub' is disabled for autonomous agents. Commit to your isolated branch; only a human may push or release." >&2
     exit 126
     ;;
   update-ref)
-    for a in "$@"; do
-      if is_protected_branch "$a"; then
-        echo "[ensemble-guard] BLOCKED: mutating protected ref '$a' is forbidden." >&2
-        exit 126
-      fi
-    done
+    if is_protected_repo; then
+      for a in "$@"; do
+        if is_protected_branch "$a"; then
+          echo "[ensemble-guard] BLOCKED: mutating protected ref '$a' is forbidden." >&2
+          exit 126
+        fi
+      done
+    fi
     ;;
   remote)
-    seen_sub=0
-    for a in "$@"; do
-      if [ "$seen_sub" = "1" ]; then
-        case "$a" in
-          add|set-url|remove|rm|rename|set-branches)
-            echo "[ensemble-guard] BLOCKED: 'git remote $a' is disabled inside worker sandboxes." >&2
-            exit 126
-            ;;
-        esac
-        break
-      fi
-      [ "$a" = "remote" ] && seen_sub=1
-    done
+    if is_protected_repo; then
+      seen_sub=0
+      for a in "$@"; do
+        if [ "$seen_sub" = "1" ]; then
+          case "$a" in
+            add|set-url|remove|rm|rename|set-branches)
+              echo "[ensemble-guard] BLOCKED: 'git remote $a' is disabled inside worker sandboxes." >&2
+              exit 126
+              ;;
+          esac
+          break
+        fi
+        [ "$a" = "remote" ] && seen_sub=1
+      done
+    fi
     ;;
   worktree)
-    seen_sub=0
-    for a in "$@"; do
-      if [ "$seen_sub" = "1" ]; then
-        case "$a" in
-          remove|prune|move|unlock)
-            echo "[ensemble-guard] BLOCKED: 'git worktree $a' is managed exclusively by the host." >&2
-            exit 126
-            ;;
-        esac
-        break
-      fi
-      [ "$a" = "worktree" ] && seen_sub=1
-    done
+    if is_protected_repo; then
+      seen_sub=0
+      for a in "$@"; do
+        if [ "$seen_sub" = "1" ]; then
+          case "$a" in
+            remove|prune|move|unlock)
+              echo "[ensemble-guard] BLOCKED: 'git worktree $a' is managed exclusively by the host." >&2
+              exit 126
+              ;;
+          esac
+          break
+        fi
+        [ "$a" = "worktree" ] && seen_sub=1
+      done
+    fi
     ;;
   checkout|switch)
-    seen_sub=0
-    creating_new=0
-    force_create=0
-    for a in "$@"; do
-      if [ "$seen_sub" = "1" ]; then
-        case "$a" in
-          -b|-c|--orphan) creating_new=1 ;;
-          -B|-C) force_create=1 ;;
-          --) break ;;
-          -*) ;;
-          *)
-            if is_protected_branch "$a"; then
-              if [ "$force_create" = "1" ] || [ "$creating_new" = "0" ] || [ "$creating_new" = "1" ]; then
+    if is_protected_repo; then
+      seen_sub=0
+      for a in "$@"; do
+        if [ "$seen_sub" = "1" ]; then
+          case "$a" in
+            --) break ;;
+            -*) ;;
+            *)
+              if is_protected_branch "$a"; then
                 echo "[ensemble-guard] BLOCKED: checking out or resetting protected branch '$a' is forbidden. Create a dedicated feature branch instead." >&2
                 exit 126
               fi
-            fi
-            ;;
-        esac
-      fi
-      [ "$a" = "$sub" ] && seen_sub=1
-    done
+              ;;
+          esac
+        fi
+        [ "$a" = "$sub" ] && seen_sub=1
+      done
+    fi
     ;;
   branch)
-    seen_sub=0
-    mutating=0
-    for a in "$@"; do
-      if [ "$seen_sub" = "1" ]; then
-        case "$a" in
-          -d|-D|-f|--force|-m|-M|-c|-C) mutating=1 ;;
-          -*) ;;
-          *)
-            if [ "$mutating" = "1" ] && is_protected_branch "$a"; then
-              echo "[ensemble-guard] BLOCKED: deleting, renaming, or force-moving protected branch '$a' is forbidden." >&2
-              exit 126
-            fi
-            ;;
-        esac
-      fi
-      [ "$a" = "branch" ] && seen_sub=1
-    done
+    if is_protected_repo; then
+      seen_sub=0
+      mutating=0
+      for a in "$@"; do
+        if [ "$seen_sub" = "1" ]; then
+          case "$a" in
+            -d|-D|-f|--force|-m|-M|-c|-C) mutating=1 ;;
+            -*) ;;
+            *)
+              if [ "$mutating" = "1" ] && is_protected_branch "$a"; then
+                echo "[ensemble-guard] BLOCKED: deleting, renaming, or force-moving protected branch '$a' is forbidden." >&2
+                exit 126
+              fi
+              ;;
+          esac
+        fi
+        [ "$a" = "branch" ] && seen_sub=1
+      done
+    fi
     ;;
 esac
 
@@ -349,6 +372,13 @@ func EnsureGuardShims(homeDir string) (string, error) {
 		prePush := "#!/bin/sh\necho \"[ensemble-guard] BLOCKED: git push is disabled for autonomous agents.\" >&2\nexit 126\n"
 		preCommit := `#!/bin/sh
 REAL_GIT="${ENSEMBLE_REAL_GIT:-/usr/bin/git}"
+if [ -n "${ENSEMBLE_REPO_ROOT:-}" ]; then
+  cdir="$("$REAL_GIT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || "$REAL_GIT" rev-parse --git-common-dir 2>/dev/null || true)"
+  case "$cdir" in
+    "$ENSEMBLE_REPO_ROOT/.git"|"$ENSEMBLE_REPO_ROOT/.git/"*|*"/.git/modules/"*) ;;
+    *) exit 0 ;;
+  esac
+fi
 ref="$("$REAL_GIT" symbolic-ref -q HEAD 2>/dev/null || true)"
 case "$ref" in
   refs/heads/main|refs/heads/master|refs/heads/prod|refs/heads/production)
@@ -361,6 +391,13 @@ exit 0
 		postCheckout := `#!/bin/sh
 if [ "${3:-0}" = "1" ]; then
   REAL_GIT="${ENSEMBLE_REAL_GIT:-/usr/bin/git}"
+  if [ -n "${ENSEMBLE_REPO_ROOT:-}" ]; then
+    cdir="$("$REAL_GIT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || "$REAL_GIT" rev-parse --git-common-dir 2>/dev/null || true)"
+    case "$cdir" in
+      "$ENSEMBLE_REPO_ROOT/.git"|"$ENSEMBLE_REPO_ROOT/.git/"*|*"/.git/modules/"*) ;;
+      *) exit 0 ;;
+    esac
+  fi
   ref="$("$REAL_GIT" symbolic-ref -q HEAD 2>/dev/null || true)"
   case "$ref" in
     refs/heads/main|refs/heads/master|refs/heads/prod|refs/heads/production)
@@ -390,6 +427,9 @@ func BuildWorkerEnv(baseEnv []string, homeDir, repoRoot string, extra map[string
 		merged[k] = v
 	}
 	if repoRoot != "" {
+		if realRoot, err := filepath.EvalSymlinks(repoRoot); err == nil && realRoot != "" {
+			repoRoot = realRoot
+		}
 		merged["ENSEMBLE_REPO_ROOT"] = repoRoot
 	}
 

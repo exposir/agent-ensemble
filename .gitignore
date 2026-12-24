@@ -1,4 +1,7 @@
-bin/
+/bin/
+/dist/
+/web/node_modules/
+/macos/build/
 *.db
 *.db-wal
 *.db-shm

@@ -101,6 +101,13 @@ func TestHardGitPushMainBranchAndPublishBlocks(t *testing.T) {
 		t.Fatalf("expected local feature branch commit allowed, got err=%v out=%s", err, out)
 	}
 
+	// 1b. Unit tests inside the sandbox creating throwaway temp git repos (`git init -b main && git commit`)
+	// MUST succeed (while git push remains globally blocked everywhere).
+	tempTestRepo := t.TempDir()
+	if out, err := runWorkerShell(`git -C "` + tempTestRepo + `" init -b main && git -C "` + tempTestRepo + `" config user.name T && git -C "` + tempTestRepo + `" config user.email t@l && echo x > "` + tempTestRepo + `/x" && git -C "` + tempTestRepo + `" add . && git -C "` + tempTestRepo + `" commit -m init`); err != nil {
+		t.Fatalf("expected throwaway unit-test git repo init/commit on main allowed, got err=%v out=%s", err, out)
+	}
+
 	// 2. git push, main checkout, main force-branch, and publish/deploy tools MUST be hard-blocked.
 	blockedCmds := []string{
 		`git push origin HEAD`,

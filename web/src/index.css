@@ -1,0 +1,172 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans GB", "Noto Sans SC", sans-serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    monospace;
+}
+
+/* shadcn/ui Nova Theme Tokens (Dark & Light) */
+:root {
+  color-scheme: dark;
+  --background: #09090b;
+  --surface: #0e0e11;
+  --surface-elevated: #141418;
+  --surface-hover: #19191f;
+  --surface-active: #202028;
+  --border: #202026;
+  --border-strong: #2e2e37;
+  --foreground: #fafafa;
+  --muted-foreground: #b4b4bd;
+  --subtle-foreground: #8b8b96;
+  --primary: #fafafa;
+  --primary-foreground: #09090b;
+  --radius-sm: 5px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 11px;
+  --focus-ring: #fafafa;
+  --focus-ring-offset: #09090b;
+  --blue: #60a5fa;
+  --blue-bg: rgb(59 130 246 / 12%);
+  --blue-border: rgb(59 130 246 / 30%);
+  --green: #34d399;
+  --green-bg: rgb(16 185 129 / 11%);
+  --green-border: rgb(16 185 129 / 28%);
+  --red: #f87171;
+  --red-bg: rgb(239 68 68 / 11%);
+  --red-border: rgb(239 68 68 / 30%);
+  --amber: #fbbf24;
+  --amber-bg: rgb(245 158 11 / 11%);
+  --amber-border: rgb(245 158 11 / 30%);
+  --purple: #c084fc;
+  --purple-bg: rgb(168 85 247 / 12%);
+  --purple-border: rgb(168 85 247 / 28%);
+  --code-bg: #050507;
+  --code-fg: #d4d4d8;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background: #ffffff;
+  --surface: #fafafa;
+  --surface-elevated: #ffffff;
+  --surface-hover: #f4f4f5;
+  --surface-active: #e4e4e7;
+  --border: #e4e4e7;
+  --border-strong: #d4d4d8;
+  --foreground: #09090b;
+  --muted-foreground: #52525b;
+  --subtle-foreground: #71717a;
+  --primary: #09090b;
+  --primary-foreground: #ffffff;
+  --focus-ring: #09090b;
+  --focus-ring-offset: #ffffff;
+  --blue: #2563eb;
+  --blue-bg: rgb(37 99 235 / 8%);
+  --blue-border: rgb(37 99 235 / 24%);
+  --green: #059669;
+  --green-bg: rgb(5 150 105 / 8%);
+  --green-border: rgb(5 150 105 / 24%);
+  --red: #dc2626;
+  --red-bg: rgb(220 38 38 / 8%);
+  --red-border: rgb(220 38 38 / 24%);
+  --amber: #d97706;
+  --amber-bg: rgb(217 119 6 / 9%);
+  --amber-border: rgb(217 119 6 / 26%);
+  --purple: #7c3aed;
+  --purple-bg: rgb(124 58 237 / 8%);
+  --purple-border: rgb(124 58 237 / 24%);
+  --code-bg: #f4f4f5;
+  --code-fg: #18181b;
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border);
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:where(button, a[href], input, select, textarea, [tabindex]):focus-visible {
+  outline: 1.5px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+code,
+pre {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: var(--border-strong);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--subtle-foreground);
+}
+
+/* Native macOS traffic-lights inset padding & window drag region */
+html[data-macos="true"] .nova-titlebar {
+  padding-left: 78px;
+}
+
+.resize-handle {
+  position: relative;
+  width: 1px;
+  background: var(--border);
+  transition: background-color 140ms ease;
+}
+
+.resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  right: -3px;
+  cursor: col-resize;
+}
+
+.resize-handle[data-resize-handle-state="hover"],
+.resize-handle[data-resize-handle-state="drag"] {
+  background: var(--blue);
+}

@@ -127,8 +127,8 @@ func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
 		t.Fatal(err)
 	}
-	if ov.Stats.DoneRuns != 2 || ov.Stats.TotalPosts != 1 {
-		t.Fatalf("expected 2 done runs and 1 board post, got %+v", ov.Stats)
+	if ov.Stats.DoneRuns != 2 || ov.Stats.TotalPosts != 2 {
+		t.Fatalf("expected 2 done runs and 2 board posts (parent post + child auto-hypothesis), got %+v", ov.Stats)
 	}
 	foundChild := false
 	for _, r := range ov.Runs {
@@ -353,8 +353,8 @@ func TestMultiAgentPeerCrossExaminationAndAutonomousDecision(t *testing.T) {
 
 	// Verify team debate stream & decision were recorded AND appended to STATE.md!
 	teamPosts, err := st.ListTeamPosts(ctx, lead.ID)
-	if err != nil || len(teamPosts) != 4 || !st.HasDecisionPost(ctx, lead.ID) {
-		t.Fatalf("expected 4 ordered team debate/decision posts, got %d: %+v", len(teamPosts), teamPosts)
+	if err != nil || len(teamPosts) != 5 || !st.HasDecisionPost(ctx, lead.ID) {
+		t.Fatalf("expected 5 ordered team debate/decision posts, got %d: %+v", len(teamPosts), teamPosts)
 	}
 	stateBytes, _ := os.ReadFile(st.StateFilePath("teamrepo"))
 	if !strings.Contains(string(stateBytes), "16-way sharded sync.Mutex") {

@@ -22,8 +22,10 @@
 ## 构建与安装
 
 ```bash
-make build
+make web       # 构建 React 19 + shadcn/ui Nova 前端静态产物至 internal/web/static/dist
+make build     # 编译并签名零 CGO 单二进制 bin/ensemble
 make install   # 软链安装至 ~/.local/bin/ensemble -> bin/ensemble
+make app       # 打包并签名原生 macOS 桌面应用（dist/Agent Ensemble.app 并同步至 /Applications）
 make race      # 运行全部单元、并发竞态与端到端测试（-race）
 ```
 
@@ -76,4 +78,6 @@ ensemble schedule add --project myapp --name "每日仓库体检" --every 24h --
 - `internal/runner` — 稳定前缀运行说明、实时日志流与 `peer` 增量提取、真实用量/费用采集，以及 `peer` / `claude` / `shell` 执行器
 - `internal/daemon` — 事件驱动调度循环、子进程实时取消与 SSE 推送
 - `internal/service` — macOS `launchd` 常驻服务配置生成与启停管理
-- `internal/web` — 内嵌三栏 Web 控制台（多轮对话流、实时输出流、在线 Diff 与一键合入、审批网关、`STATE.md` 编辑）与 JSON/SSE 接口
+- `internal/web` — Go 静态资源内嵌服务（`//go:embed all:static/dist`）与 JSON/SSE 接口
+- `web` — 基于 `shadcn/ui Nova` 风格、React 19、Tailwind v4、`lucide-react`、`motion`、`react-resizable-panels`、`@dnd-kit` 与 `zustand` 的看板前端（支持三栏对话流工作台与四列拖拽调序看板）
+- `macos` — 原生 macOS AppKit + `WKWebView` 桌面壳（`Agent Ensemble.app`），支持沉浸式红绿灯标题栏、菜单栏状态常驻与本地守护进程自动拉起

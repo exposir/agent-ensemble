@@ -1,0 +1,180 @@
+export type RunMode = "team" | "solo";
+export type SandboxMode = "worktree" | "readonly" | "orbstack" | "none" | "";
+
+export type RunStatus =
+  | "pending"
+  | "claimed"
+  | "running"
+  | "waiting_approval"
+  | "verifying"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export type ApprovalStatus = "pending" | "approved" | "rejected";
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  default_agent: string;
+  default_model: string;
+  sandbox_mode: SandboxMode;
+  max_parallel: number;
+  max_depth: number;
+  max_budget_usd: number;
+  budget_used_usd: number;
+  protected_paths?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RunTurn {
+  seq: number;
+  prompt: string;
+  created_by: string;
+  output?: string;
+  error?: string;
+  cost_usd?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  duration_ms?: number;
+  created_at: string;
+  finished_at?: string;
+}
+
+export interface Run {
+  id: string;
+  project_id: string;
+  parent_run_id?: string;
+  depth: number;
+  mode?: RunMode;
+  auto_steered?: number;
+  label?: string;
+  goal: string;
+  turns?: RunTurn[];
+  sandbox_mode?: SandboxMode;
+  agent_cli?: string;
+  model?: string;
+  status: RunStatus;
+  priority: number;
+  claimed_by?: string;
+  worktree_path?: string;
+  branch_name?: string;
+  verify_cmd?: string;
+  depends_on?: string[];
+  output?: string;
+  last_error?: string;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  duration_ms: number;
+  created_by: string;
+  started_at?: string;
+  finished_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type PostKind =
+  | "post"
+  | "hypothesis"
+  | "critique"
+  | "rebuttal"
+  | "decision";
+
+export interface Post {
+  seq: number;
+  project_id?: string;
+  root_run_id?: string;
+  channel: string;
+  from_run: string;
+  to_run?: string;
+  kind?: PostKind;
+  tag?: string;
+  ref?: string;
+  body: string;
+  created_at: string;
+}
+
+export interface Approval {
+  id: string;
+  project_id?: string;
+  run_id?: string;
+  category: string;
+  title: string;
+  context: string;
+  options?: string[];
+  recommended?: string;
+  exec_cmd?: string;
+  exec_dir?: string;
+  status: ApprovalStatus;
+  decision?: string;
+  decision_note?: string;
+  exec_output?: string;
+  decided_at?: string;
+  created_at: string;
+}
+
+export interface Schedule {
+  id: string;
+  project_id: string;
+  name: string;
+  interval_sec: number;
+  label?: string;
+  sandbox_mode?: SandboxMode;
+  goal: string;
+  verify_cmd?: string;
+  enabled: boolean;
+  last_run_at?: string;
+  next_run_at: string;
+  created_at: string;
+}
+
+export interface OverviewStats {
+  projects: number;
+  pending_runs: number;
+  running_runs: number;
+  waiting_runs: number;
+  done_runs: number;
+  failed_runs: number;
+  pending_approvals: number;
+  total_posts: number;
+  enabled_schedules: number;
+  total_spend_usd: number;
+}
+
+export interface OverviewData {
+  stats: OverviewStats;
+  projects: Project[];
+  runs: Run[];
+  approvals: Approval[];
+  posts: Post[];
+  schedules: Schedule[];
+}
+
+export interface DiffReport {
+  work_dir: string;
+  branch_name?: string;
+  base_ref?: string;
+  commits_ahead: number;
+  uncommitted: number;
+  changed_files: string[];
+  stat: string;
+  patch?: string;
+  has_changes: boolean;
+  exists: boolean;
+}
+
+export interface LiveLogResponse {
+  id: string;
+  status: RunStatus;
+  log: string;
+  updated_at: string;
+}
+
+export interface StateFileResponse {
+  project: string;
+  path: string;
+  content: string;
+}

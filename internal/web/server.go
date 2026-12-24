@@ -5,6 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"strings"
@@ -16,17 +17,29 @@ import (
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
-//go:embed static/index.html
+//go:embed all:static/dist
 var staticFS embed.FS
 
 type Server struct {
-	store  *store.Store
-	daemon *daemon.Daemon
-	mux    *http.ServeMux
+	store      *store.Store
+	daemon     *daemon.Daemon
+	mux        *http.ServeMux
+	staticRoot fs.FS
+	fileServer http.Handler
 }
 
 func NewServer(st *store.Store, d *daemon.Daemon) *Server {
-	s := &Server{store: st, daemon: d, mux: http.NewServeMux()}
+	sub, err := fs.Sub(staticFS, "static/dist")
+	if err != nil {
+		sub = staticFS
+	}
+	s := &Server{
+		store:      st,
+		daemon:     d,
+		mux:        http.NewServeMux(),
+		staticRoot: sub,
+		fileServer: http.FileServer(http.FS(sub)),
+	}
 	s.routes()
 	return s
 }
@@ -68,16 +81,25 @@ func (s *Server) routes() {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
+	p := strings.TrimPrefix(r.URL.Path, "/")
+	if p != "" {
+		if info, err := fs.Stat(s.staticRoot, p); err == nil && !info.IsDir() {
+			if strings.HasPrefix(p, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			s.fileServer.ServeHTTP(w, r)
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}
-	b, err := staticFS.ReadFile("static/index.html")
+	b, err := fs.ReadFile(s.staticRoot, "index.html")
 	if err != nil {
 		http.Error(w, "missing ui", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = w.Write(b)
 }
 
@@ -95,10 +117,25 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projects, _ := s.store.ListProjects(ctx)
+	if projects == nil {
+		projects = []store.Project{}
+	}
 	runs, _ := s.store.ListRuns(ctx, "", "", 120)
+	if runs == nil {
+		runs = []store.Run{}
+	}
 	approvals, _ := s.store.ListApprovals(ctx, "", 50)
+	if approvals == nil {
+		approvals = []store.Approval{}
+	}
 	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 160)
+	if posts == nil {
+		posts = []store.Post{}
+	}
 	schedules, _ := s.store.ListSchedules(ctx)
+	if schedules == nil {
+		schedules = []store.Schedule{}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats":     stats,
@@ -227,6 +264,21 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch action {
+	case "priority":
+		var req struct {
+			Priority int `json:"priority"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		out, err := s.store.SetRunPriority(ctx, id, req.Priority)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		s.publish("run.updated", out.ProjectID, out.ID, fmt.Sprintf("Priority %s -> %d", out.ID, out.Priority))
+		writeJSON(w, http.StatusOK, out)
 	case "steer":
 		var req struct {
 			Message string `json:"message"`

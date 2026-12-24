@@ -362,6 +362,37 @@ func ExtractPeerLiveTail(peerHome, topic string, maxChars int) string {
 				continue
 			}
 		}
+		// 2b. Claude verbose stream-json assistant turn messages: message.content[]
+		if typ, _ := obj["type"].(string); typ == "assistant" {
+			if msg, ok := obj["message"].(map[string]any); ok {
+				if items, ok := msg["content"].([]any); ok {
+					for _, it := range items {
+						cm, _ := it.(map[string]any)
+						switch cm["type"] {
+						case "text":
+							if t, _ := cm["text"].(string); strings.TrimSpace(t) != "" {
+								b.WriteString(strings.TrimSpace(t))
+								b.WriteByte('\n')
+							}
+						case "tool_use":
+							tname, _ := cm["name"].(string)
+							desc := ""
+							if inp, ok := cm["input"].(map[string]any); ok {
+								if d, _ := inp["description"].(string); d != "" {
+									desc = " — " + d
+								} else if c, _ := inp["command"].(string); c != "" {
+									desc = " — " + trim(c, 80)
+								}
+							}
+							if tname != "" {
+								fmt.Fprintf(&b, "[tool: %s%s]\n", tname, desc)
+							}
+						}
+					}
+					continue
+				}
+			}
+		}
 		// 3. Tool call announcements
 		if typ, _ := obj["type"].(string); typ == "tool_execution_start" || typ == "tool_use" {
 			if name, _ := obj["toolName"].(string); name != "" {

@@ -42,7 +42,7 @@ func Open(homeDir string) (*Store, error) {
 		return nil, fmt.Errorf("create ensemble home: %w", err)
 	}
 	dbPath := filepath.Join(homeDir, "ensemble.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", dbPath)
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_txlock=immediate", dbPath)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
@@ -75,7 +75,35 @@ func NewID(prefix string) string {
 	return fmt.Sprintf("%s_%s", prefix, hex.EncodeToString(b[:]))
 }
 
+func hasColumn(db *sql.DB, table, col string) bool {
+	rows, err := db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err == nil && name == col {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) migrate() error {
+	// Cleanly retire early v0 prototype tables if upgrading an older ~/.ensemble/ensemble.db.
+	if hasColumn(s.db, "posts", "from_ensemble") {
+		_, _ = s.db.Exec(`DROP TABLE IF EXISTS posts`)
+	}
+	if hasColumn(s.db, "schedules", "prompt") {
+		_, _ = s.db.Exec(`DROP TABLE IF EXISTS schedules`)
+	}
+	for _, oldTbl := range []string{"ensembles", "tasks", "escalations", "memories"} {
+		_, _ = s.db.Exec(`DROP TABLE IF EXISTS ` + oldTbl)
+	}
+
 	const schema = `
 CREATE TABLE IF NOT EXISTS projects (
 	id TEXT PRIMARY KEY,
@@ -196,9 +224,14 @@ CREATE TABLE IF NOT EXISTS schedules (
 		`ALTER TABLE runs ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'team'`,
 		`ALTER TABLE runs ADD COLUMN auto_steered INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE posts ADD COLUMN from_run TEXT NOT NULL DEFAULT 'human'`,
+		`ALTER TABLE posts ADD COLUMN tag TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE posts ADD COLUMN ref TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN root_run_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN to_run TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'`,
+		`ALTER TABLE schedules ADD COLUMN label TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE schedules ADD COLUMN goal TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_posts_root_run ON posts(root_run_id, seq ASC)`,
 	} {
 		_, _ = s.db.Exec(stmt)
@@ -723,6 +756,19 @@ func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, 
 func (s *Store) ClearRunWorktree(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE runs SET worktree_path='', updated_at=? WHERE id=?`, formatTime(time.Now().UTC()), id)
 	return err
+}
+
+func (s *Store) SetRunPriority(ctx context.Context, id string, priority int) (Run, error) {
+	if priority < 0 {
+		priority = 0
+	}
+	if priority > 1000 {
+		priority = 1000
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE runs SET priority=?, updated_at=? WHERE id=?`, priority, formatTime(time.Now().UTC()), id); err != nil {
+		return Run{}, err
+	}
+	return s.GetRun(ctx, id)
 }
 
 func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatus, worktree, branch, output, lastErr string, costUSD float64, inTok, outTok, durMS int64) error {

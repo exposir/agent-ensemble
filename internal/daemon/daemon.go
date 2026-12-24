@@ -388,6 +388,35 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		}
 	}
 
+	// Record spawned child teammate's initial findings on the team debate stream automatically
+	// so the multi-agent discussion timeline captures Round-1 hypotheses even if the child only wrote to stdout.
+	if run.Depth > 0 && resp.Output != "" {
+		rootID := d.store.ResolveRootRunID(ctx, run.ID)
+		fromName := run.ID
+		if run.Label != "" {
+			fromName = fmt.Sprintf("%s(%s)", run.Label, run.ID)
+		}
+		existing, _ := d.store.ListTeamPosts(ctx, rootID)
+		alreadyPosted := false
+		for _, p := range existing {
+			if p.FromRun == fromName || p.FromRun == run.ID {
+				alreadyPosted = true
+				break
+			}
+		}
+		if !alreadyPosted {
+			_, _ = d.store.PostMessage(ctx, store.Post{
+				ProjectID: proj.ID,
+				RootRunID: rootID,
+				Channel:   "team:" + rootID,
+				FromRun:   fromName,
+				Kind:      "hypothesis",
+				Tag:       "hypothesis",
+				Body:      resp.Output,
+			})
+		}
+	}
+
 	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, resp.Duration.Milliseconds())
 	d.broker.Publish(Event{
 		Type:      "run.done",
