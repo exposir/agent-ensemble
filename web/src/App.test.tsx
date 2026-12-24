@@ -210,6 +210,8 @@ describe("Agent Ensemble Nova UI", () => {
         schedules: [],
         tasks: [],
       },
+      fullRunsById: {},
+      liveHeadlines: {},
       theme: "dark",
       viewMode: "workspace",
       inspectorOpen: true,
@@ -910,5 +912,122 @@ describe("Agent Ensemble Nova UI", () => {
         expect.objectContaining({ method: "POST" }),
       );
     });
+  });
+
+  it("applies typed SSE entity deltas in O(1) memory with zero /api/overview HTTP refetch and lazily hydrates compacted runs", async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: base.runs.map((r) =>
+              r.id === "run_root1"
+                ? {
+                    ...r,
+                    output: "Compacted preview...",
+                    turns: [
+                      {
+                        seq: 1,
+                        prompt: "Compacted prompt...",
+                        created_by: "human",
+                        output: "Compacted preview...",
+                        created_at: r.created_at,
+                      },
+                    ],
+                  }
+                : r,
+            ),
+          }),
+        };
+      }
+      if (url === "/api/runs/run_root1") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base.runs[0],
+            output: "FULL_HYDRATED_MARKDOWN_OUTPUT",
+            turns: [
+              {
+                seq: 1,
+                prompt: base.runs[0].goal,
+                created_by: "human",
+                output: "FULL_HYDRATED_MARKDOWN_OUTPUT",
+                created_at: base.runs[0].created_at,
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(<App />);
+    // Lazy hydration automatically fetches GET /api/runs/run_root1 for the compacted selected run!
+    expect(
+      await screen.findByText("FULL_HYDRATED_MARKDOWN_OUTPUT"),
+    ).toBeInTheDocument();
+
+    const overviewCallsBefore = fetchMock.mock.calls.filter(
+      (c) => String(c[0]) === "/api/overview",
+    ).length;
+
+    // Apply typed SSE deltas directly into Zustand store -> O(1) update, ZERO new /api/overview HTTP calls!
+    const st = useEnsembleStore.getState();
+    expect(
+      st.applySseEvent({
+        type: "run.live",
+        ref_id: "run_root1",
+        headline: "Grep — fast incremental cursor",
+      }),
+    ).toBe(true);
+    expect(useEnsembleStore.getState().liveHeadlines.run_root1).toBe(
+      "Grep — fast incremental cursor",
+    );
+
+    expect(
+      st.applySseEvent({
+        type: "post.created",
+        post: {
+          seq: 99,
+          project_id: "proj_1",
+          root_run_id: "run_root1",
+          channel: "team:run_root1",
+          from_run: "run_child1",
+          kind: "finding",
+          body: "O1_SSE_DELTA_POST_BODY",
+          created_at: new Date().toISOString(),
+        },
+      }),
+    ).toBe(true);
+    expect(useEnsembleStore.getState().overview.posts[0].body).toBe(
+      "O1_SSE_DELTA_POST_BODY",
+    );
+
+    expect(
+      st.applySseEvent({
+        type: "task.updated",
+        task: {
+          id: "task_delta_1",
+          root_run_id: "run_root1",
+          project_id: "proj_1",
+          title: "Delta task node",
+          status: "in_progress",
+          priority: 60,
+          created_by: "run_root1",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+      }),
+    ).toBe(true);
+    expect(useEnsembleStore.getState().overview.stats.open_tasks).toBe(1);
+
+    const overviewCallsAfter = fetchMock.mock.calls.filter(
+      (c) => String(c[0]) === "/api/overview",
+    ).length;
+    expect(overviewCallsAfter).toBe(overviewCallsBefore);
   });
 });

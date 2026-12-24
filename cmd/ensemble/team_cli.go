@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/exposir/agent-ensemble/internal/daemon"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
@@ -129,6 +130,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Printf("%s\t[%s]\t%s\n", t.ID, t.Status, t.Title)
 
 	case "list", "ls":
@@ -226,6 +228,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Printf("Marked %s as %s\n", t.ID, t.Status)
 		if stVal == store.TaskDone {
 			if unblocked, _ := st.ListUnblockedOpenTasks(ctx, t.RootRunID); len(unblocked) > 0 {
@@ -295,6 +298,9 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
+		if !p.NoWake {
+			daemon.NotifyDaemonSocket(st.HomeDir())
+		}
 		targetName := target.ID
 		if target.Label != "" {
 			targetName = fmt.Sprintf("%s(%s)", target.Label, target.ID)
@@ -338,6 +344,9 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		})
 		if err != nil {
 			fatal("%v", err)
+		}
+		if !p.NoWake {
+			daemon.NotifyDaemonSocket(st.HomeDir())
 		}
 		fmt.Printf("Broadcast #%d to team %s\n", p.Seq, rootID)
 
@@ -448,6 +457,7 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Printf("Closed team %s (%d peer(s) transitioned to done)\n", rootID, n)
 		return
 	}

@@ -387,6 +387,7 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
 
 	if !*waitFlag {
 		fmt.Printf("%s\n", r.ID)
@@ -620,6 +621,7 @@ func cmdSteer(ctx context.Context, st *store.Store, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
 	if !*waitFlag {
 		fmt.Printf("Steered %s (priority=%d, worktree=%s)\n", r.ID, r.Priority, r.WorktreePath)
 		return
@@ -697,7 +699,7 @@ func waitForRuns(ctx context.Context, st *store.Store, ids []string, timeout tim
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(40 * time.Millisecond):
 		}
 	}
 }
@@ -758,6 +760,7 @@ func cmdRuns(ctx context.Context, st *store.Store, args []string) {
 		if err := st.UpdateRunStatus(ctx, rest[0], store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
 			fatal("%v", err)
 		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Printf("Cancelled %s\n", rest[0])
 	default:
 		fatal("unknown runs subcommand: %s", sub)
@@ -1314,6 +1317,7 @@ func cmdDecide(ctx context.Context, st *store.Store, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
 	fmt.Printf("Approval %s -> %s (%s)\n", out.ID, out.Status, out.Decision)
 	if out.ExecOutput != "" {
 		fmt.Printf("Host exec output:\n%s\n", out.ExecOutput)
@@ -1413,6 +1417,7 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Println(r.ID)
 	default:
 		fatal("unknown schedule subcommand: %s", args[0])

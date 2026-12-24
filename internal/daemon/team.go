@@ -156,12 +156,7 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 				_, _ = d.store.CloseTeam(ctx, run.ID, false)
 			}
 			d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, lease)
-			d.broker.Publish(Event{
-				Type:      "run.done",
-				ProjectID: proj.ID,
-				RefID:     run.ID,
-				Message:   fmt.Sprintf("Completed %s in %s", run.ID, resp.Duration.Round(time.Millisecond)),
-			})
+			d.publishRunEvent(ctx, "run.done", proj.ID, run.ID, fmt.Sprintf("Completed %s in %s", run.ID, resp.Duration.Round(time.Millisecond)))
 		}
 		return
 	}
@@ -223,12 +218,7 @@ func (d *Daemon) cleanupFailedRun(ctx context.Context, run store.Run) {
 func (d *Daemon) markDone(ctx context.Context, projectID, runID string, lease *sandbox.Lease, resp runner.Response) {
 	_ = d.store.UpdateRunMetrics(ctx, runID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, 0, 0, resp.Duration.Milliseconds())
 	d.cleanupEmptyWorktreeIfUnused(ctx, runID, lease)
-	d.broker.Publish(Event{
-		Type:      "run.done",
-		ProjectID: projectID,
-		RefID:     runID,
-		Message:   fmt.Sprintf("Completed %s in %s", runID, resp.Duration.Round(time.Millisecond)),
-	})
+	d.publishRunEvent(ctx, "run.done", projectID, runID, fmt.Sprintf("Completed %s in %s", runID, resp.Duration.Round(time.Millisecond)))
 }
 
 // cleanupEmptyWorktreeIfUnused automatically removes a managed worktree & temporary branch
@@ -271,12 +261,7 @@ func (d *Daemon) cleanupManagedWorktreeIfNoOp(ctx context.Context, rootID, repoR
 
 func (d *Daemon) markIdle(ctx context.Context, projectID, runID string, lease *sandbox.Lease, resp runner.Response) {
 	_ = d.store.UpdateRunMetrics(ctx, runID, store.RunIdle, lease.WorkDir, lease.BranchName, resp.Output, "", 0, 0, 0, resp.Duration.Milliseconds())
-	d.broker.Publish(Event{
-		Type:      "run.updated",
-		ProjectID: projectID,
-		RefID:     runID,
-		Message:   fmt.Sprintf("Peer %s is now idle (listening for mail/tasks)", runID),
-	})
+	d.publishRunEvent(ctx, "run.updated", projectID, runID, fmt.Sprintf("Peer %s is now idle (listening for mail/tasks)", runID))
 }
 
 func (d *Daemon) hasActiveTeammates(ctx context.Context, rootRunID string) bool {
@@ -368,12 +353,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			})
 			if werr == nil && delivered > 0 {
 				woken[p.ID] = true
-				d.broker.Publish(Event{
-					Type:      "run.updated",
-					ProjectID: root.ProjectID,
-					RefID:     p.ID,
-					Message:   fmt.Sprintf("Mailbox woke %s (%d unread)", peerDisplayName(p), delivered),
-				})
+				d.publishRunEvent(ctx, "run.updated", root.ProjectID, p.ID, fmt.Sprintf("Mailbox woke %s (%d unread)", peerDisplayName(p), delivered))
 			}
 		}
 
@@ -444,12 +424,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					if _, werr := d.store.WakeIdleRun(ctx, p.ID, "task-board", taskBuf.String(), wakePrio); werr == nil {
 						woken[p.ID] = true
 						usedPeers[p.ID] = true
-						d.broker.Publish(Event{
-							Type:      "run.updated",
-							ProjectID: root.ProjectID,
-							RefID:     p.ID,
-							Message:   fmt.Sprintf("Task board woke idle peer %s (%d eligible tasks)", peerDisplayName(p), len(eligible)),
-						})
+						d.publishRunEvent(ctx, "run.updated", root.ProjectID, p.ID, fmt.Sprintf("Task board woke idle peer %s (%d eligible tasks)", peerDisplayName(p), len(eligible)))
 					}
 					break
 				}
@@ -473,12 +448,9 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 		if len(freshRoot.Turns) >= maxTurns {
 			if closed, cerr := d.store.CloseTeam(ctx, root.ID, false); cerr == nil && closed > 0 {
 				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
-				d.broker.Publish(Event{
-					Type:      "run.done",
-					ProjectID: root.ProjectID,
-					RefID:     root.ID,
-					Message:   fmt.Sprintf("Team %s reached turn cap and closed (%d peers)", root.ID, closed),
-				})
+				for _, p := range peers {
+					d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Team %s reached turn cap and closed", root.ID))
+				}
 			}
 			continue
 		}
@@ -500,7 +472,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					buf.WriteString(formatTaskBrief(openTasks, peerNames))
 					buf.WriteString("\n\nEither claim/finish these yourself, spawn the assigned teammate, or close the team with `ensemble team close`.")
 					if _, werr := d.store.WakeIdleRun(ctx, root.ID, "task-board", buf.String(), 88); werr == nil {
-						d.broker.Publish(Event{Type: "run.updated", ProjectID: root.ProjectID, RefID: root.ID, Message: "Woke lead for remaining tasks"})
+						d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Woke lead for remaining tasks")
 					}
 				}
 			}
@@ -516,12 +488,9 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 		if lastTurnActor(freshRoot) == "team-quiesced" && !d.store.HasUndeliveredWakeableMail(ctx, root.ID, maxTurns, false) {
 			if closed, cerr := d.store.CloseTeam(ctx, root.ID, false); cerr == nil && closed > 0 {
 				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
-				d.broker.Publish(Event{
-					Type:      "run.done",
-					ProjectID: root.ProjectID,
-					RefID:     root.ID,
-					Message:   fmt.Sprintf("Team %s naturally converged and closed (%d peers)", root.ID, closed),
-				})
+				for _, p := range peers {
+					d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Team %s naturally converged and closed", root.ID))
+				}
 			}
 			continue
 		}
@@ -567,12 +536,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			qBuf.WriteString("\n\nAll teammates are now idle and all shared tasks have finished. Synthesize the final verified answer for the user, record any durable decision (`ensemble decide-team` or `STATE.md`), run final verification if code changed, and close the team (`ensemble team close`).")
 			return qBuf.String()
 		}); werr == nil {
-			d.broker.Publish(Event{
-				Type:      "run.updated",
-				ProjectID: root.ProjectID,
-				RefID:     root.ID,
-				Message:   "Team quiesced; woke lead " + root.ID + " for single-pass synthesis",
-			})
+			d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Team quiesced; woke lead "+root.ID+" for single-pass synthesis")
 		}
 	}
 }

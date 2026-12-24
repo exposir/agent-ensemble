@@ -67,7 +67,7 @@ func scanTeamTask(row interface{ Scan(...any) error }) (TeamTask, error) {
 }
 
 func (s *Store) GetTeamTask(ctx context.Context, id string) (TeamTask, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT `+teamTaskSelectCols+`
 		FROM team_tasks WHERE id=?`, id)
 	return scanTeamTask(row)
@@ -79,11 +79,11 @@ func (s *Store) ListTeamTasks(ctx context.Context, rootRunID string) ([]TeamTask
 		err  error
 	)
 	if rootRunID != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT `+teamTaskSelectCols+`
 			FROM team_tasks WHERE root_run_id=? ORDER BY priority DESC, created_at ASC`, rootRunID)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT `+teamTaskSelectCols+`
 			FROM team_tasks ORDER BY created_at DESC LIMIT 200`)
 	}
@@ -334,7 +334,7 @@ func (s *Store) CompleteTeamTask(ctx context.Context, taskID string, status Task
 }
 
 func (s *Store) CountTeamTasksByStatus(ctx context.Context, rootRunID string) (openCnt, inProgCnt, doneCnt, failedCnt int) {
-	rows, err := s.db.QueryContext(ctx, `SELECT status, COUNT(*) FROM team_tasks WHERE root_run_id=? GROUP BY status`, rootRunID)
+	rows, err := s.rdb.QueryContext(ctx, `SELECT status, COUNT(*) FROM team_tasks WHERE root_run_id=? GROUP BY status`, rootRunID)
 	if err != nil {
 		return
 	}
@@ -365,7 +365,7 @@ func (s *Store) ListTeamPeers(ctx context.Context, rootRunID string) ([]Run, err
 	if rootRunID == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		WITH RECURSIVE team_tree(id) AS (
 			SELECT ?
 			UNION ALL
@@ -417,7 +417,7 @@ func (s *Store) ResolveTeamPeer(ctx context.Context, rootRunID, ref string) (Run
 
 // ListActiveTeamRoots returns root team runs that are not yet terminal.
 func (s *Store) ListActiveTeamRoots(ctx context.Context) ([]Run, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+runSelectCols+` FROM runs
 		WHERE depth=0 AND mode='team' AND status NOT IN ('done','failed','cancelled')
 		ORDER BY created_at ASC`)
@@ -718,7 +718,7 @@ func (s *Store) HasUndeliveredWakeableMail(ctx context.Context, rootRunID string
 	if len(activeIDs) == 0 {
 		return false
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+postSelectCols+`
 		FROM posts
 		WHERE root_run_id=? AND to_run<>''`, rootRunID)
@@ -749,7 +749,7 @@ func (s *Store) PeekUndeliveredMail(ctx context.Context, rootRunID, recipientRun
 	if rootRunID == "" || recipientRunID == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+postSelectCols+`
 		FROM posts
 		WHERE root_run_id=? AND (to_run=? OR to_run='*') AND from_run<>?

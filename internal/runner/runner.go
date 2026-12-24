@@ -104,7 +104,7 @@ Available shell levers:
 		b.WriteString(`
 ## Flat Team Coordination (Your Role: Persistent Teammate)
 - You are a first-class peer in a decentralized team. Check ` + "`ensemble peers`" + ` and ` + "`ensemble task list`" + `, atomically claim open work (` + "`ensemble task claim`" + `), verify concrete code/evidence, and mark tasks done (` + "`ensemble task done`" + `).
-- Message peers directly (` + "`ensemble msg send <peer_name>`" + `) or broadcast (` + "`ensemble msg broadcast`" + `) when you find conflicts or challenge weak claims (` + "`--kind ack`" + ` for final acknowledgments). You transition to ` + "`idle`" + ` after your turn and auto-wake on actionable mail or newly unblocked tasks.
+- Prefer fast read-only snapshots over slow network updates, batch independent checks in parallel, and message peers directly (` + "`ensemble msg send <peer_name>`" + `, ` + "`--kind ack`" + ` for final concessions). You enter ` + "`idle`" + ` after your turn and auto-wake on actionable mail or unblocked tasks.
 `)
 	}
 
@@ -207,6 +207,38 @@ func AdaptModelForAgent(agent, raw string) string {
 		}
 	}
 	return raw
+}
+
+// DefaultEffortForRun selects a role-appropriate reasoning tier when the model spec
+// does not explicitly pin `#<effort>`:
+//   - Leaf collector/executor teammates (`depth > 0`) default to `medium` (eliminating 5x-8x `<thinking>` bloat on simple tool/collection turns).
+//   - Adversarial verifiers/auditors/reviewers and root Team Leads (`depth == 0`) default to `high` (deep reasoning without runaway 60k-token `#max` monologues, while explicit `#max` is always honored).
+func DefaultEffortForRun(r store.Run) string {
+	if r.Depth == 0 {
+		return "high"
+	}
+	lbl := strings.ToLower(strings.TrimSpace(r.Label))
+	for _, kw := range []string{"verify", "verifier", "audit", "review", "critic", "skeptic", "judge", "arch"} {
+		if strings.Contains(lbl, kw) {
+			return "high"
+		}
+	}
+	return "medium"
+}
+
+// AdaptModelForRequest applies role-aware effort tiering unless an explicit `#effort` was specified.
+func AdaptModelForRequest(agent string, req Request) string {
+	raw := strings.TrimSpace(req.Run.Model)
+	if raw == "" {
+		raw = strings.TrimSpace(req.Project.DefaultModel)
+	}
+	if raw == "" {
+		raw = store.DefaultModel
+	}
+	if !strings.Contains(raw, "#") {
+		raw = raw + "#" + DefaultEffortForRun(req.Run)
+	}
+	return AdaptModelForAgent(agent, raw)
 }
 
 func splitModelAndEffort(spec string) (model, effort string) {
@@ -497,11 +529,7 @@ func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 	if agent == "" {
 		agent = store.DefaultAgent
 	}
-	rawModel := req.Run.Model
-	if rawModel == "" {
-		rawModel = req.Project.DefaultModel
-	}
-	model := AdaptModelForAgent(agent, rawModel)
+	model := AdaptModelForRequest(agent, req)
 
 	peerHome := r.PeerHome
 	if peerHome == "" {
@@ -595,11 +623,7 @@ func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	if isSteer {
 		args = append(args, "--continue")
 	}
-	rawModel := req.Run.Model
-	if rawModel == "" {
-		rawModel = req.Project.DefaultModel
-	}
-	m, eff := splitModelAndEffort(AdaptModelForAgent("claude", rawModel))
+	m, eff := splitModelAndEffort(AdaptModelForRequest("claude", req))
 	if m != "" {
 		args = append(args, "--model", m)
 	}

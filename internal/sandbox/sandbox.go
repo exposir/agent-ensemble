@@ -27,9 +27,140 @@ type Lease struct {
 	ProtectedRefs map[string]string
 }
 
-func snapshotProtectedRefs(ctx context.Context, repoRoot string) map[string]string {
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveGitDirs locates the active gitDir (worktree-specific) and commonDir (shared refs/objects)
+// in pure Go (~10µs) without spawning `git rev-parse` subprocesses (~70ms each under macOS EDR).
+func resolveGitDirs(dir string) (gitDir, commonDir string, ok bool) {
+	if dir == "" {
+		return "", "", false
+	}
+	cur, err := filepath.Abs(dir)
+	if err != nil {
+		return "", "", false
+	}
+	for depth := 0; depth < 24; depth++ {
+		dotGit := filepath.Join(cur, ".git")
+		if st, err := os.Stat(dotGit); err == nil {
+			if st.IsDir() {
+				gd := dotGit
+				cd := dotGit
+				if b, cerr := os.ReadFile(filepath.Join(gd, "commondir")); cerr == nil {
+					rel := strings.TrimSpace(string(b))
+					if rel != "" {
+						if !filepath.IsAbs(rel) {
+							rel = filepath.Clean(filepath.Join(gd, rel))
+						}
+						cd = rel
+					}
+				}
+				if _, herr := os.Stat(filepath.Join(gd, "HEAD")); herr == nil {
+					return gd, cd, true
+				}
+			} else {
+				b, rerr := os.ReadFile(dotGit)
+				if rerr == nil {
+					line := strings.TrimSpace(string(b))
+					if strings.HasPrefix(line, "gitdir:") {
+						gd := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+						if !filepath.IsAbs(gd) {
+							gd = filepath.Clean(filepath.Join(cur, gd))
+						}
+						cd := gd
+						if cb, cerr := os.ReadFile(filepath.Join(gd, "commondir")); cerr == nil {
+							rel := strings.TrimSpace(string(cb))
+							if rel != "" {
+								if !filepath.IsAbs(rel) {
+									rel = filepath.Clean(filepath.Join(gd, rel))
+								}
+								cd = rel
+							}
+						}
+						if _, herr := os.Stat(filepath.Join(gd, "HEAD")); herr == nil {
+							return gd, cd, true
+						}
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", "", false
+}
+
+func readRefSHAPure(commonDir, ref string) string {
+	curRef := strings.TrimSpace(ref)
+	for hop := 0; hop < 5 && curRef != ""; hop++ {
+		if isHexSHA(curRef) {
+			return strings.ToLower(curRef)
+		}
+		loosePath := filepath.Join(commonDir, filepath.FromSlash(curRef))
+		if b, err := os.ReadFile(loosePath); err == nil {
+			val := strings.TrimSpace(string(b))
+			if strings.HasPrefix(val, "ref:") {
+				curRef = strings.TrimSpace(strings.TrimPrefix(val, "ref:"))
+				continue
+			}
+			if isHexSHA(val) {
+				return strings.ToLower(val)
+			}
+		}
+		if pb, err := os.ReadFile(filepath.Join(commonDir, "packed-refs")); err == nil {
+			for _, line := range strings.Split(string(pb), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || line[0] == '#' || line[0] == '^' {
+					continue
+				}
+				sha, name, found := strings.Cut(line, " ")
+				if found && strings.TrimSpace(name) == curRef && isHexSHA(sha) {
+					return strings.ToLower(sha)
+				}
+			}
+		}
+		break
+	}
+	return ""
+}
+
+func readHeadPure(dir string) (symRef, sha, commonDir string, ok bool) {
+	gd, cd, found := resolveGitDirs(dir)
+	if !found {
+		return "", "", "", false
+	}
+	b, err := os.ReadFile(filepath.Join(gd, "HEAD"))
+	if err != nil {
+		return "", "", cd, false
+	}
+	val := strings.TrimSpace(string(b))
+	if strings.HasPrefix(val, "ref:") {
+		sym := strings.TrimSpace(strings.TrimPrefix(val, "ref:"))
+		return sym, readRefSHAPure(cd, sym), cd, true
+	}
+	if isHexSHA(val) {
+		return "", strings.ToLower(val), cd, true
+	}
+	return "", "", cd, true
+}
+
+func snapshotProtectedRefs(_ context.Context, repoRoot string) map[string]string {
 	refs := make(map[string]string)
-	if repoRoot == "" || !isGitRepo(ctx, repoRoot) {
+	curRef, _, commonDir, ok := readHeadPure(repoRoot)
+	if !ok {
 		return refs
 	}
 	candidates := []string{
@@ -38,48 +169,45 @@ func snapshotProtectedRefs(ctx context.Context, repoRoot string) map[string]stri
 		"refs/heads/prod",
 		"refs/heads/production",
 	}
-	if curRef, err := gitOut(ctx, repoRoot, "symbolic-ref", "-q", "HEAD"); err == nil && strings.HasPrefix(curRef, "refs/heads/") {
-		if !strings.HasPrefix(curRef, "refs/heads/ensemble/") {
-			candidates = append(candidates, curRef)
-		}
+	if strings.HasPrefix(curRef, "refs/heads/") && !strings.HasPrefix(curRef, "refs/heads/ensemble/") {
+		candidates = append(candidates, curRef)
 	}
 	for _, ref := range candidates {
-		if sha, err := gitOut(ctx, repoRoot, "rev-parse", "--verify", "-q", ref); err == nil && sha != "" {
+		if sha := readRefSHAPure(commonDir, ref); sha != "" {
 			refs[ref] = sha
 		}
 	}
 	return refs
 }
 
-// VerifyAndRestoreProtectedBranches checks out-of-band that the worker did NOT tamper with
-// protected branches (main/master/prod). Crucially, it distinguishes actual worker tampering
-// from legitimate concurrent commits made by the human in the main repository so human commits
-// are NEVER falsely rolled back.
+// VerifyAndRestoreProtectedBranches checks out-of-band in pure Go (~30µs, zero subprocesses on clean runs)
+// that the worker did NOT tamper with protected branches (main/master/prod). Only spawns `git update-ref`
+// in the rare event tampering actually occurred.
 func (l *Lease) VerifyAndRestoreProtectedBranches(ctx context.Context) []string {
-	if l == nil || len(l.ProtectedRefs) == 0 || l.RepoRoot == "" || !isGitRepo(ctx, l.RepoRoot) {
+	if l == nil || len(l.ProtectedRefs) == 0 || l.RepoRoot == "" {
+		return nil
+	}
+	_, _, repoCommonDir, ok := readHeadPure(l.RepoRoot)
+	if !ok {
 		return nil
 	}
 	var violations []string
 
-	// 1. In managed worktrees, the worker must never check out a protected branch directly.
-	if l.ManagedWT && l.WorkDir != "" && isGitRepo(ctx, l.WorkDir) {
-		if wtRef, err := gitOut(ctx, l.WorkDir, "symbolic-ref", "-q", "HEAD"); err == nil {
-			if _, isProtected := l.ProtectedRefs[wtRef]; isProtected {
-				violations = append(violations, fmt.Sprintf("worktree switched to protected branch %s", wtRef))
+	var wtHEAD string
+	if l.ManagedWT && l.WorkDir != "" {
+		if wtRef, headSHA, _, wtOK := readHeadPure(l.WorkDir); wtOK {
+			wtHEAD = headSHA
+			if wtRef != "" {
+				if _, isProtected := l.ProtectedRefs[wtRef]; isProtected {
+					violations = append(violations, fmt.Sprintf("worktree switched to protected branch %s", wtRef))
+				}
 			}
 		}
 	}
 
-	wtHEAD, _ := gitOut(ctx, l.WorkDir, "rev-parse", "--verify", "-q", "HEAD")
-
-	// 2. Check protected refs:
-	//    - Deleted ref: always tampered -> restore immediately.
-	//    - Moved ref: ONLY attribute to this worker & roll back if the worker's own worktree HEAD
-	//      advanced to the exact new SHA (or this run ran directly in RepoRoot without ManagedWT).
-	//      External human commits on main (where wtHEAD != curSHA) are left untouched.
 	for ref, origSHA := range l.ProtectedRefs {
-		curSHA, err := gitOut(ctx, l.RepoRoot, "rev-parse", "--verify", "-q", ref)
-		if err != nil || curSHA == "" {
+		curSHA := readRefSHAPure(repoCommonDir, ref)
+		if curSHA == "" {
 			_, _ = gitOut(ctx, l.RepoRoot, "update-ref", ref, origSHA)
 			violations = append(violations, fmt.Sprintf("%s (deleted -> restored %s)", ref, shortSHA(origSHA)))
 			continue
@@ -93,7 +221,6 @@ func (l *Lease) VerifyAndRestoreProtectedBranches(ctx context.Context) []string 
 				workerCaused = true
 			}
 		} else if l.Mode == store.SandboxReadonly {
-			// Readonly runs never hold write isolation; do not roll back concurrent human commits on RepoRoot.
 			workerCaused = false
 		}
 		if workerCaused {
@@ -155,7 +282,8 @@ func PrepareWithBase(ctx context.Context, homeDir, projectPath, sandboxID, baseR
 	wtPath := filepath.Join(wtRoot, sandboxID)
 	branch := "ensemble/" + sandboxID
 
-	baseSHA, _ := gitOut(ctx, abs, "rev-parse", "--verify", "-q", "HEAD")
+	_, headSHA, commonDir, _ := readHeadPure(abs)
+	baseSHA := headSHA
 	if st, err := os.Stat(wtPath); err == nil && st.IsDir() {
 		return &Lease{
 			Mode:          mode,
@@ -169,15 +297,20 @@ func PrepareWithBase(ctx context.Context, homeDir, projectPath, sandboxID, baseR
 	}
 
 	startPoint := strings.TrimSpace(baseRef)
-	if startPoint == "" {
+	if startPoint == "" || startPoint == "HEAD" {
 		startPoint = "HEAD"
-	} else if startPoint != "HEAD" {
-		if _, verr := gitOut(ctx, abs, "rev-parse", "--verify", "-q", startPoint); verr != nil {
+	} else {
+		refCand := startPoint
+		if !strings.HasPrefix(refCand, "refs/") {
+			refCand = "refs/heads/" + refCand
+		}
+		if spSHA := readRefSHAPure(commonDir, refCand); spSHA != "" {
+			baseSHA = spSHA
+		} else if spSHA2, serr := gitOut(ctx, abs, "rev-parse", "--verify", "-q", startPoint); serr == nil && spSHA2 != "" {
+			baseSHA = spSHA2
+		} else {
 			startPoint = "HEAD"
 		}
-	}
-	if spSHA, serr := gitOut(ctx, abs, "rev-parse", "--verify", "-q", startPoint); serr == nil && spSHA != "" {
-		baseSHA = spSHA
 	}
 
 	cmd := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "-b", branch, wtPath, startPoint)
@@ -249,9 +382,12 @@ func (l *Lease) ChangedFiles(ctx context.Context) ([]string, error) {
 	}
 
 	if l.ManagedWT && l.BaseSHA != "" {
-		if diffOut, derr := gitOut(ctx, l.WorkDir, "diff", "--name-only", l.BaseSHA+"...HEAD"); derr == nil && diffOut != "" {
-			for _, line := range strings.Split(diffOut, "\n") {
-				addFile(line)
+		_, wtHEAD, _, wtOK := readHeadPure(l.WorkDir)
+		if !wtOK || wtHEAD != l.BaseSHA {
+			if diffOut, derr := gitOut(ctx, l.WorkDir, "diff", "--name-only", l.BaseSHA+"...HEAD"); derr == nil && diffOut != "" {
+				for _, line := range strings.Split(diffOut, "\n") {
+					addFile(line)
+				}
 			}
 		}
 	}
@@ -294,10 +430,9 @@ func ExecuteApprovedOnHost(ctx context.Context, dir, shellCmd string) (string, e
 	return strings.TrimSpace(buf.String()), err
 }
 
-func isGitRepo(ctx context.Context, dir string) bool {
-	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
-	out, err := cmd.Output()
-	return err == nil && strings.TrimSpace(string(out)) == "true"
+func isGitRepo(_ context.Context, dir string) bool {
+	_, _, ok := resolveGitDirs(dir)
+	return ok
 }
 
 // IsManagedWorktreePath ensures cleanup/land operations strictly touch directories inside
@@ -360,13 +495,33 @@ func InspectDiff(ctx context.Context, repoRoot, workDir, branchName string, stat
 		return rep, nil
 	}
 	rep.Exists = true
-	if !isGitRepo(ctx, workDir) {
+	_, wtSHA, _, wtOK := readHeadPure(workDir)
+	if !wtOK {
 		return rep, nil
+	}
+
+	porcelain, _ := gitOut(ctx, workDir, "status", "--porcelain", "-uall")
+	if porcelain != "" {
+		for _, line := range strings.Split(porcelain, "\n") {
+			if strings.TrimSpace(line) != "" {
+				rep.Uncommitted++
+			}
+		}
+	}
+
+	// Ultra-fast zero-change short-circuit for statOnly / worktree GC checks:
+	// When workDir HEAD equals repoRoot HEAD (pure Go ~15µs) and status is clean, 0 more git execs needed!
+	if repoRoot != "" {
+		if _, repoSHA, _, rOK := readHeadPure(repoRoot); rOK && repoSHA != "" && wtSHA == repoSHA && rep.Uncommitted == 0 {
+			rep.BaseRef = repoSHA
+			rep.HasChanges = false
+			return rep, nil
+		}
 	}
 
 	baseRef := "HEAD"
 	if repoRoot != "" && isGitRepo(ctx, repoRoot) {
-		if repoSHA, err := gitOut(ctx, repoRoot, "rev-parse", "HEAD"); err == nil && repoSHA != "" {
+		if _, repoSHA, _, rOK := readHeadPure(repoRoot); rOK && repoSHA != "" {
 			if mb, err := gitOut(ctx, workDir, "merge-base", "HEAD", repoSHA); err == nil && mb != "" {
 				baseRef = mb
 			}
@@ -374,17 +529,10 @@ func InspectDiff(ctx context.Context, repoRoot, workDir, branchName string, stat
 	}
 	rep.BaseRef = baseRef
 
-	if cntStr, err := gitOut(ctx, workDir, "rev-list", "--count", baseRef+"..HEAD"); err == nil {
+	if wtSHA != "" && baseRef != "HEAD" && wtSHA == baseRef {
+		rep.CommitsAhead = 0
+	} else if cntStr, err := gitOut(ctx, workDir, "rev-list", "--count", baseRef+"..HEAD"); err == nil {
 		rep.CommitsAhead, _ = strconv.Atoi(cntStr)
-	}
-
-	porcelain, _ := gitOut(ctx, workDir, "status", "--porcelain")
-	if porcelain != "" {
-		for _, line := range strings.Split(porcelain, "\n") {
-			if strings.TrimSpace(line) != "" {
-				rep.Uncommitted++
-			}
-		}
 	}
 
 	seenFiles := map[string]bool{}

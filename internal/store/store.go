@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -19,7 +21,8 @@ import (
 var ErrNotFound = errors.New("not found")
 
 type Store struct {
-	db      *sql.DB
+	db      *sql.DB // single serialized writer (_txlock=immediate)
+	rdb     *sql.DB // concurrent lock-free WAL readers (query_only=ON)
 	homeDir string
 }
 
@@ -42,23 +45,38 @@ func Open(homeDir string) (*Store, error) {
 		return nil, fmt.Errorf("create ensemble home: %w", err)
 	}
 	dbPath := filepath.Join(homeDir, "ensemble.db")
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_txlock=immediate", dbPath)
-	db, err := sql.Open("sqlite", dsn)
+	writeDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(134217728)&_txlock=immediate", dbPath)
+	db, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	s := &Store{db: db, homeDir: homeDir}
+	s := &Store{db: db, rdb: db, homeDir: homeDir}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+
+	readDSN := fmt.Sprintf("file:%s?_pragma=busy_timeout(10000)&_pragma=query_only(ON)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_pragma=mmap_size(134217728)", dbPath)
+	if rdb, rerr := sql.Open("sqlite", readDSN); rerr == nil {
+		readers := max(4, runtime.NumCPU())
+		rdb.SetMaxOpenConns(readers)
+		rdb.SetMaxIdleConns(readers)
+		if perr := rdb.Ping(); perr == nil {
+			s.rdb = rdb
+		} else {
+			_ = rdb.Close()
+		}
 	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
+	if s.rdb != nil && s.rdb != s.db {
+		_ = s.rdb.Close()
+	}
 	if s.db == nil {
 		return nil
 	}
@@ -414,21 +432,21 @@ func scanProject(row interface{ Scan(...any) error }) (Project, error) {
 }
 
 func (s *Store) GetProject(ctx context.Context, idOrName string) (Project, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT id, name, path, default_agent, default_model, sandbox_mode, max_parallel, max_depth, max_budget_usd, budget_used_usd, protected_paths_json, created_at, updated_at
 		FROM projects WHERE id=? OR name=?`, idOrName, idOrName)
 	return scanProject(row)
 }
 
 func (s *Store) GetProjectByName(ctx context.Context, name string) (Project, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT id, name, path, default_agent, default_model, sandbox_mode, max_parallel, max_depth, max_budget_usd, budget_used_usd, protected_paths_json, created_at, updated_at
 		FROM projects WHERE name=?`, name)
 	return scanProject(row)
 }
 
 func (s *Store) ListProjects(ctx context.Context) ([]Project, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, name, path, default_agent, default_model, sandbox_mode, max_parallel, max_depth, max_budget_usd, budget_used_usd, protected_paths_json, created_at, updated_at
 		FROM projects ORDER BY name ASC`)
 	if err != nil {
@@ -568,8 +586,39 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	return r, nil
 }
 
+func clipUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
+}
+
+// CompactRunForOverview trims heavy multi-kilobyte prompt/output blobs into compact card previews
+// while preserving full turn metadata (seq, actor, duration, cost, tokens, timestamps).
+// Full unabridged turns remain immediately available via GetRun / GET /api/runs/<id>.
+func CompactRunForOverview(r Run) Run {
+	r.Goal = clipUTF8(r.Goal, 320)
+	r.Output = clipUTF8(r.Output, 360)
+	r.LastError = clipUTF8(r.LastError, 320)
+	if len(r.Turns) > 0 {
+		slim := make([]RunTurn, len(r.Turns))
+		for i, t := range r.Turns {
+			t.Prompt = clipUTF8(t.Prompt, 200)
+			t.Output = clipUTF8(t.Output, 240)
+			t.Error = clipUTF8(t.Error, 200)
+			slim[i] = t
+		}
+		r.Turns = slim
+	}
+	return r
+}
+
 func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, id)
+	row := s.rdb.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, id)
 	return scanRun(row)
 }
 
@@ -594,7 +643,7 @@ func (s *Store) ListRuns(ctx context.Context, projectID string, status RunStatus
 	q += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -726,31 +775,31 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int, error) {
 	return int(n), nil
 }
 
-// ResolveRootRunID walks parent_run_id links up to the depth=0 root run.
+// ResolveRootRunID walks parent_run_id links up to the depth=0 root run without scanning blob columns.
 func (s *Store) ResolveRootRunID(ctx context.Context, runID string) string {
 	cur := strings.TrimSpace(runID)
 	for hop := 0; hop < 8 && cur != ""; hop++ {
-		r, err := s.GetRun(ctx, cur)
-		if err != nil {
+		var parent string
+		if err := s.rdb.QueryRowContext(ctx, `SELECT parent_run_id FROM runs WHERE id=?`, cur).Scan(&parent); err != nil {
 			return cur
 		}
-		if r.ParentRunID == "" {
-			return r.ID
+		if parent == "" {
+			return cur
 		}
-		cur = r.ParentRunID
+		cur = parent
 	}
 	return cur
 }
 
 func (s *Store) CountChildRuns(ctx context.Context, parentRunID string) int {
 	var n int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE parent_run_id=?`, parentRunID).Scan(&n)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE parent_run_id=?`, parentRunID).Scan(&n)
 	return n
 }
 
 func (s *Store) HasDecisionPost(ctx context.Context, rootRunID string) bool {
 	var n int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts WHERE root_run_id=? AND kind='decision'`, rootRunID).Scan(&n)
+	_ = s.rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts WHERE root_run_id=? AND kind='decision'`, rootRunID).Scan(&n)
 	return n > 0
 }
 
@@ -1002,7 +1051,7 @@ func (s *Store) ListTeamPosts(ctx context.Context, rootRunID string) ([]Post, er
 	if rootRunID == "" {
 		return nil, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+postSelectCols+`
 		FROM posts WHERE root_run_id=? ORDER BY seq ASC LIMIT 200`, rootRunID)
 	if err != nil {
@@ -1058,7 +1107,7 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 	}
 	args = append(args, limit)
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1078,7 +1127,7 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 
 func (s *Store) GetApprovalMode(ctx context.Context) ApprovalMode {
 	var val string
-	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='approval_mode'`).Scan(&val); err == nil {
+	if err := s.rdb.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='approval_mode'`).Scan(&val); err == nil {
 		if ApprovalMode(val) == ApprovalModeManual {
 			return ApprovalModeManual
 		}
@@ -1151,7 +1200,7 @@ func scanApproval(row interface{ Scan(...any) error }) (Approval, error) {
 }
 
 func (s *Store) GetApproval(ctx context.Context, id string) (Approval, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT id, project_id, run_id, category, title, context, options_json, recommended, exec_cmd, exec_dir, status, decision, decision_note, exec_output, decided_at, created_at
 		FROM approvals WHERE id=?`, id)
 	return scanApproval(row)
@@ -1166,11 +1215,11 @@ func (s *Store) ListApprovals(ctx context.Context, status ApprovalStatus, limit 
 		err  error
 	)
 	if status != "" {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, project_id, run_id, category, title, context, options_json, recommended, exec_cmd, exec_dir, status, decision, decision_note, exec_output, decided_at, created_at
 			FROM approvals WHERE status=? ORDER BY created_at DESC LIMIT ?`, string(status), limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `
+		rows, err = s.rdb.QueryContext(ctx, `
 			SELECT id, project_id, run_id, category, title, context, options_json, recommended, exec_cmd, exec_dir, status, decision, decision_note, exec_output, decided_at, created_at
 			FROM approvals ORDER BY CASE WHEN status='pending' THEN 0 ELSE 1 END, created_at DESC LIMIT ?`, limit)
 	}
@@ -1278,7 +1327,7 @@ func scanSchedule(row interface{ Scan(...any) error }) (Schedule, error) {
 }
 
 func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT id, project_id, name, interval_sec, label, sandbox_mode, goal, verify_cmd, enabled, last_run_at, next_run_at, created_at
 		FROM schedules ORDER BY created_at DESC`)
 	if err != nil {
@@ -1297,7 +1346,7 @@ func (s *Store) ListSchedules(ctx context.Context) ([]Schedule, error) {
 }
 
 func (s *Store) GetSchedule(ctx context.Context, id string) (Schedule, error) {
-	row := s.db.QueryRowContext(ctx, `
+	row := s.rdb.QueryRowContext(ctx, `
 		SELECT id, project_id, name, interval_sec, label, sandbox_mode, goal, verify_cmd, enabled, last_run_at, next_run_at, created_at
 		FROM schedules WHERE id=?`, id)
 	return scanSchedule(row)
@@ -1357,33 +1406,57 @@ func (s *Store) GetMeter(ctx context.Context, projectID, runID string) (Meter, e
 		MaxBudgetUSD:  proj.MaxBudgetUSD,
 		StateFile:     s.StateFilePath(proj.Name),
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE project_id=? AND status IN ('claimed','running','waiting_approval','verifying')`, proj.ID).Scan(&m.ActiveRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM runs WHERE project_id=?`, proj.ID).Scan(&m.ProjectTokens)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&m.PendingApprovals)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts WHERE project_id=?`, proj.ID).Scan(&m.BoardPosts)
-	if runID != "" {
-		if r, err := s.GetRun(ctx, runID); err == nil {
-			m.Depth = r.Depth
-			if r.StartedAt != nil && !r.StartedAt.IsZero() {
-				m.ElapsedSec = int64(time.Since(*r.StartedAt).Seconds())
-			}
+	var startedStr string
+	_ = s.rdb.QueryRowContext(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM runs WHERE project_id=? AND status IN ('claimed','running','waiting_approval','verifying')),
+			(SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM runs WHERE project_id=?),
+			(SELECT COUNT(*) FROM approvals WHERE status='pending'),
+			(SELECT COUNT(*) FROM posts WHERE project_id=?),
+			COALESCE((SELECT depth FROM runs WHERE id=?), 0),
+			COALESCE((SELECT started_at FROM runs WHERE id=?), '')`,
+		proj.ID, proj.ID, proj.ID, runID, runID,
+	).Scan(&m.ActiveRuns, &m.ProjectTokens, &m.PendingApprovals, &m.BoardPosts, &m.Depth, &startedStr)
+	if startedStr != "" {
+		st := parseTime(startedStr)
+		if !st.IsZero() {
+			m.ElapsedSec = int64(time.Since(st).Seconds())
 		}
 	}
 	return m, nil
 }
 
+// Stats aggregates all dashboard counters in a single lock-free WAL read query.
 func (s *Store) Stats(ctx context.Context) (OverviewStats, error) {
 	var st OverviewStats
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(budget_used_usd),0) FROM projects`).Scan(&st.Projects, &st.TotalSpendUSD)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='pending'`).Scan(&st.PendingRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status IN ('claimed','running','verifying')`).Scan(&st.RunningRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='idle'`).Scan(&st.IdleRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='waiting_approval'`).Scan(&st.WaitingRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='done'`).Scan(&st.DoneRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE status='failed'`).Scan(&st.FailedRuns)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&st.PendingApprovals)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts`).Scan(&st.TotalPosts)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_tasks WHERE status IN ('open','in_progress')`).Scan(&st.OpenTasks)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schedules WHERE enabled=1`).Scan(&st.EnabledSchedules)
-	return st, nil
+	err := s.rdb.QueryRowContext(ctx, `
+		SELECT
+			(SELECT COUNT(*) FROM projects),
+			(SELECT COALESCE(SUM(budget_used_usd),0) FROM projects),
+			COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status IN ('claimed','running','verifying') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status='idle' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status='waiting_approval' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0),
+			(SELECT COUNT(*) FROM approvals WHERE status='pending'),
+			(SELECT COUNT(*) FROM posts),
+			(SELECT COUNT(*) FROM team_tasks WHERE status IN ('open','in_progress')),
+			(SELECT COUNT(*) FROM schedules WHERE enabled=1)
+		FROM runs`,
+	).Scan(
+		&st.Projects,
+		&st.TotalSpendUSD,
+		&st.PendingRuns,
+		&st.RunningRuns,
+		&st.IdleRuns,
+		&st.WaitingRuns,
+		&st.DoneRuns,
+		&st.FailedRuns,
+		&st.PendingApprovals,
+		&st.TotalPosts,
+		&st.OpenTasks,
+		&st.EnabledSchedules,
+	)
+	return st, err
 }

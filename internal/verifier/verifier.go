@@ -35,13 +35,17 @@ func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyC
 		return res
 	}
 
-	if changed, err := lease.ChangedFiles(ctx); err == nil {
-		res.ChangedFiles = changed
-		if violations := policy.CheckChangedFiles(changed); len(violations) > 0 {
-			res.Passed = false
-			res.ProtectedViolation = violations
-			res.Output = fmt.Sprintf("protected path violation: modified %s", strings.Join(violations, ", "))
-			return res
+	// Readonly runs operate under read-only agent sandboxes directly on RepoRoot (where the human
+	// may legitimately have local uncommitted edits); skip spawning `git status` on RepoRoot.
+	if lease != nil && lease.Mode != store.SandboxReadonly {
+		if changed, err := lease.ChangedFiles(ctx); err == nil {
+			res.ChangedFiles = changed
+			if violations := policy.CheckChangedFiles(changed); len(violations) > 0 {
+				res.Passed = false
+				res.ProtectedViolation = violations
+				res.Output = fmt.Sprintf("protected path violation: modified %s", strings.Join(violations, ", "))
+				return res
+			}
 		}
 	}
 

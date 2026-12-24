@@ -162,6 +162,10 @@ function cleanSnippet(raw?: string, maxLen = 104): string {
 
 export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
+  const storeLiveHeadlines = useEnsembleStore((s) => s.liveHeadlines);
+  const sseConnected = useEnsembleStore((s) => s.sseConnected);
+  const fullRunsById = useEnsembleStore((s) => s.fullRunsById);
+  const cacheFullRun = useEnsembleStore((s) => s.cacheFullRun);
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
   const searchQuery = useEnsembleStore((s) => s.searchQuery);
@@ -192,8 +196,12 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
   const [inspectedEdgeId, setInspectedEdgeId] = useState<string | null>(null);
-  const [liveHeadlines, setLiveHeadlines] = useState<Record<string, string>>(
-    {},
+  const [fallbackHeadlines, setFallbackHeadlines] = useState<
+    Record<string, string>
+  >({});
+  const liveHeadlines = useMemo(
+    () => ({ ...fallbackHeadlines, ...storeLiveHeadlines }),
+    [fallbackHeadlines, storeLiveHeadlines],
   );
   const [quickMessage, setQuickMessage] = useState("");
   const [sendingQuick, setSendingQuick] = useState(false);
@@ -311,6 +319,8 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
     return () => window.clearInterval(t);
   }, [hasActiveCanvasMotion]);
 
+  // When SSE is connected, live tool headlines stream incrementally via `run.live` SSE events (0 polling!).
+  // Only fall back to HTTP `/live` pull on initial attach or when SSE is disconnected.
   useEffect(() => {
     if (visibleRunningIds.length === 0) return;
     let cancelled = false;
@@ -328,16 +338,21 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
         }),
       );
       if (!cancelled && Object.keys(updates).length > 0) {
-        setLiveHeadlines((prev) => ({ ...prev, ...updates }));
+        setFallbackHeadlines((prev) => ({ ...prev, ...updates }));
       }
     };
     void pull();
-    const timer = window.setInterval(() => void pull(), 1800);
+    if (sseConnected) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(() => void pull(), 2500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [visibleRunningIds.join(",")]);
+  }, [sseConnected, visibleRunningIds.join(",")]);
 
   const nodeMap = useMemo(
     () => new Map(graph.nodes.map((n) => [n.id, n])),
@@ -723,9 +738,73 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
     setVisualMode(next);
   };
 
-  const inspectedNode = inspectedNodeId
+  const rawInspectedNode = inspectedNodeId
     ? nodeMap.get(inspectedNodeId) || null
     : null;
+
+  // Lazy full-turn hydration when user opens drawer on a compacted run (at most once per updated_at stamp)
+  const drawerHydratedRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    const r = rawInspectedNode?.run;
+    if (!r) return;
+    const stamp = `${r.updated_at}:${r.turns?.length || 0}`;
+    if (drawerHydratedRef.current[r.id] === stamp) return;
+    const cached = useEnsembleStore.getState().fullRunsById[r.id];
+    if (
+      cached &&
+      (cached.turns?.length || 0) >= (r.turns?.length || 0) &&
+      cached.updated_at >= r.updated_at
+    ) {
+      drawerHydratedRef.current[r.id] = stamp;
+      return;
+    }
+    const compacted =
+      (r.output || "").endsWith("...") ||
+      (r.turns || []).some(
+        (t) =>
+          (t.output || "").endsWith("...") || (t.prompt || "").endsWith("..."),
+      );
+    if (!compacted) return;
+    drawerHydratedRef.current[r.id] = stamp;
+    let cancelled = false;
+    api
+      .getRun(r.id)
+      .then((full) => {
+        if (!cancelled && full?.id) cacheFullRun(full);
+      })
+      .catch(() => {
+        delete drawerHydratedRef.current[r.id];
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheFullRun, rawInspectedNode?.run]);
+
+  const inspectedNode = useMemo(() => {
+    if (!rawInspectedNode || !rawInspectedNode.run) return rawInspectedNode;
+    const full = fullRunsById[rawInspectedNode.run.id];
+    if (!full) return rawInspectedNode;
+    const hydratedRun: Run = {
+      ...rawInspectedNode.run,
+      goal: full.goal || rawInspectedNode.run.goal,
+      output: full.output || rawInspectedNode.run.output,
+      turns:
+        full.turns && full.turns.length >= (rawInspectedNode.run.turns?.length || 0)
+          ? full.turns
+          : rawInspectedNode.run.turns,
+    };
+    const hydratedTurn =
+      rawInspectedNode.kind === "turn" && rawInspectedNode.turn
+        ? hydratedRun.turns?.find((t) => t.seq === rawInspectedNode.turn!.seq) ||
+          rawInspectedNode.turn
+        : rawInspectedNode.turn;
+    return {
+      ...rawInspectedNode,
+      run: hydratedRun,
+      turn: hydratedTurn,
+    };
+  }, [fullRunsById, rawInspectedNode]);
+
   const inspectedEdge = inspectedEdgeId
     ? edgeMap.get(inspectedEdgeId) || null
     : null;
@@ -850,8 +929,72 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
     }));
   };
 
+  // Viewport Frustum Culling for large multi-cluster canvases (>6 clusters):
+  // Only mount DOM cards & SVG paths of clusters intersecting the visible viewport (+300px overscan),
+  // keeping 120fps pan/zoom even across hundreds of historical teams while Minimap shows all clusters.
+  const visibleClusterSet = useMemo(() => {
+    if (graph.clusters.length <= 6) return null;
+    const scale = viewport.scale || 1;
+    const pad = 300;
+    const vx1 = -viewport.x / scale - pad;
+    const vy1 = -viewport.y / scale - pad;
+    const vx2 = (stageSize.width - viewport.x) / scale + pad;
+    const vy2 = (stageSize.height - viewport.y) / scale + pad;
+    const s = new Set<string>();
+    for (const c of graph.clusters) {
+      if (
+        c.x + c.width >= vx1 &&
+        c.x <= vx2 &&
+        c.y + c.height >= vy1 &&
+        c.y <= vy2
+      ) {
+        s.add(c.id);
+      }
+    }
+    return s;
+  }, [
+    graph.clusters,
+    stageSize.height,
+    stageSize.width,
+    viewport.scale,
+    viewport.x,
+    viewport.y,
+  ]);
+
+  const culledClusters = useMemo(
+    () =>
+      visibleClusterSet
+        ? graph.clusters.filter((c) => visibleClusterSet.has(c.id))
+        : graph.clusters,
+    [graph.clusters, visibleClusterSet],
+  );
+  const culledSandboxZones = useMemo(
+    () =>
+      visibleClusterSet
+        ? graph.sandboxZones.filter((z) => visibleClusterSet.has(z.clusterId))
+        : graph.sandboxZones,
+    [graph.sandboxZones, visibleClusterSet],
+  );
+  const culledSwimlanes = useMemo(
+    () =>
+      visibleClusterSet
+        ? graph.swimlanes.filter((l) => visibleClusterSet.has(l.clusterId))
+        : graph.swimlanes,
+    [graph.swimlanes, visibleClusterSet],
+  );
+  const culledNodes = useMemo(
+    () =>
+      visibleClusterSet
+        ? graph.nodes.filter((n) => visibleClusterSet.has(n.clusterId))
+        : graph.nodes,
+    [graph.nodes, visibleClusterSet],
+  );
+
   const renderedEdges = useMemo(() => {
     return visibleEdges
+      .filter(
+        (edge) => !visibleClusterSet || visibleClusterSet.has(edge.clusterId),
+      )
       .map((edge) => {
         const from = nodeMap.get(edge.fromId);
         const to = nodeMap.get(edge.toId);
@@ -1116,7 +1259,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
           }}
         >
           {/* 1. Team Cluster Frames */}
-          {graph.clusters.map((cluster) => {
+          {culledClusters.map((cluster) => {
             const tone = clusterToneClass(cluster.rollup.effectiveStatus);
             const title =
               cluster.root.label ||
@@ -1166,7 +1309,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
           })}
 
           {/* 2. Sandbox Isolation Domain Zones (Spatial DAG Mode) */}
-          {graph.sandboxZones.map((sz) => (
+          {culledSandboxZones.map((sz) => (
             <div
               key={sz.id}
               style={{
@@ -1182,7 +1325,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
           ))}
 
           {/* 3. Temporal Swimlane Rows (Swimlane Mode) */}
-          {graph.swimlanes.map((lane) => {
+          {culledSwimlanes.map((lane) => {
             const laneLive = isActivelyRunningStatus(lane.status);
             return (
               <div
@@ -1300,7 +1443,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
           })}
 
           {/* 6. Interactive Nodes (Agents, First-Class Task DAG Cards, Convergence Gates, Swimlane Turn Blocks) */}
-          {graph.nodes.map((node) => {
+          {culledNodes.map((node) => {
             const dimmed =
               Boolean(connectedSet) && !connectedSet!.has(node.id);
             const isSelected =

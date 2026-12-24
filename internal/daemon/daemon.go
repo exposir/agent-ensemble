@@ -18,11 +18,17 @@ import (
 )
 
 type Event struct {
-	Type      string    `json:"type"`
-	ProjectID string    `json:"project_id,omitempty"`
-	RefID     string    `json:"ref_id,omitempty"`
-	Message   string    `json:"message"`
-	Timestamp time.Time `json:"timestamp"`
+	Type      string          `json:"type"`
+	ProjectID string          `json:"project_id,omitempty"`
+	RefID     string          `json:"ref_id,omitempty"`
+	Message   string          `json:"message"`
+	Timestamp time.Time       `json:"timestamp"`
+	Run       *store.Run      `json:"run,omitempty"`
+	Post      *store.Post     `json:"post,omitempty"`
+	Task      *store.TeamTask `json:"task,omitempty"`
+	Approval  *store.Approval `json:"approval,omitempty"`
+	Project   *store.Project  `json:"project,omitempty"`
+	Headline  string          `json:"headline,omitempty"`
 }
 
 type Broker struct {
@@ -80,8 +86,11 @@ type Daemon struct {
 	broker *Broker
 	cfg    Config
 	sem    chan struct{}
+	wakeCh chan struct{}
+	tickMu sync.Mutex
 	wg     sync.WaitGroup
 	logger *log.Logger
+	tails  *LiveTailTracker
 
 	mu     sync.Mutex
 	active map[string]context.CancelFunc
@@ -97,18 +106,66 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 	if logger == nil {
 		logger = log.Default()
 	}
+	var homeDir string
+	if st != nil {
+		homeDir = st.HomeDir()
+	}
 	return &Daemon{
 		store:  st,
 		runner: r,
 		broker: NewBroker(),
 		cfg:    cfg,
 		sem:    make(chan struct{}, cfg.MaxGlobal),
+		wakeCh: make(chan struct{}, 1),
 		logger: logger,
+		tails:  newLiveTailTracker(homeDir),
 		active: make(map[string]context.CancelFunc),
 	}
 }
 
 func (d *Daemon) Broker() *Broker { return d.broker }
+
+// Notify wakes the event-driven scheduler loop immediately (<50µs) without waiting for PollInterval.
+func (d *Daemon) Notify() {
+	select {
+	case d.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// LiveHeadlinesSnapshot returns currently cached incremental live tool headlines for active runs.
+func (d *Daemon) LiveHeadlinesSnapshot() map[string]string {
+	d.mu.Lock()
+	ids := make([]string, 0, len(d.active))
+	for id := range d.active {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+	out := make(map[string]string, len(ids))
+	for _, id := range ids {
+		if hl := d.tails.Headline(id); hl != "" {
+			out[id] = hl
+		}
+	}
+	return out
+}
+
+func (d *Daemon) publishRunEvent(ctx context.Context, typ, projectID, runID, msg string) {
+	ev := Event{
+		Type:      typ,
+		ProjectID: projectID,
+		RefID:     runID,
+		Message:   msg,
+	}
+	if r, err := d.store.GetRun(ctx, runID); err == nil {
+		slim := store.CompactRunForOverview(r)
+		ev.Run = &slim
+		if ev.ProjectID == "" {
+			ev.ProjectID = r.ProjectID
+		}
+	}
+	d.broker.Publish(ev)
+}
 
 // CancelRun marks a run cancelled in SQLite and immediately cancels its live worker context if running.
 func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
@@ -146,12 +203,8 @@ func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
 			}
 		}
 	}
-	d.broker.Publish(Event{
-		Type:      "run.cancelled",
-		ProjectID: r.ProjectID,
-		RefID:     runID,
-		Message:   "Cancelled " + runID,
-	})
+	d.publishRunEvent(ctx, "run.cancelled", r.ProjectID, runID, "Cancelled "+runID)
+	d.Notify()
 	return nil
 }
 
@@ -179,12 +232,13 @@ func (d *Daemon) CloseTeam(ctx context.Context, runID string) (int, error) {
 		}
 	}
 	d.cleanupTeamEmptyWorktree(ctx, root)
-	d.broker.Publish(Event{
-		Type:      "run.done",
-		ProjectID: root.ProjectID,
-		RefID:     rootID,
-		Message:   fmt.Sprintf("Closed team %s (%d peers)", rootID, closed),
-	})
+	d.publishRunEvent(ctx, "run.done", root.ProjectID, rootID, fmt.Sprintf("Closed team %s (%d peers)", rootID, closed))
+	for _, p := range peers {
+		if p.ID != rootID {
+			d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, "Team closed")
+		}
+	}
+	d.Notify()
 	return closed, nil
 }
 
@@ -198,6 +252,31 @@ func (d *Daemon) unregisterActive(runID string) {
 	d.mu.Lock()
 	delete(d.active, runID)
 	d.mu.Unlock()
+	d.tails.Drop(runID)
+}
+
+func (d *Daemon) pollActiveLiveTails() {
+	d.mu.Lock()
+	if len(d.active) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(d.active))
+	for id := range d.active {
+		ids = append(ids, id)
+	}
+	d.mu.Unlock()
+
+	for _, id := range ids {
+		if hl, changed := d.tails.PollDelta(id); changed {
+			d.broker.Publish(Event{
+				Type:     "run.live",
+				RefID:    id,
+				Headline: hl,
+				Message:  hl,
+			})
+		}
+	}
 }
 
 func (d *Daemon) syncExternalCancels(ctx context.Context) {
@@ -226,8 +305,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.logger.Printf("[ensemble-daemon] started (runner=%s, max_global=%d, poll=%s)", d.runner.Name(), d.cfg.MaxGlobal, d.cfg.PollInterval)
 	d.broker.Publish(Event{Type: "daemon.started", Message: "Host loop started"})
 
+	stopSock := d.startWakeSocket(ctx)
+	defer stopSock()
+
 	ticker := time.NewTicker(d.cfg.PollInterval)
 	defer ticker.Stop()
+
+	tailTicker := time.NewTicker(220 * time.Millisecond)
+	defer tailTicker.Stop()
 
 	d.Tick(ctx)
 	for {
@@ -236,13 +321,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.logger.Printf("[ensemble-daemon] draining active runs...")
 			d.wg.Wait()
 			return nil
+		case <-d.wakeCh:
+			d.Tick(ctx)
 		case <-ticker.C:
 			d.Tick(ctx)
+		case <-tailTicker.C:
+			d.pollActiveLiveTails()
 		}
 	}
 }
 
 func (d *Daemon) Tick(ctx context.Context) {
+	d.tickMu.Lock()
+	defer d.tickMu.Unlock()
 	d.syncExternalCancels(ctx)
 	d.ProcessAutoApprovals(ctx)
 	d.processDueSchedules(ctx)
@@ -279,11 +370,13 @@ func (d *Daemon) ProcessAutoApprovals(ctx context.Context) {
 			}
 		}
 		if out, derr := d.store.DecideApproval(ctx, apr.ID, status, dec.Decision, dec.Reason, execOut); derr == nil {
+			aprCopy := out
 			d.broker.Publish(Event{
 				Type:      "approval.decided",
 				ProjectID: out.ProjectID,
 				RefID:     out.ID,
 				Message:   fmt.Sprintf("Auto-mode %s -> %s (%s)", out.ID, out.Status, dec.Reason),
+				Approval:  &aprCopy,
 			})
 		}
 	}
@@ -310,11 +403,13 @@ func (d *Daemon) processDueSchedules(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		slim := store.CompactRunForOverview(r)
 		d.broker.Publish(Event{
 			Type:      "schedule.triggered",
 			ProjectID: sc.ProjectID,
 			RefID:     r.ID,
 			Message:   fmt.Sprintf("Schedule %q queued %s", sc.Name, r.ID),
+			Run:       &slim,
 		})
 	}
 }
@@ -344,6 +439,7 @@ func (d *Daemon) dispatchPendingRuns(ctx context.Context) {
 			defer d.wg.Done()
 			defer func() { <-d.sem }()
 			d.executeRun(ctx, r)
+			d.Notify()
 		}(*run)
 	}
 }
@@ -446,12 +542,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	}
 
 	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunRunning, lease.WorkDir, lease.BranchName, "", "", 0, 0)
-	d.broker.Publish(Event{
-		Type:      "run.running",
-		ProjectID: proj.ID,
-		RefID:     run.ID,
-		Message:   fmt.Sprintf("Started %s (%s) in %s", run.ID, d.runner.Name(), lease.WorkDir),
-	})
+	d.publishRunEvent(ctx, "run.running", proj.ID, run.ID, fmt.Sprintf("Started %s (%s) in %s", run.ID, d.runner.Name(), lease.WorkDir))
 
 	meter, _ := d.store.GetMeter(ctx, proj.ID, run.ID)
 	resp, runErr := d.runner.Run(runCtx, runner.Request{
@@ -479,7 +570,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	if runErr != nil {
 		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
 		d.cleanupFailedRun(ctx, run)
-		d.broker.Publish(Event{Type: "run.failed", ProjectID: proj.ID, RefID: run.ID, Message: runErr.Error()})
+		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, runErr.Error())
 		return
 	}
 
@@ -489,8 +580,9 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	if !vres.Passed {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
 		d.cleanupFailedRun(ctx, run)
+		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, "verify failed: "+vres.Output)
 		if len(vres.ProtectedViolation) > 0 {
-			_, _ = d.store.CreateApproval(ctx, store.Approval{
+			if apr, aerr := d.store.CreateApproval(ctx, store.Approval{
 				ProjectID:   proj.ID,
 				RunID:       run.ID,
 				Category:    "protected_path",
@@ -498,10 +590,9 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 				Context:     vres.Output,
 				Options:     []string{"A (Recommended): Reject and discard worktree", "B: Inspect changes manually"},
 				Recommended: "A",
-			})
-			d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: vres.Output})
-		} else {
-			d.broker.Publish(Event{Type: "run.failed", ProjectID: proj.ID, RefID: run.ID, Message: "verify failed: " + vres.Output})
+			}); aerr == nil {
+				d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: vres.Output, Approval: &apr})
+			}
 		}
 		return
 	}

@@ -190,6 +190,21 @@ export interface OverviewData {
   posts: Post[];
   schedules: Schedule[];
   tasks: TeamTask[];
+  live_headlines?: Record<string, string>;
+}
+
+export interface SseDeltaEvent {
+  type: string;
+  project_id?: string;
+  ref_id?: string;
+  message?: string;
+  timestamp?: string;
+  run?: Run;
+  post?: Post;
+  task?: TeamTask;
+  approval?: Approval;
+  project?: Project;
+  headline?: string;
 }
 
 export interface DiffReport {

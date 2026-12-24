@@ -205,3 +205,42 @@ func TestP2P3ShellRunnerProcessGroupCancelSteerHeadersAndLiveLog(t *testing.T) {
 		}
 	}
 }
+
+func TestRoleAwareEffortTiering(t *testing.T) {
+	cases := []struct {
+		name  string
+		agent string
+		run   store.Run
+		want  string
+	}{
+		{
+			name:  "root lead defaults to high effort",
+			agent: "claude",
+			run:   store.Run{Depth: 0, Label: "lead"},
+			want:  "group/deepseek1214[1m]#high",
+		},
+		{
+			name:  "collector teammate defaults to medium effort (5x-8x lower thinking token burn)",
+			agent: "claude",
+			run:   store.Run{Depth: 1, Label: "sys-updates"},
+			want:  "group/deepseek1214[1m]#medium",
+		},
+		{
+			name:  "adversarial verifier teammate defaults to high effort",
+			agent: "claude",
+			run:   store.Run{Depth: 1, Label: "news-verifier"},
+			want:  "group/deepseek1214[1m]#high",
+		},
+		{
+			name:  "explicit #max override is always honored verbatim",
+			agent: "claude",
+			run:   store.Run{Depth: 1, Label: "sys-updates", Model: "group/deepseek1214#max"},
+			want:  "group/deepseek1214[1m]#max",
+		},
+	}
+	for _, tc := range cases {
+		if got := AdaptModelForRequest(tc.agent, Request{Run: tc.run}); got != tc.want {
+			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

@@ -31,7 +31,13 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getOverview: () => requestJSON<OverviewData>("/api/overview"),
+  getOverview: () =>
+    requestJSON<OverviewData>("/api/overview", {
+      headers: { "X-Ensemble-Slim": "1" },
+    }),
+
+  getRun: (id: string) =>
+    requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}`),
 
   createProject: (payload: {
     name: string;

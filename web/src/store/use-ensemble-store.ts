@@ -39,8 +39,11 @@ const safeStorage: StateStorage = {
 
 import type {
   OverviewData,
+  OverviewStats,
+  Run,
   RunMode,
   SandboxMode,
+  SseDeltaEvent,
 } from "../types";
 
 export type ViewMode = "workspace" | "topology" | "board";
@@ -71,11 +74,60 @@ const emptyOverview: OverviewData = {
   tasks: [],
 };
 
+function recomputeRunStats(
+  prev: OverviewStats,
+  runs: Run[],
+): OverviewStats {
+  let pending = 0;
+  let running = 0;
+  let idle = 0;
+  let waiting = 0;
+  let done = 0;
+  let failed = 0;
+  for (const r of runs) {
+    switch (r.status) {
+      case "pending":
+        pending++;
+        break;
+      case "claimed":
+      case "running":
+      case "verifying":
+        running++;
+        break;
+      case "idle":
+        idle++;
+        break;
+      case "waiting_approval":
+        waiting++;
+        break;
+      case "done":
+        done++;
+        break;
+      case "failed":
+        failed++;
+        break;
+    }
+  }
+  return {
+    ...prev,
+    pending_runs: pending,
+    running_runs: running,
+    idle_runs: idle,
+    waiting_runs: waiting,
+    done_runs: done,
+    failed_runs: failed,
+  };
+}
+
 interface EnsembleState {
   // Live server data (not persisted to localStorage)
   overview: OverviewData;
+  fullRunsById: Record<string, Run>;
+  liveHeadlines: Record<string, string>;
   sseConnected: boolean;
   setOverview: (data: OverviewData) => void;
+  applySseEvent: (ev: SseDeltaEvent) => boolean;
+  cacheFullRun: (run: Run) => void;
   setSseConnected: (connected: boolean) => void;
 
   // Navigation & UI Preferences (persisted)
@@ -131,6 +183,8 @@ export const useEnsembleStore = create<EnsembleState>()(
   persist(
     (set, get) => ({
       overview: emptyOverview,
+      fullRunsById: {},
+      liveHeadlines: {},
       sseConnected: false,
       setOverview: (data) => {
         const cur = get();
@@ -145,6 +199,7 @@ export const useEnsembleStore = create<EnsembleState>()(
           posts: Array.isArray(data?.posts) ? data.posts : [],
           schedules: Array.isArray(data?.schedules) ? data.schedules : [],
           tasks: Array.isArray(data?.tasks) ? data.tasks : [],
+          live_headlines: data?.live_headlines || {},
         };
         let nextRunId = cur.selectedRunId;
         let nextProjId = cur.selectedProjId;
@@ -176,10 +231,148 @@ export const useEnsembleStore = create<EnsembleState>()(
         }
         set({
           overview: normalized,
+          liveHeadlines: {
+            ...cur.liveHeadlines,
+            ...(data?.live_headlines || {}),
+          },
           selectedRunId: nextRunId,
           selectedProjId: nextProjId,
           composerMode: nextRunId ? nextComposer : "goal",
         });
+      },
+      cacheFullRun: (run) =>
+        set((s) => ({
+          fullRunsById: { ...s.fullRunsById, [run.id]: run },
+        })),
+      applySseEvent: (ev) => {
+        if (!ev || typeof ev !== "object") return false;
+        const cur = get();
+
+        if (ev.type === "run.live" && ev.ref_id) {
+          if (ev.headline) {
+            set({
+              liveHeadlines: { ...cur.liveHeadlines, [ev.ref_id]: ev.headline },
+            });
+          }
+          return true;
+        }
+
+        if (ev.run) {
+          const incoming = ev.run;
+          const idx = cur.overview.runs.findIndex((r) => r.id === incoming.id);
+          const nextRuns =
+            idx >= 0
+              ? cur.overview.runs.map((r, i) => (i === idx ? incoming : r))
+              : [incoming, ...cur.overview.runs].slice(0, 140);
+          const nextFull = { ...cur.fullRunsById };
+          if (
+            nextFull[incoming.id] &&
+            nextFull[incoming.id].updated_at !== incoming.updated_at
+          ) {
+            delete nextFull[incoming.id];
+          }
+          const nextHeadlines = { ...cur.liveHeadlines };
+          if (
+            incoming.status === "done" ||
+            incoming.status === "failed" ||
+            incoming.status === "cancelled" ||
+            incoming.status === "idle"
+          ) {
+            delete nextHeadlines[incoming.id];
+          }
+          set({
+            overview: {
+              ...cur.overview,
+              runs: nextRuns,
+              stats: recomputeRunStats(cur.overview.stats, nextRuns),
+            },
+            fullRunsById: nextFull,
+            liveHeadlines: nextHeadlines,
+          });
+          return true;
+        }
+
+        if (ev.post) {
+          const incoming = ev.post;
+          if (cur.overview.posts.some((p) => p.seq === incoming.seq)) {
+            return true;
+          }
+          const nextPosts = [incoming, ...cur.overview.posts].slice(0, 180);
+          set({
+            overview: {
+              ...cur.overview,
+              posts: nextPosts,
+              stats: {
+                ...cur.overview.stats,
+                total_posts: cur.overview.stats.total_posts + 1,
+              },
+            },
+          });
+          return true;
+        }
+
+        if (ev.task) {
+          const incoming = ev.task;
+          const idx = cur.overview.tasks.findIndex((t) => t.id === incoming.id);
+          const nextTasks =
+            idx >= 0
+              ? cur.overview.tasks.map((t, i) => (i === idx ? incoming : t))
+              : [incoming, ...cur.overview.tasks];
+          const openTasks = nextTasks.filter(
+            (t) => t.status === "open" || t.status === "in_progress",
+          ).length;
+          set({
+            overview: {
+              ...cur.overview,
+              tasks: nextTasks,
+              stats: { ...cur.overview.stats, open_tasks: openTasks },
+            },
+          });
+          return true;
+        }
+
+        if (ev.approval) {
+          const incoming = ev.approval;
+          const idx = cur.overview.approvals.findIndex(
+            (a) => a.id === incoming.id,
+          );
+          const nextApprovals =
+            idx >= 0
+              ? cur.overview.approvals.map((a, i) => (i === idx ? incoming : a))
+              : [incoming, ...cur.overview.approvals];
+          const pendingCnt = nextApprovals.filter(
+            (a) => a.status === "pending",
+          ).length;
+          set({
+            overview: {
+              ...cur.overview,
+              approvals: nextApprovals,
+              stats: { ...cur.overview.stats, pending_approvals: pendingCnt },
+            },
+          });
+          return true;
+        }
+
+        if (ev.project) {
+          const incoming = ev.project;
+          const idx = cur.overview.projects.findIndex(
+            (p) => p.id === incoming.id,
+          );
+          const nextProjects =
+            idx >= 0
+              ? cur.overview.projects.map((p, i) => (i === idx ? incoming : p))
+              : [...cur.overview.projects, incoming];
+          set({
+            overview: {
+              ...cur.overview,
+              projects: nextProjects,
+              stats: { ...cur.overview.stats, projects: nextProjects.length },
+            },
+          });
+          return true;
+        }
+
+        return false;
       },
       setSseConnected: (sseConnected) => set({ sseConnected }),
 

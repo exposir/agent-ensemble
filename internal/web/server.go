@@ -1,6 +1,7 @@
 package web
 
 import (
+	"compress/gzip"
 	"context"
 	"embed"
 	"encoding/json"
@@ -123,8 +124,31 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func writeJSONCompressed(w http.ResponseWriter, r *http.Request, code int, v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if len(raw) >= 2048 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Vary", "Accept-Encoding")
+		w.WriteHeader(code)
+		gz := gzip.NewWriter(w)
+		_, _ = gz.Write(raw)
+		_ = gz.Close()
+		return
+	}
+	w.WriteHeader(code)
+	_, _ = w.Write(append(raw, '\n'))
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	slimMode := r.URL.Query().Get("slim") == "1" || r.Header.Get("X-Ensemble-Slim") == "1"
+	focusID := strings.TrimSpace(r.URL.Query().Get("focus"))
+
 	stats, err := s.store.Stats(ctx)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -137,9 +161,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	runs, _ := s.store.ListRuns(ctx, "", "", 120)
 	if runs == nil {
 		runs = []store.Run{}
+	} else if slimMode {
+		// Compact all runs to lightweight metadata + card snippets unless caller explicitly requested ?focus=<id>;
+		// the active workspace and topology drawer lazily hydrate full unabridged turns via GET /api/runs/<id>.
+		for i := range runs {
+			if focusID != "" && runs[i].ID == focusID {
+				continue
+			}
+			runs[i] = store.CompactRunForOverview(runs[i])
+		}
 	} else {
-		// Bound historical turn payload size in /api/overview so multi-turn debate streams
-		// stay snappy; full unabridged turns are always available via GET /api/runs/<id>.
+		// Backwards-compatible non-slim overview: bound early historical turn payload size.
 		for i := range runs {
 			if len(runs[i].Turns) <= 1 {
 				continue
@@ -161,6 +193,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 160)
 	if posts == nil {
 		posts = []store.Post{}
+	} else if slimMode {
+		for i := range posts {
+			posts[i].DeliveredTo = nil
+			maxPostBytes := 640
+			if posts[i].Kind == "decision" {
+				maxPostBytes = 1200
+			}
+			if len(posts[i].Body) > maxPostBytes {
+				posts[i].Body = truncateUTF8Bytes(posts[i].Body, maxPostBytes) + "..."
+			}
+		}
 	}
 	schedules, _ := s.store.ListSchedules(ctx)
 	if schedules == nil {
@@ -169,17 +212,35 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	tasks, _ := s.store.ListTeamTasks(ctx, "")
 	if tasks == nil {
 		tasks = []store.TeamTask{}
+	} else if slimMode {
+		for i := range tasks {
+			if len(tasks[i].Body) > 240 {
+				tasks[i].Body = truncateUTF8Bytes(tasks[i].Body, 240) + "..."
+			}
+			if len(tasks[i].Result) > 420 {
+				tasks[i].Result = truncateUTF8Bytes(tasks[i].Result, 420) + "..."
+			}
+		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"approval_mode": s.store.GetApprovalMode(ctx),
-		"stats":         stats,
-		"projects":      projects,
-		"runs":          runs,
-		"approvals":     approvals,
-		"posts":         posts,
-		"schedules":     schedules,
-		"tasks":         tasks,
+	var liveHeadlines map[string]string
+	if s.daemon != nil {
+		liveHeadlines = s.daemon.LiveHeadlinesSnapshot()
+	}
+	if liveHeadlines == nil {
+		liveHeadlines = map[string]string{}
+	}
+
+	writeJSONCompressed(w, r, http.StatusOK, map[string]any{
+		"approval_mode":  s.store.GetApprovalMode(ctx),
+		"stats":          stats,
+		"projects":       projects,
+		"runs":           runs,
+		"approvals":      approvals,
+		"posts":          posts,
+		"schedules":      schedules,
+		"tasks":          tasks,
+		"live_headlines": liveHeadlines,
 	})
 }
 
@@ -204,7 +265,13 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("project.upserted", out.ID, out.ID, "Registered project "+out.Name)
+		s.publishEvent(daemon.Event{
+			Type:      "project.upserted",
+			ProjectID: out.ID,
+			RefID:     out.ID,
+			Message:   "Registered project " + out.Name,
+			Project:   &out,
+		})
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -237,7 +304,15 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.created", out.ProjectID, out.ID, "Queued "+out.ID)
+		slim := store.CompactRunForOverview(out)
+		s.publishEvent(daemon.Event{
+			Type:      "run.created",
+			ProjectID: out.ProjectID,
+			RefID:     out.ID,
+			Message:   "Queued " + out.ID,
+			Run:       &slim,
+		})
+		s.notifyDaemon()
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -257,7 +332,7 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, run)
+		writeJSONCompressed(w, r, http.StatusOK, run)
 		return
 	}
 	if len(parts) != 2 {
@@ -326,7 +401,15 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.updated", out.ProjectID, out.ID, fmt.Sprintf("Priority %s -> %d", out.ID, out.Priority))
+		slim := store.CompactRunForOverview(out)
+		s.publishEvent(daemon.Event{
+			Type:      "run.updated",
+			ProjectID: out.ProjectID,
+			RefID:     out.ID,
+			Message:   fmt.Sprintf("Priority %s -> %d", out.ID, out.Priority),
+			Run:       &slim,
+		})
+		s.notifyDaemon()
 		writeJSON(w, http.StatusOK, out)
 	case "close":
 		var (
@@ -360,7 +443,15 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.created", out.ProjectID, out.ID, "Steered "+out.ID)
+		slim := store.CompactRunForOverview(out)
+		s.publishEvent(daemon.Event{
+			Type:      "run.created",
+			ProjectID: out.ProjectID,
+			RefID:     out.ID,
+			Message:   "Steered " + out.ID,
+			Run:       &slim,
+		})
+		s.notifyDaemon()
 		writeJSON(w, http.StatusOK, out)
 	case "cancel":
 		if s.daemon != nil {
@@ -498,7 +589,14 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.updated", out.ProjectID, out.RootRunID, "Added task "+out.ID)
+		s.publishEvent(daemon.Event{
+			Type:      "task.updated",
+			ProjectID: out.ProjectID,
+			RefID:     out.ID,
+			Message:   "Added task " + out.ID,
+			Task:      &out,
+		})
+		s.notifyDaemon()
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -535,7 +633,16 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("post.created", out.ProjectID, fmt.Sprintf("#%d", out.Seq), out.Body)
+		s.publishEvent(daemon.Event{
+			Type:      "post.created",
+			ProjectID: out.ProjectID,
+			RefID:     fmt.Sprintf("#%d", out.Seq),
+			Message:   out.Body,
+			Post:      &out,
+		})
+		if !out.NoWake {
+			s.notifyDaemon()
+		}
 		writeJSON(w, http.StatusCreated, out)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -593,7 +700,14 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.publish("approval.decided", out.ProjectID, out.ID, fmt.Sprintf("Approval %s -> %s", out.ID, out.Status))
+	s.publishEvent(daemon.Event{
+		Type:      "approval.decided",
+		ProjectID: out.ProjectID,
+		RefID:     out.ID,
+		Message:   fmt.Sprintf("Approval %s -> %s", out.ID, out.Status),
+		Approval:  &out,
+	})
+	s.notifyDaemon()
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -739,7 +853,15 @@ func (s *Server) handleScheduleAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.created", out.ProjectID, out.ID, "Triggered schedule "+sc.Name)
+		slim := store.CompactRunForOverview(out)
+		s.publishEvent(daemon.Event{
+			Type:      "run.created",
+			ProjectID: out.ProjectID,
+			RefID:     out.ID,
+			Message:   "Triggered schedule " + sc.Name,
+			Run:       &slim,
+		})
+		s.notifyDaemon()
 		writeJSON(w, http.StatusCreated, out)
 	case "toggle":
 		if err := s.store.SetScheduleEnabled(r.Context(), id, !sc.Enabled); err != nil {
@@ -788,13 +910,23 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) publish(typ, projectID, refID, msg string) {
+func (s *Server) notifyDaemon() {
 	if s.daemon != nil {
-		s.daemon.Broker().Publish(daemon.Event{
-			Type:      typ,
-			ProjectID: projectID,
-			RefID:     refID,
-			Message:   msg,
-		})
+		s.daemon.Notify()
 	}
+}
+
+func (s *Server) publishEvent(ev daemon.Event) {
+	if s.daemon != nil {
+		s.daemon.Broker().Publish(ev)
+	}
+}
+
+func (s *Server) publish(typ, projectID, refID, msg string) {
+	s.publishEvent(daemon.Event{
+		Type:      typ,
+		ProjectID: projectID,
+		RefID:     refID,
+		Message:   msg,
+	})
 }

@@ -113,6 +113,8 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
+  const fullRunsById = useEnsembleStore((s) => s.fullRunsById);
+  const cacheFullRun = useEnsembleStore((s) => s.cacheFullRun);
   const selectRun = useEnsembleStore((s) => s.selectRun);
   const pushToast = useToastStore((s) => s.pushToast);
 
@@ -129,10 +131,61 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
 
-  const curRun = useMemo(
+  const slimRun = useMemo(
     () => overview.runs.find((r) => r.id === selectedRunId) || null,
     [overview.runs, selectedRunId],
   );
+
+  // Lazy full-turn hydration (at most once per (run.id, run.updated_at) — immune to "..." literals or clock skew)
+  const hydratedStampRef = useRef<Record<string, string>>({});
+  useEffect(() => {
+    if (!slimRun) return;
+    const stamp = `${slimRun.updated_at}:${slimRun.turns?.length || 0}`;
+    if (hydratedStampRef.current[slimRun.id] === stamp) return;
+    const cached = useEnsembleStore.getState().fullRunsById[slimRun.id];
+    if (
+      cached &&
+      (cached.turns?.length || 0) >= (slimRun.turns?.length || 0) &&
+      cached.updated_at >= slimRun.updated_at
+    ) {
+      hydratedStampRef.current[slimRun.id] = stamp;
+      return;
+    }
+    const looksCompacted =
+      (slimRun.output || "").endsWith("...") ||
+      (slimRun.goal || "").endsWith("...") ||
+      (slimRun.turns || []).some(
+        (t) =>
+          (t.output || "").endsWith("...") || (t.prompt || "").endsWith("..."),
+      );
+    if (!looksCompacted) return;
+    hydratedStampRef.current[slimRun.id] = stamp;
+    let cancelled = false;
+    api
+      .getRun(slimRun.id)
+      .then((full) => {
+        if (!cancelled && full?.id) cacheFullRun(full);
+      })
+      .catch(() => {
+        delete hydratedStampRef.current[slimRun.id];
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheFullRun, slimRun]);
+
+  const curRun = useMemo(() => {
+    if (!slimRun) return null;
+    const full = fullRunsById[slimRun.id];
+    if (!full) return slimRun;
+    return {
+      ...slimRun,
+      goal: full.goal || slimRun.goal,
+      output: full.output || slimRun.output,
+      last_error: full.last_error || slimRun.last_error,
+      turns: full.turns && full.turns.length >= (slimRun.turns?.length || 0) ? full.turns : slimRun.turns,
+    };
+  }, [fullRunsById, slimRun]);
 
   const curProj = useMemo(
     () =>

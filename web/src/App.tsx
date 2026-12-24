@@ -33,6 +33,7 @@ export function App() {
   const notifyEnabled = useEnsembleStore((s) => s.notifyEnabled);
   const overview = useEnsembleStore((s) => s.overview);
   const setOverview = useEnsembleStore((s) => s.setOverview);
+  const applySseEvent = useEnsembleStore((s) => s.applySseEvent);
   const setSseConnected = useEnsembleStore((s) => s.setSseConnected);
   const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
 
@@ -103,6 +104,8 @@ export function App() {
       "run.failed",
       "run.cancelled",
       "run.updated",
+      "run.live",
+      "task.updated",
       "post.created",
       "approval.created",
       "approval.decided",
@@ -112,24 +115,36 @@ export function App() {
     for (const evName of events) {
       es.addEventListener(evName, (ev) => {
         setSseConnected(true);
-        scheduleRefresh();
+        let handledInMemory = false;
+        let parsedPayload: Record<string, unknown> | null = null;
+        try {
+          parsedPayload = JSON.parse((ev as MessageEvent).data || "{}");
+          if (parsedPayload) {
+            handledInMemory = applySseEvent(parsedPayload as never);
+          }
+        } catch {
+          handledInMemory = false;
+        }
+        // Only fall back to full HTTP /api/overview refresh if the SSE frame lacked an inline entity delta!
+        if (!handledInMemory) {
+          scheduleRefresh();
+        }
         if (
           notifyRef.current &&
           "Notification" in window &&
           Notification.permission === "granted" &&
           (evName === "approval.created" || evName === "run.failed")
         ) {
-          try {
-            const payload = JSON.parse((ev as MessageEvent).data || "{}");
-            new Notification(
-              evName === "approval.created"
-                ? "Agent Ensemble 待审批请求"
-                : "Agent Ensemble 任务失败",
-              { body: payload.message || payload.ref_id || evName },
-            );
-          } catch {
-            // ignore malformed event payload
-          }
+          new Notification(
+            evName === "approval.created"
+              ? "Agent Ensemble 待审批请求"
+              : "Agent Ensemble 任务失败",
+            {
+              body: String(
+                parsedPayload?.message || parsedPayload?.ref_id || evName,
+              ),
+            },
+          );
         }
       });
     }
@@ -140,7 +155,7 @@ export function App() {
         window.clearTimeout(refreshTimerRef.current);
       }
     };
-  }, [refreshOverview, scheduleRefresh, setSseConnected]);
+  }, [applySseEvent, refreshOverview, scheduleRefresh, setSseConnected]);
 
   const toggleInspector = useCallback(() => {
     setInspectorOpen(!inspectorOpen);
