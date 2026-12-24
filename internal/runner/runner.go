@@ -577,7 +577,7 @@ func ParseClaudeJSON(raw string) (text string, costUSD float64, inTok, outTok in
 
 func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	args := []string{"-p", "--output-format", "json"}
+	args := []string{"-p", "--output-format", "json", "--permission-mode", "auto"}
 	isSteer := len(req.Run.Turns) > 1
 	if isSteer {
 		args = append(args, "--continue")

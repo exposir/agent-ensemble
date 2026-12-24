@@ -8,8 +8,10 @@ import {
   Moon,
   PanelRight,
   Plus,
+  ShieldCheck,
   Sun,
   XCircle,
+  Zap,
 } from "lucide-react";
 
 import { api } from "../lib/api";
@@ -72,6 +74,24 @@ export function TopBar({
     } else {
       setNotifyEnabled(false);
       pushToast("已关闭桌面通知");
+    }
+  };
+
+  const approvalMode = overview.approval_mode === "manual" ? "manual" : "auto";
+
+  const handleToggleApprovalMode = async () => {
+    const next = approvalMode === "auto" ? "manual" : "auto";
+    try {
+      await api.setApprovalMode(next);
+      pushToast(
+        next === "auto"
+          ? "已切换为 Auto 审批模式（安全操作自动放行，红线自动拦截）"
+          : "已切换为手动审批模式",
+        next === "auto" ? "green" : "amber",
+      );
+      onRefresh();
+    } catch (err) {
+      pushToast(`切换审批模式失败: ${(err as Error).message}`, "red");
     }
   };
 
@@ -205,6 +225,24 @@ export function TopBar({
             )}
           </div>
         )}
+
+        <Button
+          variant={approvalMode === "auto" ? "emerald" : "amber"}
+          size="xs"
+          onClick={handleToggleApprovalMode}
+          title={
+            approvalMode === "auto"
+              ? "Auto 审批模式：安全操作自动放行，push/主分支/发布红线自动拦截（点击切手动）"
+              : "手动审批模式（点击切回 Auto 模式）"
+          }
+        >
+          {approvalMode === "auto" ? (
+            <Zap className="h-3 w-3" />
+          ) : (
+            <ShieldCheck className="h-3 w-3" />
+          )}
+          {approvalMode === "auto" ? "Auto 审批" : "手动审批"}
+        </Button>
 
         <Button
           variant="secondary"

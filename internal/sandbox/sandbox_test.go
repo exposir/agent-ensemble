@@ -153,4 +153,24 @@ func TestWorktreeDiffLandCleanAndConflictSafety(t *testing.T) {
 		t.Fatalf("expected refs/heads/main rolled back to %s, got %s", origMainSHA, restoredSHA)
 	}
 	_ = CleanWorktree(ctx, homeDir, repo, lease3.WorkDir, lease3.BranchName, true)
+
+	// Regression: legitimate concurrent human commits on main during an active worktree run
+	// must NEVER be falsely flagged or rolled back!
+	lease4, err := Prepare(ctx, homeDir, repo, "run_innocent", store.SandboxWorktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(repo, "human_commit.txt"), []byte("by-human\n"), 0o644)
+	_, _ = gitOut(ctx, repo, "add", "human_commit.txt")
+	_, _ = gitOut(ctx, repo, "commit", "-m", "feat: legitimate human commit on main")
+	humanMainSHA, _ := gitOut(ctx, repo, "rev-parse", "refs/heads/main")
+
+	if v := lease4.VerifyAndRestoreProtectedBranches(ctx); len(v) != 0 {
+		t.Fatalf("expected zero violations for external human commit on main, got: %v", v)
+	}
+	afterSHA, _ := gitOut(ctx, repo, "rev-parse", "refs/heads/main")
+	if afterSHA != humanMainSHA {
+		t.Fatalf("human commit on main was falsely rolled back! want %s got %s", humanMainSHA, afterSHA)
+	}
+	_ = CleanWorktree(ctx, homeDir, repo, lease4.WorkDir, lease4.BranchName, true)
 }

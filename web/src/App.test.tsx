@@ -292,6 +292,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(screen.getByText("共享任务池 (1/1)")).toBeInTheDocument();
     expect(screen.getByText("平级常驻队友 (1)")).toBeInTheDocument();
     expect(screen.getByText("点对点邮箱与协作记录 (2)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Auto 审批" })).toBeInTheDocument();
 
     // Normalized non-null empty arrays in Zustand store
     const st = useEnsembleStore.getState();
@@ -366,6 +367,15 @@ describe("Agent Ensemble Nova UI", () => {
     expect(document.documentElement.dataset.theme).toBe("dark");
     fireEvent.click(screen.getByRole("button", { name: "切换浅色主题" }));
     expect(document.documentElement.dataset.theme).toBe("light");
+
+    // Toggle Auto -> Manual approval mode
+    fireEvent.click(screen.getByRole("button", { name: "Auto 审批" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/settings/approval-mode",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
 
     // Pin workspace & filter search
     const pinButtons = screen.getAllByTitle("置顶工作区");

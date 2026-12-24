@@ -75,6 +75,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/board", s.handleBoard)
 	s.mux.HandleFunc("/api/approvals", s.handleApprovals)
 	s.mux.HandleFunc("/api/approvals/", s.handleApprovalDecide)
+	s.mux.HandleFunc("/api/settings/approval-mode", s.handleApprovalMode)
 	s.mux.HandleFunc("/api/state", s.handleStateFile)
 	s.mux.HandleFunc("/api/schedules", s.handleSchedules)
 	s.mux.HandleFunc("/api/schedules/", s.handleScheduleAction)
@@ -143,13 +144,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"stats":     stats,
-		"projects":  projects,
-		"runs":      runs,
-		"approvals": approvals,
-		"posts":     posts,
-		"schedules": schedules,
-		"tasks":     tasks,
+		"approval_mode": s.store.GetApprovalMode(ctx),
+		"stats":         stats,
+		"projects":      projects,
+		"runs":          runs,
+		"approvals":     approvals,
+		"posts":         posts,
+		"schedules":     schedules,
+		"tasks":         tasks,
 	})
 }
 
@@ -539,6 +541,33 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	s.publish("approval.decided", out.ProjectID, out.ID, fmt.Sprintf("Approval %s -> %s", out.ID, out.Status))
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleApprovalMode(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]string{"mode": string(s.store.GetApprovalMode(ctx))})
+	case http.MethodPost, http.MethodPut:
+		var req struct {
+			Mode store.ApprovalMode `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if err := s.store.SetApprovalMode(ctx, req.Mode); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if req.Mode == store.ApprovalModeAuto && s.daemon != nil {
+			s.daemon.ProcessAutoApprovals(ctx)
+		}
+		s.publish("approval.decided", "", "approval_mode", "Approval mode -> "+string(req.Mode))
+		writeJSON(w, http.StatusOK, map[string]string{"mode": string(req.Mode)})
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (s *Server) handleStateFile(w http.ResponseWriter, r *http.Request) {

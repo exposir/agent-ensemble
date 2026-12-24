@@ -14,6 +14,7 @@ export type RunStatus =
 
 export type TaskStatus = "open" | "in_progress" | "done" | "failed";
 
+export type ApprovalMode = "auto" | "manual";
 export type ApprovalStatus = "pending" | "approved" | "rejected";
 
 export interface Project {
@@ -170,6 +171,7 @@ export interface OverviewStats {
 }
 
 export interface OverviewData {
+  approval_mode?: ApprovalMode;
   stats: OverviewStats;
   projects: Project[];
   runs: Run[];

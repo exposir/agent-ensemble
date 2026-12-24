@@ -209,9 +209,49 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 func (d *Daemon) Tick(ctx context.Context) {
 	d.syncExternalCancels(ctx)
+	d.ProcessAutoApprovals(ctx)
 	d.processDueSchedules(ctx)
 	d.processTeamEvents(ctx)
 	d.dispatchPendingRuns(ctx)
+}
+
+// ProcessAutoApprovals evaluates any pending approvals under Claude-Code-style Auto Mode
+// (default enabled): safe local actions auto-approve and execute immediately; hard bottom lines
+// (git push, main mutation, deploy/publish, protected paths, budget ceilings) auto-deny cleanly
+// so autonomous teams never stall waiting on a human click.
+func (d *Daemon) ProcessAutoApprovals(ctx context.Context) {
+	if d.store.GetApprovalMode(ctx) != store.ApprovalModeAuto {
+		return
+	}
+	pending, err := d.store.ListApprovals(ctx, store.ApprovalPending, 50)
+	if err != nil || len(pending) == 0 {
+		return
+	}
+	for _, apr := range pending {
+		dec := guard.EvaluateAutoApproval(apr)
+		var (
+			status  = store.ApprovalRejected
+			execOut string
+		)
+		if dec.Allow {
+			status = store.ApprovalApproved
+			if apr.ExecCmd != "" {
+				out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
+				execOut = out
+				if execErr != nil {
+					execOut = out + "\n(host exec error: " + execErr.Error() + ")"
+				}
+			}
+		}
+		if out, derr := d.store.DecideApproval(ctx, apr.ID, status, dec.Decision, dec.Reason, execOut); derr == nil {
+			d.broker.Publish(Event{
+				Type:      "approval.decided",
+				ProjectID: out.ProjectID,
+				RefID:     out.ID,
+				Message:   fmt.Sprintf("Auto-mode %s -> %s (%s)", out.ID, out.Status, dec.Reason),
+			})
+		}
+	}
 }
 
 func (d *Daemon) WaitIdle() { d.wg.Wait() }

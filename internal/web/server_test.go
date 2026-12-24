@@ -218,6 +218,20 @@ func TestWebAPIOverviewNonNullArraysAndRunLifecycle(t *testing.T) {
 	}
 	closeResp.Body.Close()
 
+	// 3c. Default approval_mode is "auto" and can be toggled via API.
+	if parsed["approval_mode"] != "auto" {
+		t.Fatalf("expected default approval_mode=auto in overview, got %v", parsed["approval_mode"])
+	}
+	modeResp, err := http.Post(ts.URL+"/api/settings/approval-mode", "application/json",
+		bytes.NewBufferString(`{"mode":"manual"}`))
+	if err != nil || modeResp.StatusCode != http.StatusOK {
+		t.Fatalf("set approval-mode failed: resp=%v err=%v", modeResp, err)
+	}
+	modeResp.Body.Close()
+	if st.GetApprovalMode(context.Background()) != store.ApprovalModeManual {
+		t.Fatal("expected approval_mode updated to manual")
+	}
+
 	// 4. Verify SSE endpoint flushes connected event immediately.
 	sseCtx, cancelSSE := context.WithCancel(context.Background())
 	defer cancelSSE()

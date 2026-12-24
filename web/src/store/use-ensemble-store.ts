@@ -48,6 +48,7 @@ export type InspectorTab = "progress" | "board" | "state";
 export type ThemeMode = "dark" | "light";
 
 const emptyOverview: OverviewData = {
+  approval_mode: "auto",
   stats: {
     projects: 0,
     pending_runs: 0,
@@ -136,6 +137,7 @@ export const useEnsembleStore = create<EnsembleState>()(
         const runs = Array.isArray(data?.runs) ? data.runs : [];
         const projs = Array.isArray(data?.projects) ? data.projects : [];
         const normalized: OverviewData = {
+          approval_mode: data?.approval_mode === "manual" ? "manual" : "auto",
           stats: data?.stats || emptyOverview.stats,
           projects: projs,
           runs,

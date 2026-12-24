@@ -1,5 +1,6 @@
 import type {
   Approval,
+  ApprovalMode,
   ApprovalStatus,
   DiffReport,
   LiveLogResponse,
@@ -134,6 +135,13 @@ export const api = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    }),
+
+  setApprovalMode: (mode: ApprovalMode) =>
+    requestJSON<{ mode: ApprovalMode }>("/api/settings/approval-mode", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode }),
     }),
 
   postBoard: (payload: {

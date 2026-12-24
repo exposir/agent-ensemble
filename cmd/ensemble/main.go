@@ -100,6 +100,8 @@ func runMain(args []string) {
 		cmdInbox(ctx, st, rest)
 	case "decide":
 		cmdDecide(ctx, st, rest)
+	case "config":
+		cmdConfig(ctx, st, rest)
 	case "state":
 		cmdState(ctx, st, rest)
 	case "schedule":
@@ -156,6 +158,7 @@ Live Runtime Levers (usable by both humans and live agents in shell):
   approve --title "..." [--exec CMD] [--wait] Request human approval (host executes --exec out-of-band on approval)
   inbox [--all]                               List pending human approvals
   decide <apr_id> --approve|--reject [flags]  Resolve approval (executes --exec on host if approved)
+  config approval-mode [auto|manual]          Get or set approval mode (default: auto, Claude Code Auto Mode)
   state [--project P]                         Print path and contents of native STATE.md
   schedule add|list|enable|disable|run ...    Manage recurring autonomous goals
 `)
@@ -1196,6 +1199,20 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	if st.GetApprovalMode(ctx) == store.ApprovalModeAuto {
+		dec := guard.EvaluateAutoApproval(apr)
+		if !dec.Allow {
+			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalRejected, dec.Decision, dec.Reason, "")
+		} else if apr.ExecCmd == "" {
+			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalApproved, dec.Decision, dec.Reason, "")
+		} else if os.Getenv("ENSEMBLE_RUN_ID") == "" {
+			out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
+			if execErr != nil {
+				out = strings.TrimSpace(out + "\n(host exec error: " + execErr.Error() + ")")
+			}
+			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalApproved, dec.Decision, dec.Reason, out)
+		}
+	}
 	if !*waitFlag {
 		fmt.Println(apr.ID)
 		return
@@ -1219,6 +1236,27 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 			fatal("timed out waiting for approval %s", apr.ID)
 		}
 		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func cmdConfig(ctx context.Context, st *store.Store, args []string) {
+	if len(args) == 0 {
+		fmt.Printf("approval_mode=%s\n", st.GetApprovalMode(ctx))
+		return
+	}
+	switch args[0] {
+	case "approval-mode":
+		if len(args) == 1 {
+			fmt.Println(st.GetApprovalMode(ctx))
+			return
+		}
+		mode := store.ApprovalMode(strings.ToLower(strings.TrimSpace(args[1])))
+		if err := st.SetApprovalMode(ctx, mode); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("approval_mode=%s\n", mode)
+	default:
+		fatal("unknown config key: %s (expected approval-mode)", args[0])
 	}
 }
 

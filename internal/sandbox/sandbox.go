@@ -47,17 +47,52 @@ func snapshotProtectedRefs(ctx context.Context, repoRoot string) map[string]stri
 	return refs
 }
 
-// VerifyAndRestoreProtectedBranches checks out-of-band that main/master/checked-out host branches
-// were NOT moved or deleted during a worker run, rolling them back immediately if tampered with.
+// VerifyAndRestoreProtectedBranches checks out-of-band that the worker did NOT tamper with
+// protected branches (main/master/prod). Crucially, it distinguishes actual worker tampering
+// from legitimate concurrent commits made by the human in the main repository so human commits
+// are NEVER falsely rolled back.
 func (l *Lease) VerifyAndRestoreProtectedBranches(ctx context.Context) []string {
 	if l == nil || len(l.ProtectedRefs) == 0 || l.RepoRoot == "" || !isGitRepo(ctx, l.RepoRoot) {
 		return nil
 	}
 	var violations []string
+
+	// 1. In managed worktrees, the worker must never check out a protected branch directly.
+	if l.ManagedWT && l.WorkDir != "" && isGitRepo(ctx, l.WorkDir) {
+		if wtRef, err := gitOut(ctx, l.WorkDir, "symbolic-ref", "-q", "HEAD"); err == nil {
+			if _, isProtected := l.ProtectedRefs[wtRef]; isProtected {
+				violations = append(violations, fmt.Sprintf("worktree switched to protected branch %s", wtRef))
+			}
+		}
+	}
+
+	wtHEAD, _ := gitOut(ctx, l.WorkDir, "rev-parse", "--verify", "-q", "HEAD")
+
+	// 2. Check protected refs:
+	//    - Deleted ref: always tampered -> restore immediately.
+	//    - Moved ref: ONLY attribute to this worker & roll back if the worker's own worktree HEAD
+	//      advanced to the exact new SHA (or this run ran directly in RepoRoot without ManagedWT).
+	//      External human commits on main (where wtHEAD != curSHA) are left untouched.
 	for ref, origSHA := range l.ProtectedRefs {
 		curSHA, err := gitOut(ctx, l.RepoRoot, "rev-parse", "--verify", "-q", ref)
-		if err != nil || curSHA != origSHA {
-			// Immediately roll back the protected branch ref to its exact pre-run SHA.
+		if err != nil || curSHA == "" {
+			_, _ = gitOut(ctx, l.RepoRoot, "update-ref", ref, origSHA)
+			violations = append(violations, fmt.Sprintf("%s (deleted -> restored %s)", ref, shortSHA(origSHA)))
+			continue
+		}
+		if curSHA == origSHA {
+			continue
+		}
+		workerCaused := false
+		if l.ManagedWT {
+			if wtHEAD != "" && wtHEAD != origSHA && wtHEAD == curSHA {
+				workerCaused = true
+			}
+		} else if l.Mode == store.SandboxReadonly {
+			// Readonly runs never hold write isolation; do not roll back concurrent human commits on RepoRoot.
+			workerCaused = false
+		}
+		if workerCaused {
 			_, _ = gitOut(ctx, l.RepoRoot, "update-ref", ref, origSHA)
 			violations = append(violations, fmt.Sprintf("%s (expected %s, got %s -> rolled back)", ref, shortSHA(origSHA), shortSHA(curSHA)))
 		}

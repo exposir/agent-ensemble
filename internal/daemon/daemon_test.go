@@ -538,3 +538,61 @@ func TestMeshLivenessAndAtomicityHardening(t *testing.T) {
 		t.Fatalf("explicit CloseTeam(includeRunning=true) must mark running Lead done, got %s", gotRoot.Status)
 	}
 }
+
+func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if got := st.GetApprovalMode(ctx); got != store.ApprovalModeAuto {
+		t.Fatalf("expected default approval_mode=auto, got %s", got)
+	}
+
+	d := New(st, runner.NewShellRunner(), Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	workDir := t.TempDir()
+
+	safeApr, err := st.CreateApproval(ctx, store.Approval{
+		Category: "external_write",
+		Title:    "Run local check",
+		ExecCmd:  "echo auto-ok",
+		ExecDir:  workDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pushApr, err := st.CreateApproval(ctx, store.Approval{
+		Category: "external_write",
+		Title:    "Push branch to origin",
+		ExecCmd:  "git push origin HEAD",
+		ExecDir:  workDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Single Tick under default Auto Mode resolves both with zero human intervention.
+	d.Tick(ctx)
+
+	gotSafe, _ := st.GetApproval(ctx, safeApr.ID)
+	if gotSafe.Status != store.ApprovalApproved || gotSafe.Decision != "auto-approved" || gotSafe.ExecOutput != "auto-ok" {
+		t.Fatalf("expected safe approval auto-approved & executed, got %+v", gotSafe)
+	}
+	gotPush, _ := st.GetApproval(ctx, pushApr.ID)
+	if gotPush.Status != store.ApprovalRejected || gotPush.Decision != "auto-denied" {
+		t.Fatalf("expected git push auto-denied under Auto Mode, got %+v", gotPush)
+	}
+
+	// Switching to manual preserves pending approvals without auto-resolving.
+	if err := st.SetApprovalMode(ctx, store.ApprovalModeManual); err != nil {
+		t.Fatal(err)
+	}
+	manApr, _ := st.CreateApproval(ctx, store.Approval{Category: "decision", Title: "Needs human"})
+	d.Tick(ctx)
+	gotMan, _ := st.GetApproval(ctx, manApr.ID)
+	if gotMan.Status != store.ApprovalPending {
+		t.Fatalf("expected manual mode to leave approval pending, got %+v", gotMan)
+	}
+}

@@ -51,6 +51,13 @@ func (s RunStatus) IsTerminal() bool {
 	return s == RunDone || s == RunFailed || s == RunCancelled
 }
 
+type ApprovalMode string
+
+const (
+	ApprovalModeAuto   ApprovalMode = "auto"
+	ApprovalModeManual ApprovalMode = "manual"
+)
+
 type ApprovalStatus string
 
 const (

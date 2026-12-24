@@ -67,9 +67,13 @@ export function ApprovalCard({
           <ShieldAlert className="h-3 w-3" />
           {approval.status === "pending"
             ? "待审批"
-            : approval.status === "approved"
-              ? "已批准"
-              : "已拒绝"}
+            : approval.decision === "auto-approved"
+              ? "Auto 自动放行"
+              : approval.decision === "auto-denied"
+                ? "Auto 红线拦截"
+                : approval.status === "approved"
+                  ? "已批准"
+                  : "已拒绝"}
         </Badge>
         <span className="font-mono">{approval.category}</span>
         <span>·</span>

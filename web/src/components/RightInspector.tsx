@@ -359,17 +359,31 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
             {/* Approval Queue */}
             <section className="space-y-2">
               <div className="flex items-center justify-between px-0.5">
-                <MicroLabel>人工审批门禁</MicroLabel>
+                <MicroLabel>
+                  {overview.approval_mode === "manual"
+                    ? "手动审批门禁"
+                    : "Auto 审批审计"}
+                </MicroLabel>
                 <Badge
-                  tone={pendingApprovals.length > 0 ? "amber" : "neutral"}
+                  tone={
+                    pendingApprovals.length > 0
+                      ? "amber"
+                      : overview.approval_mode === "manual"
+                        ? "neutral"
+                        : "green"
+                  }
                   mono
                 >
-                  {pendingApprovals.length} 待处理
+                  {pendingApprovals.length > 0
+                    ? `${pendingApprovals.length} 待处理`
+                    : overview.approval_mode === "manual"
+                      ? "手动模式"
+                      : "Auto 自动判定"}
                 </Badge>
               </div>
               {overview.approvals.length === 0 ? (
                 <div className="rounded-[var(--radius-lg)] border border-dashed border-[var(--border)] p-4 text-center text-[11.5px] text-[var(--subtle-foreground)]">
-                  无越界审批请求（常规讨论、隔离分支改码与测试均由团队自治完成）
+                  Auto 审批模式已开启：常规操作自动放行，git push / 主分支变更 / 发布等红线自动拦截留痕
                 </div>
               ) : (
                 overview.approvals

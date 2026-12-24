@@ -231,6 +231,11 @@ CREATE TABLE IF NOT EXISTS schedules (
 	created_at TEXT NOT NULL,
 	FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 `
 	_, err := s.db.Exec(schema)
 	if err != nil {
@@ -1019,6 +1024,31 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 		out = append(out, p)
 	}
 	return out, rows.Err()
+}
+
+// ---------------- Global Settings (Auto Mode default) ----------------
+
+func (s *Store) GetApprovalMode(ctx context.Context) ApprovalMode {
+	var val string
+	if err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key='approval_mode'`).Scan(&val); err == nil {
+		if ApprovalMode(val) == ApprovalModeManual {
+			return ApprovalModeManual
+		}
+		if ApprovalMode(val) == ApprovalModeAuto {
+			return ApprovalModeAuto
+		}
+	}
+	return ApprovalModeAuto
+}
+
+func (s *Store) SetApprovalMode(ctx context.Context, mode ApprovalMode) error {
+	if mode != ApprovalModeAuto && mode != ApprovalModeManual {
+		return fmt.Errorf("invalid approval mode %q (expected auto|manual)", mode)
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO settings(key, value) VALUES('approval_mode', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(mode))
+	return err
 }
 
 // ---------------- Human Approval Gateway ----------------
