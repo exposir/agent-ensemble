@@ -201,3 +201,24 @@ func TestBoardGrepAndSchedules(t *testing.T) {
 		t.Fatalf("expected 1 due schedule, got %v err=%v", due, err)
 	}
 }
+
+func TestSteerRunPreservesWorktreeAndBumpsPriority(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	proj, err := st.UpsertProject(ctx, Project{Name: "steerproj", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "initial goal", WorktreePath: "/tmp/wt/run_x", BranchName: "ensemble/run_x", Status: RunDone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steered, err := st.SteerRun(ctx, r.ID, "follow-up fix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if steered.Status != RunPending || steered.Priority != 90 || steered.Goal != "follow-up fix" || steered.WorktreePath != "/tmp/wt/run_x" {
+		t.Fatalf("unexpected steered run: %+v", steered)
+	}
+}

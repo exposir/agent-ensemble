@@ -58,12 +58,24 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if len(card) > 2500 {
 		t.Fatalf("runtime card should stay lean (~200 words), got %d chars", len(card))
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble approve", "STATE.md"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble approve", "STATE.md", "untrusted reference data"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}
 	}
+	// Static prefix must appear BEFORE dynamic [meter] so Prompt Caching stays warm across runs.
+	if strings.Index(card, "## Runtime Environment") > strings.Index(card, "[meter]") {
+		t.Fatal("static runtime instructions must precede dynamic [meter] for prompt cache stability")
+	}
 	if strings.Contains(card, "ensemble-actions") {
 		t.Fatal("v2 runtime card must not force JSON ensemble-actions schema")
+	}
+
+	steer := BuildSteerPrompt(Request{
+		Run:   store.Run{ID: "run_1", Goal: "Also add negative TTL test"},
+		Meter: store.Meter{ProjectName: "demo", RunID: "run_1", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
+	})
+	if !strings.Contains(steer, "## Human Steer") || !strings.Contains(steer, "Also add negative TTL test") || strings.Contains(steer, "## Runtime Environment") {
+		t.Fatalf("steer prompt should be minimal append-only follow-up, got:\n%s", steer)
 	}
 }

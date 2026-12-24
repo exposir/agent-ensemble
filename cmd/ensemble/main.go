@@ -59,6 +59,8 @@ func runMain(args []string) {
 		cmdProject(ctx, st, rest)
 	case "goal", "spawn":
 		cmdSpawn(ctx, st, cmd, rest)
+	case "steer":
+		cmdSteer(ctx, st, rest)
 	case "wait":
 		cmdWait(ctx, st, rest)
 	case "runs", "run":
@@ -107,6 +109,7 @@ Workspace & Host:
 
 Live Runtime Levers (usable by both humans and live agents in shell):
   goal|spawn [--project P] [--wait] "<goal>"  Queue a run (enforces max_depth & budget; --wait blocks and prints output)
+  steer <run_id> [--wait] "<follow-up>"       Continue an existing run in its same worktree & warm peer session (priority 90)
   wait [--timeout 30m] <run_id...>            Wait for parallel runs to reach terminal state
   runs [list|show|cancel] ...                 Inspect or cancel runs
   meter [--project P] [--run R] [--json]      Print objective one-line resource meter
@@ -283,6 +286,42 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 		return
 	}
 
+	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout)
+	if err != nil {
+		fatal("%v", err)
+	}
+	final := res[0]
+	if final.Status != store.RunDone {
+		fmt.Fprintf(os.Stderr, "run %s ended with status=%s error=%s\n", final.ID, final.Status, final.LastError)
+		if final.Output != "" {
+			fmt.Println(final.Output)
+		}
+		os.Exit(2)
+	}
+	fmt.Println(final.Output)
+}
+
+func cmdSteer(ctx context.Context, st *store.Store, args []string) {
+	if len(args) < 1 {
+		fatal("usage: ensemble steer <run_id> [--wait] [--timeout 30m] \"<follow-up>\"")
+	}
+	id := args[0]
+	fs := flag.NewFlagSet("steer", flag.ExitOnError)
+	waitFlag := fs.Bool("wait", false, "block until steered turn completes")
+	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout")
+	_ = fs.Parse(args[1:])
+	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if msg == "" {
+		fatal("steer message is required")
+	}
+	r, err := st.SteerRun(ctx, id, msg)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if !*waitFlag {
+		fmt.Printf("Steered %s (priority=%d, worktree=%s)\n", r.ID, r.Priority, r.WorktreePath)
+		return
+	}
 	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout)
 	if err != nil {
 		fatal("%v", err)

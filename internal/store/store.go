@@ -553,6 +553,33 @@ func (s *Store) UpdateRunStatus(ctx context.Context, id string, status RunStatus
 	return s.UpdateRunMetrics(ctx, id, status, worktree, branch, output, lastErr, costUSD, 0, 0, durMS)
 }
 
+// SteerRun re-queues an existing run with a high-priority human follow-up instruction,
+// preserving its worktree and persistent peer topic (ens-<run_id>) for warm continuation.
+func (s *Store) SteerRun(ctx context.Context, id, message string) (Run, error) {
+	if strings.TrimSpace(message) == "" {
+		return Run{}, errors.New("steer message is required")
+	}
+	r, err := s.GetRun(ctx, id)
+	if err != nil {
+		return Run{}, err
+	}
+	now := time.Now().UTC()
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE runs SET goal=?, status='pending', priority=90, claimed_by='', last_error='', finished_at='', updated_at=?
+		WHERE id=?`, message, formatTime(now), id)
+	if err != nil {
+		return Run{}, err
+	}
+	r.Goal = message
+	r.Status = RunPending
+	r.Priority = 90
+	r.ClaimedBy = ""
+	r.LastError = ""
+	r.FinishedAt = nil
+	r.UpdatedAt = now
+	return r, nil
+}
+
 func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatus, worktree, branch, output, lastErr string, costUSD float64, inTok, outTok, durMS int64) error {
 	now := formatTime(time.Now().UTC())
 	fin := ""
