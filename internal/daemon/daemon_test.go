@@ -865,3 +865,182 @@ func TestUrgentBlockerQuestionWakesLeadImmediatelyWhilePeersActive(t *testing.T)
 		t.Fatalf("expected woken Lead to receive both buffered finding and urgent blocker, got:\n%s", afterBlocker.Turns[1].Prompt)
 	}
 }
+
+func TestP2P3TaskBoardAntiSpinLoopTurnCapFailedLeadAndCloseTeam(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := initGitRepo(t)
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "p3daemon",
+		Path:        repo,
+		SandboxMode: store.SandboxWorktree,
+		MaxParallel: 4,
+		MaxDepth:    3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. P3 Anti-Spin-Loop: an idle teammate woken by `task-board` that declines to claim
+	//    must NOT be re-woken on subsequent ticks when no task state changed!
+	spinRoot, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "spin-lead", Goal: "lead", Status: store.RunIdle})
+	spinPeer, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: spinRoot.ID, Depth: 1, Label: "decliner", Goal: "peer", Status: store.RunIdle})
+	_, _ = st.CreateTeamTask(ctx, store.TeamTask{RootRunID: spinRoot.ID, ProjectID: proj.ID, Title: "Unclaimed task", CreatedBy: spinRoot.ID})
+
+	dSpin := New(st, &fakeRunner{fn: func(context.Context, runner.Request) (runner.Response, error) {
+		return runner.Response{Output: "declined to claim"}, nil
+	}}, Config{MaxGlobal: 2, MaxTeamTurns: 6}, log.New(io.Discard, "", 0))
+
+	// Tick 1: task-board wakes `decliner` for Turn 2, and `decliner` finishes Turn 2 back to idle without claiming.
+	dSpin.Tick(ctx)
+	dSpin.WaitIdle()
+	afterTurn2, _ := st.GetRun(ctx, spinPeer.ID)
+	if len(afterTurn2.Turns) != 2 || afterTurn2.Status != store.RunIdle {
+		t.Fatalf("expected decliner at Turn 2 idle, got turns=%d status=%s", len(afterTurn2.Turns), afterTurn2.Status)
+	}
+
+	// Tick 2 & Tick 3: `decliner` must NOT be re-woken for Turn 3 (anti-spin-loop!), while Lead fallback wakes at most once.
+	dSpin.Tick(ctx)
+	dSpin.WaitIdle()
+	dSpin.Tick(ctx)
+	dSpin.WaitIdle()
+	afterMoreTicks, _ := st.GetRun(ctx, spinPeer.ID)
+	if len(afterMoreTicks.Turns) != 2 {
+		t.Fatalf("expected anti-spin-loop to keep decliner at 2 turns (not spin to 6), got %d", len(afterMoreTicks.Turns))
+	}
+	_, _ = st.CloseTeam(ctx, spinRoot.ID, true)
+
+	// 1b. P2 Turn-Cap Safety Ceiling: when Lead reaches MaxTeamTurns (2), team closes cleanly to RunDone.
+	capRoot, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Mode:      store.RunModeTeam,
+		Label:     "cap-lead",
+		Goal:      "t1",
+		Status:    store.RunIdle,
+		Turns:     []store.RunTurn{{Seq: 1, Prompt: "t1"}, {Seq: 2, Prompt: "t2"}},
+	})
+	capPeer, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: capRoot.ID, Depth: 1, Label: "cap-peer", Goal: "p1", Status: store.RunIdle})
+	dCap := New(st, &fakeRunner{fn: func(context.Context, runner.Request) (runner.Response, error) {
+		return runner.Response{Output: "ok"}, nil
+	}}, Config{MaxGlobal: 2, MaxTeamTurns: 2}, log.New(io.Discard, "", 0))
+	dCap.processTeamEvents(ctx)
+	gotCapRoot, _ := st.GetRun(ctx, capRoot.ID)
+	gotCapPeer, _ := st.GetRun(ctx, capPeer.ID)
+	if gotCapRoot.Status != store.RunDone || gotCapPeer.Status != store.RunDone {
+		t.Fatalf("expected turn-capped team closed cleanly to RunDone, got root=%s peer=%s", gotCapRoot.Status, gotCapPeer.Status)
+	}
+
+	// 2. P2 Failed Root Lead Cleanup: failing Lead (`VerifyCmd: "false"`) releases stranded tasks and closes idle peers.
+	failLead, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Mode:      store.RunModeTeam,
+		Label:     "fail-lead",
+		Goal:      "will fail verify",
+		VerifyCmd: "false",
+	})
+	idleSibling, _ := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		ParentRunID: failLead.ID,
+		Depth:       1,
+		Label:       "idle-sib",
+		Goal:        "waiting",
+		Status:      store.RunIdle,
+	})
+	strandedTask, _ := st.CreateTeamTask(ctx, store.TeamTask{RootRunID: failLead.ID, ProjectID: proj.ID, Title: "Stranded", CreatedBy: failLead.ID})
+	_, _ = st.ClaimTeamTask(ctx, failLead.ID, failLead.ID, strandedTask.ID)
+
+	dSpin.Tick(ctx)
+	dSpin.WaitIdle()
+	gotFailLead, _ := st.GetRun(ctx, failLead.ID)
+	gotIdleSib, _ := st.GetRun(ctx, idleSibling.ID)
+	gotStranded, _ := st.GetTeamTask(ctx, strandedTask.ID)
+	if gotFailLead.Status != store.RunFailed {
+		t.Fatalf("expected fail-lead failed, got %s", gotFailLead.Status)
+	}
+	if gotIdleSib.Status != store.RunDone {
+		t.Fatalf("expected idle sibling closed on root failure (no zombie idle peer), got %s", gotIdleSib.Status)
+	}
+	if gotStranded.Status != store.TaskOpen || gotStranded.OwnerRunID != "" {
+		t.Fatalf("expected stranded task released back to open, got %+v", gotStranded)
+	}
+
+	// 3. P1/P3 `d.CloseTeam(ctx, childID)` kills active running sibling subprocesses promptly,
+	//    preserves RunDone across all team members, and auto-cleans zero-diff team worktree!
+	dShell := New(st, runner.NewShellRunner(), Config{PollInterval: 30 * time.Millisecond, MaxGlobal: 4}, log.New(io.Discard, "", 0))
+	closeRoot, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Mode:      store.RunModeTeam,
+		Label:     "close-root",
+		Goal:      `echo "ROOT_READY"`,
+	})
+	// Seed a shared task so Lead enters persistent team-idle with its shared worktree active.
+	_, _ = st.CreateTeamTask(ctx, store.TeamTask{RootRunID: closeRoot.ID, ProjectID: proj.ID, Title: "Keep team open", Assignee: "sleep-worker", CreatedBy: closeRoot.ID})
+	dShell.Tick(ctx)
+	dShell.WaitIdle()
+
+	gotCloseRoot, _ := st.GetRun(ctx, closeRoot.ID)
+	if gotCloseRoot.Status != store.RunIdle || gotCloseRoot.WorktreePath == "" {
+		t.Fatalf("expected close-root idle with shared worktree, got status=%s wt=%q", gotCloseRoot.Status, gotCloseRoot.WorktreePath)
+	}
+	sharedWT := gotCloseRoot.WorktreePath
+
+	// Spawn one --isolated child and one shared-worktree sleeping child.
+	isoChild, _ := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		ParentRunID: closeRoot.ID,
+		Depth:       1,
+		Label:       "iso-worker",
+		SandboxMode: store.SandboxIsolated,
+		Goal:        `echo "ISO_OK"`,
+	})
+	sleepChild, _ := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		ParentRunID: closeRoot.ID,
+		Depth:       1,
+		Label:       "sleep-worker",
+		Goal:        `echo "SLEEPING_NOW"; sleep 20`,
+	})
+
+	dShell.Tick(ctx)
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		live := runner.ReadLiveLog(homeDir, "", sleepChild.ID, true, 4096)
+		gotIso, _ := st.GetRun(ctx, isoChild.ID)
+		if strings.Contains(live, "SLEEPING_NOW") && gotIso.Status == store.RunIdle {
+			if gotIso.WorktreePath == sharedWT || !strings.HasSuffix(gotIso.BranchName, isoChild.ID) {
+				t.Fatalf("expected --isolated child to get dedicated sub-worktree, got wt=%q branch=%q", gotIso.WorktreePath, gotIso.BranchName)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for sleep-worker & iso-worker")
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Call dShell.CloseTeam using the CHILD ID (`sleepChild.ID`)!
+	closeStart := time.Now()
+	closedCnt, err := dShell.CloseTeam(ctx, sleepChild.ID)
+	if err != nil || closedCnt < 2 {
+		t.Fatalf("expected CloseTeam via child ID to close team, got cnt=%d err=%v", closedCnt, err)
+	}
+	dShell.WaitIdle()
+	if elapsed := time.Since(closeStart); elapsed > 8*time.Second {
+		t.Fatalf("expected CloseTeam to kill active 20s subprocess promptly, took %s", elapsed)
+	}
+
+	finalRoot, _ := st.GetRun(ctx, closeRoot.ID)
+	finalSleep, _ := st.GetRun(ctx, sleepChild.ID)
+	if finalRoot.Status != store.RunDone || finalSleep.Status != store.RunDone {
+		t.Fatalf("expected both root and killed sleeping child preserved as RunDone, got root=%s sleep=%s (err=%s)", finalRoot.Status, finalSleep.Status, finalSleep.LastError)
+	}
+	if _, err := os.Stat(sharedWT); !os.IsNotExist(err) {
+		t.Fatalf("expected untouched shared team worktree %q auto-cleaned on CloseTeam", sharedWT)
+	}
+}

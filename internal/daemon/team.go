@@ -49,6 +49,13 @@ func lastTurnActor(r store.Run) string {
 	return ""
 }
 
+func lastTurnStart(r store.Run) time.Time {
+	if n := len(r.Turns); n > 0 {
+		return r.Turns[n-1].CreatedAt
+	}
+	return time.Time{}
+}
+
 func formatTeamRoster(peers []store.Run) string {
 	var b strings.Builder
 	for _, p := range peers {
@@ -258,12 +265,7 @@ func (d *Daemon) cleanupManagedWorktreeIfNoOp(ctx context.Context, rootID, repoR
 		return
 	}
 	if err := sandbox.CleanWorktree(ctx, d.store.HomeDir(), repoRoot, workDir, branchName, false); err == nil {
-		_ = d.store.ClearRunWorktree(ctx, rootID)
-		for _, p := range peers {
-			if p.WorktreePath == workDir {
-				_ = d.store.ClearRunWorktree(ctx, p.ID)
-			}
-		}
+		_ = d.store.ClearWorktreeByPath(ctx, workDir)
 	}
 }
 
@@ -376,18 +378,51 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 		}
 
 		// Pass 2: Shared self-claim task board auto-wakeup for eligible idle teammates (respecting Assignee).
+		// Deficit accounting: if an eligible teammate is ALREADY queued/running/woken, do not redundantly
+		// wake another idle teammate to jump ahead of a pending sibling. And if an idle teammate's last turn
+		// was already a `task-board` wake with zero task changes since then, do not spin-loop it.
 		openTasks, _ := d.store.ListUnblockedOpenTasks(ctx, root.ID)
 		if len(openTasks) > 0 {
+			var latestTaskEvent time.Time
+			for _, t := range tasks {
+				if (t.Status == store.TaskOpen || t.Status == store.TaskDone) && t.UpdatedAt.After(latestTaskEvent) {
+					latestTaskEvent = t.UpdatedAt
+				}
+			}
+
+			var inFlightTeammates []store.Run
 			var idleTeammates []store.Run
 			for _, p := range peers {
-				if p.Depth > 0 && p.Status == store.RunIdle && !woken[p.ID] && len(p.Turns) < maxTurns {
+				if p.Depth == 0 {
+					continue
+				}
+				if woken[p.ID] || p.Status == store.RunPending || p.Status == store.RunClaimed || p.Status == store.RunRunning || p.Status == store.RunVerifying {
+					inFlightTeammates = append(inFlightTeammates, p)
+				} else if p.Status == store.RunIdle && len(p.Turns) < maxTurns {
 					idleTeammates = append(idleTeammates, p)
 				}
 			}
+
+			usedFlight := make(map[string]bool)
 			usedPeers := make(map[string]bool)
 			for _, ot := range openTasks {
+				coveredByFlight := false
+				for _, fp := range inFlightTeammates {
+					if !usedFlight[fp.ID] && store.MatchTaskAssignee(ot.Assignee, fp) {
+						usedFlight[fp.ID] = true
+						coveredByFlight = true
+						break
+					}
+				}
+				if coveredByFlight {
+					continue
+				}
+
 				for _, p := range idleTeammates {
 					if usedPeers[p.ID] || !store.MatchTaskAssignee(ot.Assignee, p) {
+						continue
+					}
+					if lastTurnActor(p) == "task-board" && !latestTaskEvent.After(lastTurnStart(p)) {
 						continue
 					}
 					var eligible []store.TeamTask
@@ -402,7 +437,11 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					taskBuf.WriteString("\n\n### Newly Available Unblocked Tasks\n")
 					taskBuf.WriteString(formatTaskBrief(eligible, peerNames))
 					taskBuf.WriteString("\n\nClaim a task atomically with `ensemble task claim [task_id]`, execute & verify it, message peers directly if you discover conflicts or unblock others, and mark it done via `ensemble task done <task_id> --result \"...\"`.")
-					if _, werr := d.store.WakeIdleRun(ctx, p.ID, "task-board", taskBuf.String(), 85); werr == nil {
+					wakePrio := p.Priority
+					if wakePrio <= 0 {
+						wakePrio = 50
+					}
+					if _, werr := d.store.WakeIdleRun(ctx, p.ID, "task-board", taskBuf.String(), wakePrio); werr == nil {
 						woken[p.ID] = true
 						usedPeers[p.ID] = true
 						d.broker.Publish(Event{
@@ -447,14 +486,22 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 		openCnt, inProgCnt, _, _ = d.store.CountTeamTasksByStatus(ctx, root.ID)
 		if openCnt > 0 || inProgCnt > 0 {
 			if len(openTasks) > 0 {
-				var buf strings.Builder
-				buf.WriteString("### Team Roster\n")
-				buf.WriteString(rosterText)
-				buf.WriteString("\n\n### Remaining Unclaimed Tasks (no eligible idle teammates available)\n")
-				buf.WriteString(formatTaskBrief(openTasks, peerNames))
-				buf.WriteString("\n\nEither claim/finish these yourself, spawn the assigned teammate, or close the team with `ensemble team close`.")
-				if _, werr := d.store.WakeIdleRun(ctx, root.ID, "task-board", buf.String(), 88); werr == nil {
-					d.broker.Publish(Event{Type: "run.updated", ProjectID: root.ProjectID, RefID: root.ID, Message: "Woke lead for remaining tasks"})
+				var latestTaskEvent time.Time
+				for _, t := range tasks {
+					if (t.Status == store.TaskOpen || t.Status == store.TaskDone) && t.UpdatedAt.After(latestTaskEvent) {
+						latestTaskEvent = t.UpdatedAt
+					}
+				}
+				if lastTurnActor(freshRoot) != "task-board" || latestTaskEvent.After(lastTurnStart(freshRoot)) {
+					var buf strings.Builder
+					buf.WriteString("### Team Roster\n")
+					buf.WriteString(rosterText)
+					buf.WriteString("\n\n### Remaining Unclaimed Tasks (no eligible idle teammates available)\n")
+					buf.WriteString(formatTaskBrief(openTasks, peerNames))
+					buf.WriteString("\n\nEither claim/finish these yourself, spawn the assigned teammate, or close the team with `ensemble team close`.")
+					if _, werr := d.store.WakeIdleRun(ctx, root.ID, "task-board", buf.String(), 88); werr == nil {
+						d.broker.Publish(Event{Type: "run.updated", ProjectID: root.ProjectID, RefID: root.ID, Message: "Woke lead for remaining tasks"})
+					}
 				}
 			}
 			continue
@@ -481,7 +528,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 
 		// Wake Lead ONCE (`WakeLeadQuiesced`) consuming all buffered teammate mail + task board summary.
 		recentPosts, _ := d.store.ListTeamPosts(ctx, root.ID)
-		if _, werr := d.store.WakeLeadQuiesced(ctx, root.ID, 90, func(unread []store.Post) string {
+		if _, werr := d.store.WakeLeadQuiesced(ctx, root.ID, maxTurns, 90, func(unread []store.Post) string {
 			var qBuf strings.Builder
 			qBuf.WriteString("### Team Roster (all peers quiescent)\n")
 			qBuf.WriteString(rosterText)

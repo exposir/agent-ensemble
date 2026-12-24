@@ -383,3 +383,142 @@ func TestIdleDependencyFailedPropagationStarvationAndAssigneeAffinity(t *testing
 		t.Fatalf("expected verifier to claim assigned task %s, got %+v err=%v", vTask.ID, owned, err)
 	}
 }
+
+func TestP2P3TransactionalQuiescenceBroadcastPopAndWorktreePathClear(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	proj, err := st.UpsertProject(ctx, Project{
+		Name:        "p3store",
+		Path:        t.TempDir(),
+		MaxParallel: 4,
+		MaxDepth:    3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root, _ := st.CreateRun(ctx, Run{
+		ProjectID:    proj.ID,
+		Mode:         RunModeTeam,
+		Label:        "lead",
+		Goal:         "audit invariants",
+		WorktreePath: "/tmp/wt/shared_team",
+		Status:       RunIdle,
+	})
+	peer1, _ := st.CreateRun(ctx, Run{
+		ProjectID:    proj.ID,
+		ParentRunID:  root.ID,
+		Depth:        1,
+		Label:        "Backend-Dev",
+		Goal:         "b1",
+		WorktreePath: "/tmp/wt/shared_team",
+		Status:       RunPending,
+	})
+	peer2, _ := st.CreateRun(ctx, Run{
+		ProjectID:    proj.ID,
+		ParentRunID:  root.ID,
+		Depth:        1,
+		Label:        "Verifier",
+		Goal:         "v1",
+		WorktreePath: "/tmp/wt/isolated_other",
+		Status:       RunIdle,
+	})
+
+	// 1. ResolveTeamPeer resolves "lead", "root", exact ID, and case-insensitive label; rejects unknown peer.
+	if got, err := st.ResolveTeamPeer(ctx, root.ID, "LEAD"); err != nil || got.ID != root.ID {
+		t.Fatalf("expected LEAD -> %s, got %+v err=%v", root.ID, got, err)
+	}
+	if got, err := st.ResolveTeamPeer(ctx, root.ID, "backend-dev"); err != nil || got.ID != peer1.ID {
+		t.Fatalf("expected case-insensitive label match %s, got %+v err=%v", peer1.ID, got, err)
+	}
+	if _, err := st.ResolveTeamPeer(ctx, root.ID, "nonexistent-peer"); err == nil {
+		t.Fatal("expected error resolving unknown peer")
+	}
+
+	// 2. WakeLeadQuiesced transactional guard 1: must reject while peer1 is still pending!
+	if _, err := st.WakeLeadQuiesced(ctx, root.ID, 10, 90, func([]Post) string { return "synth" }); err == nil {
+		t.Fatal("WakeLeadQuiesced must refuse while peer1 is pending")
+	}
+
+	// Transition peer1 -> idle, but add an open task -> transactional guard 2 must reject!
+	_ = st.UpdateRunStatus(ctx, peer1.ID, RunIdle, "/tmp/wt/shared_team", "", "ok", "", 0, 10)
+	tk, _ := st.CreateTeamTask(ctx, TeamTask{RootRunID: root.ID, ProjectID: proj.ID, Title: "open task", CreatedBy: root.ID})
+	if _, err := st.WakeLeadQuiesced(ctx, root.ID, 10, 90, func([]Post) string { return "synth" }); err == nil {
+		t.Fatal("WakeLeadQuiesced must refuse while open task exists")
+	}
+	_, _ = st.CompleteTeamTask(ctx, tk.ID, TaskDone, "done")
+
+	// 3. Broadcast (`ToRun="*"`) wakes/delivers to peer2 & root (never back to sender peer1) -> guard 3 rejects until peer2 pops mail!
+	_, _ = st.PostMessage(ctx, Post{
+		ProjectID: proj.ID,
+		RootRunID: root.ID,
+		Channel:   "team:" + root.ID,
+		FromRun:   peer1.ID,
+		ToRun:     "*",
+		Kind:      "finding",
+		Body:      "Broadcast finding to team",
+	})
+	if _, err := st.WakeLeadQuiesced(ctx, root.ID, 10, 90, func([]Post) string { return "synth" }); err == nil {
+		t.Fatal("WakeLeadQuiesced must refuse while peer2 still has undelivered wakeable broadcast mail")
+	}
+	if senderUnread, _ := st.PopUndeliveredMail(ctx, root.ID, peer1.ID); len(senderUnread) != 0 {
+		t.Fatalf("sender must never receive own broadcast, got %d", len(senderUnread))
+	}
+	if p2Unread, err := st.PopUndeliveredMail(ctx, root.ID, peer2.ID); err != nil || len(p2Unread) != 1 {
+		t.Fatalf("expected peer2 to pop 1 broadcast post, got %d err=%v", len(p2Unread), err)
+	}
+
+	// 4. Passive `ack` / `fyi` mail auto-sets NoWake=true and must NOT block WakeLeadQuiesced!
+	ackPost, err := st.PostMessage(ctx, Post{
+		ProjectID: proj.ID,
+		RootRunID: root.ID,
+		Channel:   "team:" + root.ID,
+		FromRun:   peer2.ID,
+		ToRun:     peer1.ID,
+		Kind:      "ack",
+		Body:      "LGTM courtesy ack",
+	})
+	if err != nil || !ackPost.NoWake {
+		t.Fatalf("expected kind=ack to auto-set NoWake=true, got %+v err=%v", ackPost, err)
+	}
+
+	wokenLead, err := st.WakeLeadQuiesced(ctx, root.ID, 10, 90, func(unread []Post) string {
+		return "SYNTH:" + unread[0].Body
+	})
+	if err != nil || wokenLead.Status != RunPending || len(wokenLead.Turns) != 2 || !strings.Contains(wokenLead.Turns[1].Prompt, "Broadcast finding to team") {
+		t.Fatalf("expected WakeLeadQuiesced to succeed and consume Lead unread mail, got %+v err=%v", wokenLead, err)
+	}
+
+	// 5. ClearWorktreeByPath clears all siblings sharing `/tmp/wt/shared_team` while leaving `/tmp/wt/isolated_other` intact.
+	if err := st.ClearWorktreeByPath(ctx, "/tmp/wt/shared_team"); err != nil {
+		t.Fatal(err)
+	}
+	rRoot, _ := st.GetRun(ctx, root.ID)
+	rP1, _ := st.GetRun(ctx, peer1.ID)
+	rP2, _ := st.GetRun(ctx, peer2.ID)
+	if rRoot.WorktreePath != "" || rP1.WorktreePath != "" || rP2.WorktreePath != "/tmp/wt/isolated_other" {
+		t.Fatalf("unexpected worktree paths after ClearWorktreeByPath: root=%q p1=%q p2=%q", rRoot.WorktreePath, rP1.WorktreePath, rP2.WorktreePath)
+	}
+
+	// 6. Explicit CloseTeam (`RunDone`) is never overwritten by a killed worker's late `context canceled` report.
+	_, _ = st.CloseTeam(ctx, root.ID, true)
+	_ = st.UpdateRunMetrics(ctx, peer1.ID, RunFailed, "", "", "", "context canceled", 0.01, 10, 5, 25)
+	gotP1After, _ := st.GetRun(ctx, peer1.ID)
+	if gotP1After.Status != RunDone {
+		t.Fatalf("expected closed peer1 status RunDone preserved against late cancel report, got %s", gotP1After.Status)
+	}
+
+	// 7. Disabled schedule must NOT pop in PopDueSchedules.
+	sc, _ := st.CreateSchedule(ctx, Schedule{
+		ProjectID:   proj.ID,
+		Name:        "disabled-check",
+		IntervalSec: 60,
+		Goal:        "noop",
+		NextRunAt:   time.Now().UTC().Add(-time.Minute),
+	})
+	_ = st.SetScheduleEnabled(ctx, sc.ID, false)
+	if due, err := st.PopDueSchedules(ctx, time.Now().UTC()); err != nil || len(due) != 0 {
+		t.Fatalf("disabled schedule must not pop, got %+v err=%v", due, err)
+	}
+}

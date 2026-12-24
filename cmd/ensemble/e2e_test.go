@@ -400,3 +400,107 @@ func TestMultiAgentPeerCrossExaminationAndAutonomousDecision(t *testing.T) {
 		t.Fatal("autonomous branch commit leaked into main branch working tree!")
 	}
 }
+
+func TestP2P3CLISpawnIsolatedAssigneeNoWakeScheduleAndApprovalCommands(t *testing.T) {
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "clip3", "--path", workDir, "--sandbox", "readonly"})
+	runMain([]string{"--home", homeDir, "project", "list"})
+	runMain([]string{"--home", homeDir, "config", "approval-mode", "manual"})
+	runMain([]string{"--home", homeDir, "config", "approval-mode"})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	if got := st.GetApprovalMode(ctx); got != store.ApprovalModeManual {
+		t.Fatalf("expected CLI config approval-mode manual, got %s", got)
+	}
+
+	// Spawn a team root + isolated child + assigned task DAG + passive --no-wake message via CLI!
+	runMain([]string{"--home", homeDir, "team", "--project", "clip3", "--label", "p3-lead", "Coordinate P3 audit"})
+	runs, err := st.ListRuns(ctx, "", "", 10)
+	if err != nil || len(runs) != 1 || runs[0].Mode != store.RunModeTeam {
+		t.Fatalf("expected 1 team root run created via CLI, got %+v err=%v", runs, err)
+	}
+	root := runs[0]
+
+	t.Setenv("ENSEMBLE_PROJECT", "clip3")
+	t.Setenv("ENSEMBLE_RUN_ID", root.ID)
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", root.ID)
+
+	runMain([]string{"--home", homeDir, "spawn", "--label", "iso-auditor", "--isolated", "Audit in isolated sub-worktree"})
+	runMain([]string{"--home", homeDir, "task", "add", "--title", "Verify edge cases", "--assignee", "iso-auditor", "Check all P3 invariants"})
+	runMain([]string{"--home", homeDir, "task", "list", "--json"})
+	runMain([]string{"--home", homeDir, "peers", "--json"})
+	runMain([]string{"--home", homeDir, "msg", "send", "iso-auditor", "--kind", "fyi", "--no-wake", "Passive context note"})
+	runMain([]string{"--home", homeDir, "decide-team", "--chosen", "Transactional Quiescence", "--rejected", "Polling Heuristic", "--ref", "team.go:460"})
+
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", "")
+	t.Setenv("ENSEMBLE_PROJECT", "")
+
+	peers, _ := st.ListTeamPeers(ctx, root.ID)
+	if len(peers) != 2 || peers[1].SandboxMode != store.SandboxIsolated {
+		t.Fatalf("expected isolated child run via --isolated flag, got %+v", peers)
+	}
+	tasks, _ := st.ListTeamTasks(ctx, root.ID)
+	if len(tasks) != 1 || tasks[0].Assignee != "iso-auditor" {
+		t.Fatalf("expected task Assignee='iso-auditor', got %+v", tasks)
+	}
+	posts, _ := st.ListTeamPosts(ctx, root.ID)
+	var foundNoWake bool
+	for _, p := range posts {
+		if p.Kind == "fyi" && p.NoWake {
+			foundNoWake = true
+		}
+	}
+	if !foundNoWake {
+		t.Fatalf("expected --no-wake post persisted with NoWake=true, got %+v", posts)
+	}
+
+	// Exercise task fail, runs list/show/cancel, post/board, approve/inbox/decide, schedule add/list/disable/enable/run, and status CLI!
+	runMain([]string{"--home", homeDir, "task", "fail", tasks[0].ID, "--result", "Simulated failure check"})
+	failedTask, _ := st.GetTeamTask(ctx, tasks[0].ID)
+	if failedTask.Status != store.TaskFailed {
+		t.Fatalf("expected TaskFailed, got %s", failedTask.Status)
+	}
+
+	runMain([]string{"--home", homeDir, "post", "--project", "clip3", "--tag", "p3", "CLI post smoke"})
+	runMain([]string{"--home", homeDir, "board", "--project", "clip3", "--grep", "smoke"})
+	runMain([]string{"--home", homeDir, "runs", "list", "--project", "clip3"})
+	runMain([]string{"--home", homeDir, "runs", "show", root.ID})
+	runMain([]string{"--home", homeDir, "runs", "cancel", peers[1].ID})
+
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID:   root.ProjectID,
+		Category:    "decision",
+		Title:       "Approve P3 gate",
+		Recommended: "A",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runMain([]string{"--home", homeDir, "inbox"})
+	runMain([]string{"--home", homeDir, "decide", apr.ID, "--approve", "--note", "verified"})
+	decidedApr, _ := st.GetApproval(ctx, apr.ID)
+	if decidedApr.Status != store.ApprovalApproved {
+		t.Fatalf("expected CLI decide --approve to approve %s, got %s", apr.ID, decidedApr.Status)
+	}
+
+	runMain([]string{"--home", homeDir, "schedule", "add", "--project", "clip3", "--name", "p3-cron", "--every", "5m", "--goal", "echo cron"})
+	runMain([]string{"--home", homeDir, "schedule", "list"})
+	scs, _ := st.ListSchedules(ctx)
+	if len(scs) != 1 {
+		t.Fatalf("expected 1 schedule created via CLI, got %d", len(scs))
+	}
+	runMain([]string{"--home", homeDir, "schedule", "disable", scs[0].ID})
+	runMain([]string{"--home", homeDir, "schedule", "enable", scs[0].ID})
+	runMain([]string{"--home", homeDir, "schedule", "run", scs[0].ID})
+	runMain([]string{"--home", homeDir, "status"})
+}

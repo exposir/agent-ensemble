@@ -155,6 +155,39 @@ func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
 	return nil
 }
 
+// CloseTeam resolves the root team ID for runID, marks all non-terminal members done,
+// releases stranded in-progress tasks, cancels any in-flight subprocesses cleanly, and
+// auto-cleans an untouched zero-diff shared worktree.
+func (d *Daemon) CloseTeam(ctx context.Context, runID string) (int, error) {
+	rootID := d.store.ResolveRootRunID(ctx, runID)
+	root, err := d.store.GetRun(ctx, rootID)
+	if err != nil {
+		return 0, err
+	}
+	peers, _ := d.store.ListTeamPeers(ctx, rootID)
+	closed, err := d.store.CloseTeam(ctx, rootID, true)
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range peers {
+		_, _ = d.store.ReleaseOwnerTasks(ctx, p.ID)
+		d.mu.Lock()
+		cf := d.active[p.ID]
+		d.mu.Unlock()
+		if cf != nil {
+			cf()
+		}
+	}
+	d.cleanupTeamEmptyWorktree(ctx, root)
+	d.broker.Publish(Event{
+		Type:      "run.done",
+		ProjectID: root.ProjectID,
+		RefID:     rootID,
+		Message:   fmt.Sprintf("Closed team %s (%d peers)", rootID, closed),
+	})
+	return closed, nil
+}
+
 func (d *Daemon) registerActive(runID string, cancel context.CancelFunc) {
 	d.mu.Lock()
 	d.active[runID] = cancel
@@ -406,8 +439,9 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		cancelRun()
 	}()
 
-	// Refresh run from DB in case it was cancelled just before launch.
-	if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status == store.RunCancelled {
+	// Refresh run from DB in case it was cancelled or closed just before launch.
+	if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status.IsTerminal() {
+		d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, lease)
 		return
 	}
 
@@ -431,9 +465,13 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
 
 	if runCtx.Err() != nil {
-		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status == store.RunCancelled {
-			_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunCancelled, lease.WorkDir, lease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
-			d.cleanupFailedRun(ctx, run)
+		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status.IsTerminal() {
+			_ = d.store.UpdateRunMetrics(ctx, run.ID, latest.Status, lease.WorkDir, lease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+			if latest.Status == store.RunCancelled {
+				d.cleanupFailedRun(ctx, run)
+			} else {
+				d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, lease)
+			}
 			return
 		}
 	}

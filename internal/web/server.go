@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/exposir/agent-ensemble/internal/daemon"
 	"github.com/exposir/agent-ensemble/internal/runner"
@@ -105,6 +106,17 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(b)
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
@@ -134,10 +146,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 			for j := 0; j < len(runs[i].Turns)-1; j++ {
 				if len(runs[i].Turns[j].Output) > 12000 {
-					runs[i].Turns[j].Output = runs[i].Turns[j].Output[:12000] + "\n\n...(早期轮次长文已在概览折叠)"
+					runs[i].Turns[j].Output = truncateUTF8Bytes(runs[i].Turns[j].Output, 12000) + "\n\n...(早期轮次长文已在概览折叠)"
 				}
 				if len(runs[i].Turns[j].Prompt) > 8000 {
-					runs[i].Turns[j].Prompt = runs[i].Turns[j].Prompt[:8000] + "\n...(省略)"
+					runs[i].Turns[j].Prompt = truncateUTF8Bytes(runs[i].Turns[j].Prompt, 8000) + "\n...(省略)"
 				}
 			}
 		}
@@ -317,12 +329,23 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		s.publish("run.updated", out.ProjectID, out.ID, fmt.Sprintf("Priority %s -> %d", out.ID, out.Priority))
 		writeJSON(w, http.StatusOK, out)
 	case "close":
-		n, err := s.store.CloseTeam(ctx, id, true)
+		var (
+			n   int
+			err error
+		)
+		rootID := s.store.ResolveRootRunID(ctx, id)
+		if s.daemon != nil {
+			n, err = s.daemon.CloseTeam(ctx, rootID)
+		} else {
+			n, err = s.store.CloseTeam(ctx, rootID, true)
+			if err == nil {
+				s.publish("run.done", "", rootID, fmt.Sprintf("Closed team %s (%d peers)", rootID, n))
+			}
+		}
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.done", "", id, fmt.Sprintf("Closed team %s (%d peers)", id, n))
 		writeJSON(w, http.StatusOK, map[string]any{"status": "done", "closed": n})
 	case "steer":
 		var req struct {
@@ -387,7 +410,7 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 				title = title[:idx]
 			}
 			if len(title) > 64 {
-				title = title[:64]
+				title = truncateUTF8Bytes(title, 64)
 			}
 			msg = fmt.Sprintf("feat(%s): %s (%s)", proj.Name, strings.TrimSpace(title), run.ID)
 		}
@@ -397,6 +420,7 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if res.Cleaned {
+			_ = s.store.ClearWorktreeByPath(ctx, run.WorktreePath)
 			_ = s.store.ClearRunWorktree(ctx, run.ID)
 		}
 		shortSHA := res.CommitSHA
@@ -435,6 +459,7 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		_ = s.store.ClearWorktreeByPath(ctx, run.WorktreePath)
 		_ = s.store.ClearRunWorktree(ctx, run.ID)
 		s.publish("run.updated", run.ProjectID, run.ID, "Cleaned worktree for "+run.ID)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "cleaned"})

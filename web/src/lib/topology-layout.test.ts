@@ -5,6 +5,7 @@ import {
   buildTurnChips,
   computeFitViewport,
 } from "./topology-layout";
+import { collectTeamRuns, liveElapsedMs, resolveRootRun } from "./utils";
 import type { Approval, Post, Project, Run, TeamTask } from "../types";
 
 const baseProj: Project = {
@@ -456,5 +457,166 @@ describe("Topology & Causality Layout Engine (P0-P3)", () => {
     expect(g2.nodes.map((n) => [n.id, n.x, n.y])).toEqual(
       g1.nodes.map((n) => [n.id, n.x, n.y]),
     );
+  });
+
+  it("P2/P3: applies searchQuery/projectId filters, isolated sub-worktrees, node/cluster offsets, and extreme computeFitViewport clamping", () => {
+    const p2Proj: Project = { ...baseProj, id: "p2", name: "other-repo" };
+    const runs: Run[] = [
+      {
+        id: "r_a",
+        project_id: "p1",
+        depth: 0,
+        mode: "team",
+        label: "alpha-cluster",
+        goal: "Refactor SQLite WAL",
+        status: "running",
+        priority: 80,
+        branch_name: "ensemble/r_a",
+        worktree_path: "/wt/r_a",
+        cost_usd: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        duration_ms: 0,
+        created_by: "human",
+        created_at: "2026-12-24T11:00:00Z",
+        updated_at: "2026-12-24T11:00:00Z",
+      },
+      {
+        id: "r_a_iso",
+        project_id: "p1",
+        parent_run_id: "r_a",
+        depth: 1,
+        label: "iso-bench",
+        sandbox_mode: "isolated",
+        branch_name: "ensemble/r_a_iso",
+        worktree_path: "/wt/r_a_iso",
+        goal: "Run isolated benchmark",
+        status: "idle",
+        priority: 50,
+        cost_usd: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        duration_ms: 0,
+        created_by: "r_a",
+        created_at: "2026-12-24T11:00:05Z",
+        updated_at: "2026-12-24T11:00:10Z",
+      },
+      {
+        id: "r_b",
+        project_id: "p2",
+        depth: 0,
+        mode: "team",
+        label: "beta-cluster",
+        goal: "Audit network proxy",
+        status: "done",
+        priority: 60,
+        cost_usd: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        duration_ms: 0,
+        created_by: "human",
+        created_at: "2026-12-24T11:01:00Z",
+        updated_at: "2026-12-24T11:02:00Z",
+      },
+    ];
+
+    // 1. projectId filter restricts strictly to p1
+    const byProj = buildTopologyGraph(runs, [baseProj, p2Proj], [], [], {
+      scope: "all",
+      projectId: "p1",
+    });
+    expect(byProj.clusters.map((c) => c.id)).toEqual(["r_a"]);
+
+    // 2. searchQuery matches teammate label inside cluster (`iso-bench`)
+    const bySearch = buildTopologyGraph(runs, [baseProj, p2Proj], [], [], {
+      scope: "all",
+      searchQuery: "iso-bench",
+    });
+    expect(bySearch.clusters.map((c) => c.id)).toEqual(["r_a"]);
+
+    // 3. nodeOffsets & clusterOffsets shift coordinates deterministically
+    const baseLead = byProj.nodes.find((n) => n.id === "r_a")!;
+    const shifted = buildTopologyGraph(runs, [baseProj, p2Proj], [], [], {
+      scope: "all",
+      projectId: "p1",
+      clusterOffsets: { r_a: { dx: 100, dy: 50 } },
+      nodeOffsets: { r_a: { dx: 25, dy: -15 } },
+    });
+    const shiftedLead = shifted.nodes.find((n) => n.id === "r_a")!;
+    expect(shiftedLead.x).toBe(baseLead.x + 125);
+    expect(shiftedLead.y).toBe(baseLead.y + 35);
+
+    // 4. Extreme computeFitViewport clamping (huge world -> >=0.22, tiny world -> <=1.15, zero NaN)
+    const hugeFit = computeFitViewport(
+      { minX: 0, minY: 0, maxX: 60000, maxY: 40000, width: 60000, height: 40000 },
+      1200,
+      800,
+    );
+    expect(hugeFit.scale).toBeGreaterThanOrEqual(0.22);
+    expect(Number.isFinite(hugeFit.x) && Number.isFinite(hugeFit.y)).toBe(true);
+
+    const tinyFit = computeFitViewport(
+      { minX: 10, minY: 10, maxX: 60, maxY: 50, width: 50, height: 40 },
+      1200,
+      800,
+    );
+    expect(tinyFit.scale).toBeLessThanOrEqual(1.15);
+  });
+
+  it("P3: verifies liveElapsedMs, depth-3 recursive collectTeamRuns, and cyclic parent_run_id safety", () => {
+    const now = 1_798_100_000_000;
+    const fiveSecAgoIso = new Date(now - 5000).toISOString();
+
+    const doneRun: Run = {
+      id: "r_done",
+      project_id: "p1",
+      depth: 0,
+      goal: "done",
+      status: "done",
+      priority: 50,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 12000,
+      created_by: "human",
+      created_at: fiveSecAgoIso,
+      updated_at: fiveSecAgoIso,
+    };
+    expect(liveElapsedMs(doneRun, now)).toBe(12000);
+
+    const activeRun: Run = {
+      ...doneRun,
+      id: "r_active",
+      status: "running",
+      turns: [{ seq: 2, prompt: "wake", created_by: "mailbox", created_at: fiveSecAgoIso }],
+    };
+    expect(liveElapsedMs(activeRun, now)).toBe(17000);
+
+    const badIsoRun: Run = {
+      ...activeRun,
+      updated_at: "not-a-timestamp",
+      turns: [{ seq: 1, prompt: "x", created_by: "human", created_at: "bad" }],
+    };
+    expect(liveElapsedMs(badIsoRun, now)).toBe(12000);
+
+    // Depth-3 recursive tree + pathological cyclic pair must never infinite-loop
+    const treeRuns: Run[] = [
+      { ...doneRun, id: "root", depth: 0 },
+      { ...doneRun, id: "d1", parent_run_id: "root", depth: 1 },
+      { ...doneRun, id: "d2", parent_run_id: "d1", depth: 2 },
+      { ...doneRun, id: "d3", parent_run_id: "d2", depth: 3 },
+      { ...doneRun, id: "cyc_a", parent_run_id: "cyc_b", depth: 1 },
+      { ...doneRun, id: "cyc_b", parent_run_id: "cyc_a", depth: 1 },
+    ];
+    expect(resolveRootRun(treeRuns, treeRuns[3])?.id).toBe("root");
+    expect(collectTeamRuns(treeRuns, treeRuns[3]).map((r) => r.id)).toEqual([
+      "root",
+      "d1",
+      "d2",
+      "d3",
+    ]);
+    // Cyclic pair terminates cleanly in bounded steps
+    expect(resolveRootRun(treeRuns, treeRuns[4])).toBeTruthy();
+    expect(collectTeamRuns(treeRuns, treeRuns[4]).length).toBeLessThanOrEqual(2);
   });
 });

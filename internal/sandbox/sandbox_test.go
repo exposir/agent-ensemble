@@ -174,3 +174,68 @@ func TestWorktreeDiffLandCleanAndConflictSafety(t *testing.T) {
 	}
 	_ = CleanWorktree(ctx, homeDir, repo, lease4.WorkDir, lease4.BranchName, true)
 }
+
+func TestP2P3ConcurrentSharedPrepareWithBaseAndCommittedChangedFiles(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	repo := initTestRepo(t)
+
+	// 1. 6 concurrent teammates attaching to the same shared team sandboxID must serialize cleanly via wtCreateMu.
+	const workers = 6
+	leases := make([]*Lease, workers)
+	errs := make([]error, workers)
+	done := make(chan int, workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			leases[idx], errs[idx] = PrepareWithBase(ctx, homeDir, repo, "run_shared_team", "HEAD", store.SandboxWorktree)
+			done <- idx
+		}(i)
+	}
+	for i := 0; i < workers; i++ {
+		<-done
+	}
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent PrepareWithBase[%d] failed: %v", i, errs[i])
+		}
+		if leases[i].WorkDir != leases[0].WorkDir || leases[i].BranchName != "ensemble/run_shared_team" {
+			t.Fatalf("expected identical shared worktree across teammates, got %+v vs %+v", leases[i], leases[0])
+		}
+	}
+
+	// 2. Commit a file on shared team branch, then spawn an --isolated sub-worktree branching from ensemble/run_shared_team.
+	sharedLease := leases[0]
+	if err := os.MkdirAll(filepath.Join(sharedLease.WorkDir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sharedLease.WorkDir, "nested", "committed.go"), []byte("package nested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = gitOut(ctx, sharedLease.WorkDir, "add", "nested/committed.go")
+	_, _ = gitOut(ctx, sharedLease.WorkDir, "commit", "-m", "team base commit")
+
+	if err := os.WriteFile(filepath.Join(sharedLease.WorkDir, "nested", "untracked.go"), []byte("package nested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// ChangedFiles must include BOTH committed branch changes since BaseSHA AND untracked nested files (-uall).
+	changed, err := sharedLease.ChangedFiles(ctx)
+	if err != nil {
+		t.Fatalf("ChangedFiles failed: %v", err)
+	}
+	joined := strings.Join(changed, ",")
+	if !strings.Contains(joined, "nested/committed.go") || !strings.Contains(joined, "nested/untracked.go") {
+		t.Fatalf("expected both committed and untracked nested files in ChangedFiles, got %v", changed)
+	}
+
+	isoLease, err := PrepareWithBase(ctx, homeDir, repo, "run_iso_child", sharedLease.BranchName, store.SandboxIsolated)
+	if err != nil {
+		t.Fatalf("isolated sub-worktree failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(isoLease.WorkDir, "nested", "committed.go")); err != nil {
+		t.Fatalf("expected isolated sub-worktree branched from %s to inherit committed.go: %v", sharedLease.BranchName, err)
+	}
+
+	_ = CleanWorktree(ctx, homeDir, repo, isoLease.WorkDir, isoLease.BranchName, true)
+	_ = CleanWorktree(ctx, homeDir, repo, sharedLease.WorkDir, sharedLease.BranchName, true)
+}

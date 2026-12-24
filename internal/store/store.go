@@ -823,6 +823,14 @@ func (s *Store) ClearRunWorktree(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Store) ClearWorktreeByPath(ctx context.Context, workDir string) error {
+	if strings.TrimSpace(workDir) == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET worktree_path='', updated_at=? WHERE worktree_path=?`, formatTime(time.Now().UTC()), workDir)
+	return err
+}
+
 func (s *Store) SetRunPriority(ctx context.Context, id string, priority int) (Run, error) {
 	if priority < 0 {
 		priority = 0
@@ -847,12 +855,15 @@ func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatu
 	if err != nil {
 		return err
 	}
-	// Never let a late worker exit overwrite an explicit human cancellation.
+	// Never let a late worker exit overwrite an explicit human cancellation or explicit team close.
 	if cur.Status == RunCancelled && status != RunCancelled {
 		status = RunCancelled
 		if lastErr == "" || strings.Contains(lastErr, "context canceled") || strings.Contains(lastErr, "signal: killed") {
 			lastErr = cur.LastError
 		}
+	} else if cur.Status == RunDone && status != RunDone {
+		status = RunDone
+		lastErr = cur.LastError
 	}
 
 	nowTime := time.Now().UTC()

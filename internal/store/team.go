@@ -574,12 +574,14 @@ func (s *Store) WakeIdleRunWithMailFilter(
 	return len(unread), nil
 }
 
-// WakeLeadQuiesced atomically pops all remaining unread Lead mail and wakes Lead into its single
-// post-quiescence synthesis turn (`CreatedBy: "team-quiesced"`) inside one transaction.
+// WakeLeadQuiesced atomically verifies inside a single transaction that the entire recursive team
+// is truly quiescent (zero active non-lead teammates, zero open/in_progress tasks, zero undelivered
+// wake-worthy teammate mail), pops all remaining unread Lead mail, and wakes Lead into its single
+// post-quiescence synthesis turn (`CreatedBy: "team-quiesced"`).
 func (s *Store) WakeLeadQuiesced(
 	ctx context.Context,
 	rootRunID string,
-	priority int,
+	maxTurns, priority int,
 	buildPrompt func(unread []Post) string,
 ) (Run, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -595,6 +597,55 @@ func (s *Store) WakeLeadQuiesced(
 	}
 	if r.Status != RunIdle {
 		return Run{}, fmt.Errorf("lead %s is %s, not idle", rootRunID, r.Status)
+	}
+
+	// Transactional quiescence guard 1: check recursive team peers inside tx.
+	peerRows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE team_tree(id) AS (
+			SELECT ?
+			UNION ALL
+			SELECT r.id FROM runs r JOIN team_tree t ON r.parent_run_id = t.id
+		)
+		SELECT `+runSelectCols+` FROM runs
+		WHERE id IN (SELECT id FROM team_tree) AND id<>?`, rootRunID, rootRunID)
+	if err != nil {
+		return Run{}, err
+	}
+	var idlePeerIDs []string
+	for peerRows.Next() {
+		pr, serr := scanRun(peerRows)
+		if serr != nil {
+			peerRows.Close()
+			return Run{}, serr
+		}
+		if pr.Status == RunPending || pr.Status == RunClaimed || pr.Status == RunRunning || pr.Status == RunWaitingApproval || pr.Status == RunVerifying {
+			peerRows.Close()
+			return Run{}, fmt.Errorf("team %s has active teammate %s (%s)", rootRunID, pr.ID, pr.Status)
+		}
+		if !pr.Status.IsTerminal() && (maxTurns <= 0 || len(pr.Turns) < maxTurns) {
+			idlePeerIDs = append(idlePeerIDs, pr.ID)
+		}
+	}
+	peerRows.Close()
+
+	// Transactional quiescence guard 2: zero open/in_progress tasks.
+	var unfinishedTasks int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_tasks WHERE root_run_id=? AND status IN ('open','in_progress')`, rootRunID).Scan(&unfinishedTasks); err != nil {
+		return Run{}, err
+	}
+	if unfinishedTasks > 0 {
+		return Run{}, fmt.Errorf("team %s still has %d unfinished tasks", rootRunID, unfinishedTasks)
+	}
+
+	// Transactional quiescence guard 3: zero wake-worthy unread mail for idle teammates.
+	for _, pid := range idlePeerIDs {
+		pUnread, uerr := queryUnreadMailTx(ctx, tx, rootRunID, pid)
+		if uerr != nil {
+			return Run{}, uerr
+		}
+		if hasWakeTrigger(pUnread) {
+			return Run{}, fmt.Errorf("teammate %s has wakeable unread mail", pid)
+		}
 	}
 
 	unread, err := queryUnreadMailTx(ctx, tx, rootRunID, rootRunID)
@@ -779,7 +830,7 @@ func (s *Store) CloseTeam(ctx context.Context, rootRunID string, includeRunning 
 	now := formatTime(time.Now().UTC())
 	statusFilter := `status='idle'`
 	if includeRunning {
-		statusFilter = `(status IN ('idle','pending') OR (id=? AND status IN ('claimed','running','verifying')))`
+		statusFilter = `status NOT IN ('done','failed','cancelled')`
 	}
 	q := `
 		WITH RECURSIVE team_tree(id) AS (
@@ -790,13 +841,7 @@ func (s *Store) CloseTeam(ctx context.Context, rootRunID string, includeRunning 
 		UPDATE runs
 		SET status='done', finished_at=CASE WHEN finished_at='' THEN ? ELSE finished_at END, updated_at=?
 		WHERE id IN (SELECT id FROM team_tree) AND ` + statusFilter
-	var args []any
-	if includeRunning {
-		args = []any{rootRunID, now, now, rootRunID}
-	} else {
-		args = []any{rootRunID, now, now}
-	}
-	res, err := s.db.ExecContext(ctx, q, args...)
+	res, err := s.db.ExecContext(ctx, q, rootRunID, now, now)
 	if err != nil {
 		return 0, err
 	}

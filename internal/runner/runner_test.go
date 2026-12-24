@@ -153,3 +153,55 @@ func TestAdaptModelForAgentDefaultsToDeepSeek1214(t *testing.T) {
 		}
 	}
 }
+
+func TestP2P3ShellRunnerProcessGroupCancelSteerHeadersAndLiveLog(t *testing.T) {
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_secret_must_not_leak")
+
+	sr := NewShellRunner()
+	if sr.Name() != "shell" {
+		t.Fatalf("expected shell runner name, got %q", sr.Name())
+	}
+
+	// 1. ShellRunner strips sensitive env vars, injects ENSEMBLE_* levers, and writes live run log.
+	resp, err := sr.Run(t.Context(), Request{
+		HomeDir:   homeDir,
+		Project:   store.Project{Name: "p3run", Path: workDir},
+		Run:       store.Run{ID: "run_sh1", Goal: `test -z "${AWS_SECRET_ACCESS_KEY:-}" && echo "ROOT=$ENSEMBLE_ROOT_RUN_ID"`},
+		RootRunID: "run_team_root",
+		WorkDir:   workDir,
+	})
+	if err != nil || !strings.Contains(resp.Output, "ROOT=run_team_root") {
+		t.Fatalf("unexpected ShellRunner output=%q err=%v", resp.Output, err)
+	}
+	liveLog := ReadLiveLog(homeDir, "", "run_sh1", false, 64)
+	if !strings.Contains(liveLog, "ROOT=run_team_root") {
+		t.Fatalf("expected ReadLiveLog to read run_sh1 log, got %q", liveLog)
+	}
+	if missing := ReadLiveLog(homeDir, "", "run_missing_xyz", false, 64); missing != "" {
+		t.Fatalf("expected empty ReadLiveLog for nonexistent run, got %q", missing)
+	}
+
+	// 2. Steer prompt headers cover team-quiesced, task-board, and peer:<name>.
+	for _, tc := range []struct {
+		actor string
+		want  string
+	}{
+		{"team-quiesced", "## Team Quiescence — Lead Synthesis"},
+		{"task-board", "## Shared Task Board Wakeup"},
+		{"peer:auditor", "## Peer Cross-Examination (from auditor)"},
+	} {
+		got := BuildSteerPrompt(Request{
+			Run: store.Run{
+				ID:        "run_s",
+				Goal:      "original immutable goal",
+				VerifyCmd: "go test ./...",
+				Turns:     []store.RunTurn{{Seq: 2, CreatedBy: tc.actor, Prompt: "turn 2 payload"}},
+			},
+		})
+		if !strings.Contains(got, tc.want) || !strings.Contains(got, "turn 2 payload") || !strings.Contains(got, "go test ./...") {
+			t.Fatalf("BuildSteerPrompt(%q) missing expected sections:\n%s", tc.actor, got)
+		}
+	}
+}

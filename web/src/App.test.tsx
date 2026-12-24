@@ -748,4 +748,167 @@ describe("Agent Ensemble Nova UI", () => {
     await screen.findByText("自治讨论 / 执行中");
     expect(document.querySelector(".nova-running-card")).toBeTruthy();
   });
+
+  it("P2/P3: covers Topology pan, zoom HUD, Ctrl+Wheel zoom, Minimap toggle, plane layer filters, cluster drag, and drawer quick-send", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+    const world = canvas.querySelector(".topo-world") as HTMLElement;
+    expect(world).toBeTruthy();
+
+    // 1. Background stage pan (`pointerdown` -> `pointermove` -> `pointerup`) updates world transform
+    const beforeTransform = world.style.transform;
+    fireEvent.pointerDown(canvas, { button: 0, pointerId: 10, clientX: 600, clientY: 400 });
+    fireEvent.pointerMove(canvas, { pointerId: 10, clientX: 710, clientY: 460 });
+    fireEvent.pointerUp(canvas, { pointerId: 10, clientX: 710, clientY: 460 });
+    expect(world.style.transform).not.toBe(beforeTransform);
+
+    // 2. Zoom HUD buttons (+ / - / 100% reset) and Ctrl+Wheel zoom
+    fireEvent.click(screen.getByLabelText("重置缩放为 100%"));
+    expect(screen.getByLabelText("重置缩放为 100%").textContent).toBe("100%");
+    fireEvent.click(screen.getByLabelText("放大画布"));
+    expect(screen.getByLabelText("重置缩放为 100%").textContent).toBe("118%");
+    fireEvent.click(screen.getByLabelText("缩小画布"));
+    fireEvent.wheel(canvas, { ctrlKey: true, deltaY: -60, clientX: 400, clientY: 300 });
+    expect(screen.getByLabelText("重置缩放为 100%").textContent).not.toBe("100%");
+
+    // 3. Minimap toggle (`Map`)
+    expect(screen.getByTestId("topology-minimap")).toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("显示/隐藏缩略导航图"));
+    expect(screen.queryByTestId("topology-minimap")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle("显示/隐藏缩略导航图"));
+    expect(screen.getByTestId("topology-minimap")).toBeInTheDocument();
+
+    // 4. Plane Layer Filter toggles (`派生` / `质询唤醒` / `任务DAG` / `收敛门`) dynamically filter SVG edges
+    const initialEdgeCount = canvas.querySelectorAll("path.topo-edge").length;
+    expect(initialEdgeCount).toBeGreaterThan(2);
+    fireEvent.click(screen.getByRole("button", { name: "派生" }));
+    expect(canvas.querySelectorAll("path.topo-edge").length).toBeLessThan(initialEdgeCount);
+    fireEvent.click(screen.getByRole("button", { name: "派生" }));
+    expect(canvas.querySelectorAll("path.topo-edge").length).toBe(initialEdgeCount);
+
+    // 5. Cluster header drag shifts cluster frame coordinates
+    const clusterEl = canvas.querySelector(".topo-cluster") as HTMLElement;
+    const clusterHead = canvas.querySelector(".topo-cluster-head") as HTMLElement;
+    const origClusterLeft = clusterEl.style.left;
+    fireEvent.pointerDown(clusterHead, { button: 0, pointerId: 11, clientX: 200, clientY: 120 });
+    fireEvent.pointerMove(canvas, { pointerId: 11, clientX: 290, clientY: 170 });
+    fireEvent.pointerUp(canvas, { pointerId: 11, clientX: 290, clientY: 170 });
+    expect(clusterEl.style.left).not.toBe(origClusterLeft);
+
+    // 6. Drawer quick-send posts direct steer/mail instruction to inspected agent
+    const leadNode = canvas.querySelector('[data-topo-node="run_root1"]') as HTMLElement;
+    fireEvent.click(leadNode);
+    const quickInput = await screen.findByPlaceholderText(/直接向 .* 发信或纠偏/);
+    fireEvent.change(quickInput, { target: { value: "Verify WAL checkpoint latency" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_root1/steer",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+  });
+
+  it("P2/P3: covers Manual Approval decision card, Schedule manual run/toggle, and Blackboard search filter", async () => {
+    const now = new Date().toISOString();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        return {
+          ok: true,
+          json: async () =>
+            makeOverviewFixture({
+              approval_mode: "manual",
+              approvals: [
+                {
+                  id: "apr_p3",
+                  project_id: "proj_1",
+                  run_id: "run_root1",
+                  category: "external_write",
+                  title: "Execute host migration check",
+                  context: "Needs manual confirmation",
+                  exec_cmd: "echo migration-ok",
+                  status: "pending",
+                  recommended: "A",
+                  created_at: now,
+                },
+              ],
+              schedules: [
+                {
+                  id: "sch_p3",
+                  project_id: "proj_1",
+                  name: "nightly-health-scan",
+                  interval_sec: 3600,
+                  goal: "Check dependency CVEs",
+                  sandbox_mode: "readonly",
+                  enabled: true,
+                  next_run_at: now,
+                  created_at: now,
+                },
+              ],
+            }),
+        };
+      }
+      if (url.startsWith("/api/state")) {
+        return {
+          ok: true,
+          json: async () => ({
+            project: "agent-ensemble",
+            path: "/tmp/STATE.md",
+            content: "# state",
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ status: "ok", enabled: false }) };
+    });
+
+    render(<App />);
+    expect(
+      (await screen.findAllByText("Execute host migration check")).length,
+    ).toBeGreaterThan(0);
+
+    // 1. Approve pending manual approval with note
+    const noteInputs = screen.getAllByPlaceholderText("可选审批备注...");
+    fireEvent.change(noteInputs[0], { target: { value: "LGTM proceed" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "批准并在宿主执行" })[0]);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/approvals/apr_p3/decide",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    // 2. Blackboard search filter (`筛选黑板观点`) narrows visible posts inside RightInspector
+    fireEvent.click(screen.getByRole("button", { name: /黑板/ }));
+    const filterBox = await screen.findByPlaceholderText(/筛选黑板观点/);
+    fireEvent.change(filterBox, { target: { value: "WAL checkpoint" } });
+    const rightAside = filterBox.closest("aside")!;
+    expect(rightAside.textContent).toContain(
+      "What happens under concurrent read queries during WAL checkpoint",
+    );
+    expect(rightAside.textContent).not.toContain(
+      "Single writer with _txlock=immediate eliminates",
+    );
+
+    // 3. STATE.md tab -> Recurring Schedules manual trigger (`立即运行`) & toggle (`暂停`)
+    fireEvent.click(screen.getByRole("button", { name: "STATE.md" }));
+    expect(await screen.findByText("nightly-health-scan")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "立即运行" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/schedules/sch_p3/run",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "暂停" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/schedules/sch_p3/toggle",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+  });
 });
