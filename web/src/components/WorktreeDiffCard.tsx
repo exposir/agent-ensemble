@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
   FileDiff,
   GitBranch,
   GitMerge,
@@ -11,29 +15,122 @@ import { api } from "../lib/api";
 import { cn, isTerminalStatus } from "../lib/utils";
 import { useToastStore } from "../store/use-toast-store";
 import type { DiffReport, Run } from "../types";
+import { CopyButton } from "./ui/CopyButton";
 import { ConfirmDialog } from "./ui/dialogs";
 import { Badge, Button } from "./ui/primitives";
 
-function DiffLinesView({ patch }: { patch: string }) {
-  const lines = useMemo(() => patch.split("\n"), [patch]);
+interface ParsedDiffFile {
+  path: string;
+  added: number;
+  removed: number;
+  lines: string[];
+}
+
+function parsePatchByFile(patch: string): ParsedDiffFile[] {
+  if (!patch.trim()) return [];
+  const rawLines = patch.split("\n");
+  const files: ParsedDiffFile[] = [];
+  let cur: ParsedDiffFile | null = null;
+
+  for (const ln of rawLines) {
+    if (ln.startsWith("diff --git ")) {
+      const m = ln.match(/^diff --git a\/.+ b\/(.+)$/);
+      cur = {
+        path: m ? m[1] : ln.replace("diff --git ", ""),
+        added: 0,
+        removed: 0,
+        lines: [ln],
+      };
+      files.push(cur);
+      continue;
+    }
+    if (!cur) {
+      cur = { path: "patch", added: 0, removed: 0, lines: [] };
+      files.push(cur);
+    }
+    cur.lines.push(ln);
+    if (ln.startsWith("+") && !ln.startsWith("+++")) cur.added++;
+    if (ln.startsWith("-") && !ln.startsWith("---")) cur.removed++;
+  }
+  return files;
+}
+
+function FileDiffAccordion({
+  file,
+  defaultOpen,
+}: {
+  file: ParsedDiffFile;
+  defaultOpen: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+
   return (
-    <pre className="mt-2.5 max-h-[340px] overflow-auto rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-[11px] leading-[1.55]">
-      {lines.map((ln, idx) => {
-        const cls =
-          ln.startsWith("+") && !ln.startsWith("+++")
-            ? "text-[var(--green)]"
-            : ln.startsWith("-") && !ln.startsWith("---")
-              ? "text-[var(--red)]"
-              : ln.startsWith("@@")
-                ? "text-[var(--blue)]"
-                : "text-[var(--code-fg)]";
-        return (
-          <div key={idx} className={cn("whitespace-pre", cls)}>
-            {ln || " "}
-          </div>
-        );
-      })}
-    </pre>
+    <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--code-bg)]">
+      <div className="flex h-8 items-center justify-between gap-2 bg-[var(--surface-elevated)] px-2.5">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+        >
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--subtle-foreground)]" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--subtle-foreground)]" />
+          )}
+          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]" />
+          <span className="truncate font-mono text-[11.5px] font-medium text-[var(--foreground)]">
+            {file.path}
+          </span>
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular">
+          {file.added > 0 && (
+            <span className="text-[var(--green)]">+{file.added}</span>
+          )}
+          {file.removed > 0 && (
+            <span className="text-[var(--red)]">-{file.removed}</span>
+          )}
+          <CopyButton text={file.path} label="复制路径" />
+        </div>
+      </div>
+
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="border-t border-[var(--border)]"
+          >
+            <pre className="max-h-[340px] overflow-auto py-1.5 font-mono text-[11px] leading-[1.58]">
+              {file.lines.map((ln, idx) => {
+                const isAdd = ln.startsWith("+") && !ln.startsWith("+++");
+                const isDel = ln.startsWith("-") && !ln.startsWith("---");
+                const isHunk = ln.startsWith("@@");
+                return (
+                  <div
+                    key={idx}
+                    className={cn(
+                      "flex whitespace-pre px-2.5",
+                      isAdd && "bg-[var(--green-bg)] text-[var(--green)]",
+                      isDel && "bg-[var(--red-bg)] text-[var(--red)]",
+                      isHunk && "bg-[var(--blue-bg)] text-[var(--blue)]",
+                      !isAdd && !isDel && !isHunk && "text-[var(--code-fg)]",
+                    )}
+                  >
+                    <span className="mr-3 inline-block w-7 shrink-0 select-none text-right text-[10px] opacity-40 tabular">
+                      {idx + 1}
+                    </span>
+                    <span>{ln || " "}</span>
+                  </div>
+                );
+              })}
+            </pre>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
   );
 }
 
@@ -66,6 +163,11 @@ export function WorktreeDiffCard({
       cancelled = true;
     };
   }, [run.id, run.status, run.updated_at]);
+
+  const parsedFiles = useMemo(
+    () => parsePatchByFile(diffReport?.patch || ""),
+    [diffReport?.patch],
+  );
 
   const handleConfirmWorktreeAction = async () => {
     if (!confirmAction) return;
@@ -149,19 +251,40 @@ export function WorktreeDiffCard({
           </div>
         </div>
 
-        <div className="mt-1.5 truncate font-mono text-[11px] text-[var(--subtle-foreground)]">
-          {run.worktree_path}
+        <div className="mt-1.5 flex items-center gap-1.5">
+          <span className="min-w-0 truncate font-mono text-[11px] text-[var(--subtle-foreground)]">
+            {run.worktree_path}
+          </span>
+          {run.worktree_path && (
+            <CopyButton text={run.worktree_path} label="复制沙盒路径" />
+          )}
         </div>
 
-        {diffReport?.stat && (
+        {diffReport?.stat && !diffExpanded && (
           <pre className="mt-2 overflow-auto rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--code-bg)] px-2.5 py-2 font-mono text-[11px] text-[var(--muted-foreground)]">
             {diffReport.stat}
           </pre>
         )}
 
-        {diffExpanded && diffReport?.patch && (
-          <DiffLinesView patch={diffReport.patch} />
-        )}
+        <AnimatePresence initial={false}>
+          {diffExpanded && parsedFiles.length > 0 && (
+            <motion.div
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.16 }}
+              className="mt-2.5 space-y-2 overflow-hidden"
+            >
+              {parsedFiles.map((f, i) => (
+                <FileDiffAccordion
+                  key={`${f.path}-${i}`}
+                  file={f}
+                  defaultOpen={parsedFiles.length <= 3}
+                />
+              ))}
+            </motion.div>
+          )}
+        </AnimatePresence>
       </section>
 
       <ConfirmDialog

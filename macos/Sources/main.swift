@@ -358,6 +358,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
         let viewMenu = NSMenu(title: "视图")
+        let paletteItem = NSMenuItem(title: "命令面板...", action: #selector(openCommandPalette), keyEquivalent: "k")
+        paletteItem.target = self
+        viewMenu.addItem(paletteItem)
+        viewMenu.addItem(.separator())
         let wsItem = NSMenuItem(title: "工作台视图", action: #selector(switchWorkspaceView), keyEquivalent: "1")
         wsItem.target = self
         viewMenu.addItem(wsItem)
@@ -367,6 +371,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let inspItem = NSMenuItem(title: "切换右侧检查器", action: #selector(toggleInspectorView), keyEquivalent: "i")
         inspItem.target = self
         viewMenu.addItem(inspItem)
+        let themeItem = NSMenuItem(title: "切换深浅主题", action: #selector(toggleThemeMode), keyEquivalent: "l")
+        themeItem.keyEquivalentModifierMask = [.command, .shift]
+        themeItem.target = self
+        viewMenu.addItem(themeItem)
+        let shortcutsItem = NSMenuItem(title: "键盘快捷键", action: #selector(openShortcuts), keyEquivalent: "/")
+        shortcutsItem.target = self
+        viewMenu.addItem(shortcutsItem)
         viewMenu.addItem(.separator())
         let reloadItem = NSMenuItem(title: "重新加载界面", action: #selector(reloadPage), keyEquivalent: "r")
         reloadItem.target = self
@@ -409,6 +420,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         loadedDashboard = false
         startLocalDaemon()
         showMainWindow()
+    }
+
+    @objc private func openCommandPalette() {
+        showMainWindow()
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true }));",
+            completionHandler: nil
+        )
+    }
+
+    @objc private func toggleThemeMode() {
+        showMainWindow()
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', metaKey: true, shiftKey: true }));",
+            completionHandler: nil
+        )
+    }
+
+    @objc private func openShortcuts() {
+        showMainWindow()
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', metaKey: true }));",
+            completionHandler: nil
+        )
     }
 
     @objc private func switchWorkspaceView() {

@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { motion } from "motion/react";
 import {
   Bell,
@@ -8,8 +9,10 @@ import {
   Moon,
   PanelRight,
   Plus,
+  Search,
   ShieldCheck,
   Sun,
+  Users,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -27,13 +30,16 @@ import {
   type ViewMode,
 } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
+import { NovaSelect } from "./ui/NovaSelect";
 import { Badge, Button, IconButton } from "./ui/primitives";
 
 export function TopBar({
   onToggleInspector,
+  onOpenPalette,
   onRefresh,
 }: {
   onToggleInspector: () => void;
+  onOpenPalette: () => void;
   onRefresh: () => void;
 }) {
   const overview = useEnsembleStore((s) => s.overview);
@@ -48,12 +54,22 @@ export function TopBar({
   const notifyEnabled = useEnsembleStore((s) => s.notifyEnabled);
   const setNotifyEnabled = useEnsembleStore((s) => s.setNotifyEnabled);
   const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
+  const selectRun = useEnsembleStore((s) => s.selectRun);
   const pushToast = useToastStore((s) => s.pushToast);
 
   const curRun = overview.runs.find((r) => r.id === selectedRunId);
   const curProj = overview.projects.find(
     (p) => p.id === (curRun ? curRun.project_id : selectedProjId),
   );
+
+  const teamPeers = useMemo(() => {
+    if (!curRun) return [];
+    const rootId = curRun.parent_run_id || curRun.id;
+    const members = overview.runs.filter(
+      (r) => r.id === rootId || r.parent_run_id === rootId,
+    );
+    return members.length > 1 ? members : [];
+  }, [curRun, overview.runs]);
 
   const handleToggleNotify = async () => {
     if (!("Notification" in window)) {
@@ -186,10 +202,25 @@ export function TopBar({
         {curRun && (
           <>
             <span className="text-[var(--border-strong)]">/</span>
-            <span className="truncate text-[12.5px] font-medium text-[var(--foreground)]">
-              {curRun.label || curRun.id}
-            </span>
-            {curRun.mode === "team" && (
+            {teamPeers.length > 1 ? (
+              <NovaSelect
+                value={curRun.id}
+                placement="bottom"
+                icon={<Users className="h-3 w-3 text-[var(--purple)]" />}
+                title="快速切换平级团队成员"
+                options={teamPeers.map((m) => ({
+                  value: m.id,
+                  label: `${m.depth === 0 ? "Lead · " : ""}${m.label || m.id}`,
+                  sub: `${statusLabel(m.status)} · ${m.turns?.length || 1} 轮`,
+                }))}
+                onChange={(id) => selectRun(id)}
+              />
+            ) : (
+              <span className="truncate text-[12.5px] font-medium text-[var(--foreground)]">
+                {curRun.label || curRun.id}
+              </span>
+            )}
+            {curRun.mode === "team" && teamPeers.length <= 1 && (
               <Badge tone="purple">平级多智能体团队</Badge>
             )}
             <Badge tone={statusTone(curRun.status)}>
@@ -225,6 +256,17 @@ export function TopBar({
             )}
           </div>
         )}
+
+        <Button
+          variant="ghost"
+          size="xs"
+          onClick={onOpenPalette}
+          title="全局命令面板 (⌘K)"
+          className="border border-[var(--border)] bg-[var(--background)] px-2 text-[var(--subtle-foreground)] hover:text-[var(--foreground)]"
+        >
+          <Search className="h-3 w-3" />
+          <span className="hidden font-mono text-[10px] sm:inline">⌘K</span>
+        </Button>
 
         <Button
           variant={approvalMode === "auto" ? "emerald" : "amber"}

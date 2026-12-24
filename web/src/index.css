@@ -170,3 +170,42 @@ html[data-macos="true"] .nova-titlebar {
 .resize-handle[data-resize-handle-state="drag"] {
   background: var(--blue);
 }
+
+@keyframes nova-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 var(--blue-border);
+  }
+  70% {
+    box-shadow: 0 0 0 5px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes nova-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.nova-dot-pulse {
+  animation: nova-pulse-ring 1.8s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+}
+
+.nova-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    var(--subtle-foreground) 0%,
+    var(--foreground) 45%,
+    var(--subtle-foreground) 90%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: nova-shimmer 2.6s linear infinite;
+}

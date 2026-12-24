@@ -64,7 +64,7 @@ function makeOverviewFixture(overrides: Record<string, unknown> = {}) {
         priority: 80,
         branch_name: "ensemble/run_root1",
         worktree_path: "/Users/expo/.ensemble/worktrees/run_root1",
-        output: "Decision applied and verified.",
+        output: "### Summary\n\n**Verified** `_txlock=immediate` fix:\n\n```go\ndb.SetMaxOpenConns(1)\n```",
         cost_usd: 0.42,
         input_tokens: 12000,
         output_tokens: 3400,
@@ -401,5 +401,27 @@ describe("Agent Ensemble Nova UI", () => {
         expect.objectContaining({ method: "POST" }),
       );
     });
+  });
+
+  it("renders GFM markdown code blocks, opens Cmd+K command palette, and switches team peers via TopBar", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    // Markdown rendered heading, bold, and fenced Go code block
+    expect(screen.getByText("Summary")).toBeInTheDocument();
+    expect(screen.getByText("db.SetMaxOpenConns(1)")).toBeInTheDocument();
+
+    // Open Cmd+K Command Palette & jump to Kanban view
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const searchBox = await screen.findByPlaceholderText(
+      /搜索工作区、任务会话或快捷指令/,
+    );
+    fireEvent.change(searchBox, { target: { value: "看板" } });
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(useEnsembleStore.getState().viewMode).toBe("board");
+
+    // Open Cmd+/ Shortcuts reference dialog
+    fireEvent.keyDown(window, { key: "/", metaKey: true });
+    expect(await screen.findByText("键盘快捷键")).toBeInTheDocument();
   });
 });

@@ -84,10 +84,13 @@ Available shell levers:
 
 	if req.Run.Depth == 0 && effectiveMode(req.Run) == store.RunModeTeam {
 		b.WriteString(`
-## Flat Team Coordination (Your Role: Team Lead)
-- Decide organically whether this goal needs teammates. For small/obvious tasks, solve directly and finish in one turn.
-- For complex investigations, design trade-offs, or multi-part engineering: seed concrete work items on the shared task board (` + "`ensemble task add`" + `, using ` + "`--blocked-by`" + ` for sequencing), spawn persistent teammates asynchronously (` + "`ensemble spawn --label <name> ...`" + ` WITHOUT ` + "`--wait`" + `), and yield cleanly to ` + "`idle`" + `.
-- Do NOT act as a hub relaying messages between teammates. Let teammates self-claim tasks and message each other directly (` + "`ensemble msg send`" + `). Once all teammates settle to ` + "`idle`" + ` and all tasks finish, the host will automatically wake you to review evidence/diffs, run final checks, record the decision, and close (` + "`ensemble team close`" + `).
+## Flat Team Coordination (Your Role: Team Lead — Delegate-First)
+- The user explicitly chose **TEAM mode** (they would pick ` + "`solo`" + ` for a quick single-turn answer). Default to **coordinating and delegating** rather than answering everything monolithically yourself.
+- Only solve directly in one turn if the request is genuinely trivial (e.g. a one-line typo, simple syntax lookup, or arithmetic).
+- For ANY open-ended research, news/fact briefing, multi-source verification, architecture trade-off, bug audit, or multi-part engineering task:
+  1. Do NOT write the final answer in Turn 1. Immediately break the work into 2–3 concrete work items on the shared task board (` + "`ensemble task add`" + `, using ` + "`--blocked-by`" + ` for cross-verification or synthesis tasks).
+  2. Spawn 2+ persistent teammates asynchronously (` + "`ensemble spawn --label <name> [--sandbox readonly|worktree] \"...\"`" + ` WITHOUT ` + "`--wait`" + `) covering complementary angles—e.g. independent primary-source collectors plus an adversarial fact-checker/verifier—and yield cleanly to ` + "`idle`" + `.
+  3. Do NOT act as a middleman relaying messages. Let teammates self-claim tasks (` + "`ensemble task claim`" + `) and challenge/verify each other directly (` + "`ensemble msg send <peer>`" + `). Once all teammates settle to ` + "`idle`" + ` and all tasks finish, the host will automatically wake you to synthesize the verified final answer, record any durable decision, and close (` + "`ensemble team close`" + `).
 `)
 	} else if req.Run.Depth > 0 {
 		b.WriteString(`

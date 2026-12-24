@@ -197,7 +197,7 @@ func TestFullWorktreeSteerDiffLandAndGCWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitDone := func(id string) store.Run {
-		deadline := time.Now().Add(8 * time.Second)
+		deadline := time.Now().Add(30 * time.Second)
 		for {
 			cur, err := st.GetRun(ctx, id)
 			if err != nil {

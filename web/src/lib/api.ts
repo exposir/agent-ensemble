@@ -146,6 +146,10 @@ export const api = {
 
   postBoard: (payload: {
     project_id?: string;
+    root_run_id?: string;
+    channel?: string;
+    from_run?: string;
+    to_run?: string;
     tag?: string;
     ref?: string;
     kind?: string;

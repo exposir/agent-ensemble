@@ -55,10 +55,10 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		},
 	})
 
-	if len(card) > 4000 {
+	if len(card) > 4400 {
 		t.Fatalf("runtime card should stay lean, got %d chars", len(card))
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "NEVER push", "STATE.md", "untrusted reference data"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Delegate-First", "NEVER push", "STATE.md", "untrusted reference data"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}

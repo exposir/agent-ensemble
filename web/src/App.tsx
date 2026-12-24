@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Panel,
   PanelGroup,
@@ -8,9 +8,11 @@ import {
 
 import { api } from "./lib/api";
 import { CenterWorkspace } from "./components/CenterWorkspace";
+import { CommandPalette } from "./components/CommandPalette";
 import { KanbanBoardView } from "./components/KanbanBoardView";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { RightInspector } from "./components/RightInspector";
+import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { ToastViewport } from "./components/ToastViewport";
 import { TopBar } from "./components/TopBar";
 import { useEnsembleStore } from "./store/use-ensemble-store";
@@ -23,6 +25,7 @@ declare global {
 
 export function App() {
   const theme = useEnsembleStore((s) => s.theme);
+  const toggleTheme = useEnsembleStore((s) => s.toggleTheme);
   const viewMode = useEnsembleStore((s) => s.viewMode);
   const setViewMode = useEnsembleStore((s) => s.setViewMode);
   const inspectorOpen = useEnsembleStore((s) => s.inspectorOpen);
@@ -32,6 +35,9 @@ export function App() {
   const setOverview = useEnsembleStore((s) => s.setOverview);
   const setSseConnected = useEnsembleStore((s) => s.setSseConnected);
   const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const rightPanelRef = useRef<ImperativePanelHandle | null>(null);
   const refreshTimerRef = useRef<number | null>(null);
@@ -179,28 +185,39 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
-      if (e.key === "1") {
+      const k = e.key.toLowerCase();
+      if (k === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (e.key === "/") {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+      } else if (k === "l" && e.shiftKey) {
+        e.preventDefault();
+        toggleTheme();
+      } else if (e.key === "1") {
         e.preventDefault();
         setViewMode("workspace");
       } else if (e.key === "2") {
         e.preventDefault();
         setViewMode("board");
-      } else if (e.key.toLowerCase() === "i" && !e.shiftKey) {
+      } else if (k === "i" && !e.shiftKey) {
         e.preventDefault();
         toggleInspector();
-      } else if (e.key.toLowerCase() === "n" && !e.shiftKey) {
+      } else if (k === "n" && !e.shiftKey) {
         e.preventDefault();
         startNewGoal();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [setViewMode, startNewGoal, toggleInspector]);
+  }, [setViewMode, startNewGoal, toggleInspector, toggleTheme]);
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--background)] text-[var(--foreground)]">
       <TopBar
         onToggleInspector={toggleInspector}
+        onOpenPalette={() => setPaletteOpen(true)}
         onRefresh={refreshOverview}
       />
 
@@ -246,6 +263,17 @@ export function App() {
         )}
       </div>
 
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onToggleInspector={toggleInspector}
+        onOpenShortcuts={() => setShortcutsOpen(true)}
+        onRefresh={refreshOverview}
+      />
+      <ShortcutsDialog
+        open={shortcutsOpen}
+        onClose={() => setShortcutsOpen(false)}
+      />
       <ToastViewport />
     </div>
   );

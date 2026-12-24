@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   closestCenter,
   DndContext,
@@ -183,40 +184,48 @@ function SortableWorkspaceItem({
         )}
       </div>
 
-      {hasRuns && !collapsed && (
-        <div className="mt-0.5 space-y-0.5 pl-4">
-          {orderedRuns.map((r) => {
-            const baseGoal = runRootGoal(r);
-            const turnCnt =
-              Array.isArray(r.turns) && r.turns.length > 1
-                ? ` (${r.turns.length}轮)`
-                : "";
-            const title =
-              (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
-            const active = selectedRunId === r.id;
-            return (
-              <button
-                key={r.id}
-                type="button"
-                onClick={() => onSelectRun(r.id)}
-                className={cn(
-                  "flex h-7 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] px-2 text-left text-[12px] transition-colors",
-                  r.depth > 0 && "pl-5 text-[11.5px]",
-                  active
-                    ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
-                    : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
-                )}
-              >
-                <StatusDot status={r.status} />
-                <span className="min-w-0 flex-1 truncate">{title}</span>
-                <span className="shrink-0 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
-                  {relTime(r.updated_at || r.created_at)}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <AnimatePresence initial={false}>
+        {hasRuns && !collapsed && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="mt-0.5 space-y-0.5 overflow-hidden pl-4"
+          >
+            {orderedRuns.map((r) => {
+              const baseGoal = runRootGoal(r);
+              const turnCnt =
+                Array.isArray(r.turns) && r.turns.length > 1
+                  ? ` (${r.turns.length}轮)`
+                  : "";
+              const title =
+                (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
+              const active = selectedRunId === r.id;
+              return (
+                <button
+                  key={r.id}
+                  type="button"
+                  onClick={() => onSelectRun(r.id)}
+                  className={cn(
+                    "flex h-7 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] px-2 text-left text-[12px] transition-all active:scale-[0.985]",
+                    r.depth > 0 && "pl-5 text-[11.5px]",
+                    active
+                      ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
+                      : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+                  )}
+                >
+                  <StatusDot status={r.status} />
+                  <span className="min-w-0 flex-1 truncate">{title}</span>
+                  <span className="shrink-0 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
+                    {relTime(r.updated_at || r.created_at)}
+                  </span>
+                </button>
+              );
+            })}
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

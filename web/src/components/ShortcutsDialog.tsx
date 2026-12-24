@@ -1,0 +1,45 @@
+import { DialogFrame } from "./ui/dialogs";
+
+const SHORTCUTS = [
+  { keys: "⌘ K", desc: "打开全局命令面板（跳转工作区 / 任务 / 动作）" },
+  { keys: "⌘ N", desc: "在当前工作区新建自治任务" },
+  { keys: "⌘ 1", desc: "切换到三栏工作台视图" },
+  { keys: "⌘ 2", desc: "切换到四列拖拽看板视图" },
+  { keys: "⌘ I", desc: "展开 / 折叠右侧检查器面板" },
+  { keys: "⌘ ⇧ L", desc: "切换深色 / 浅色 Nova 主题" },
+  { keys: "⌘ S", desc: "保存当前工作区 STATE.md" },
+  { keys: "⌘ /", desc: "打开或关闭本快捷键速查表" },
+  { keys: "Enter", desc: "发送 Goal / Steer（Shift+Enter 换行）" },
+];
+
+export function ShortcutsDialog({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <DialogFrame
+      open={open}
+      title="键盘快捷键"
+      eyebrow="keyboard navigation"
+      onClose={onClose}
+      className="max-w-[440px]"
+    >
+      <div className="divide-y divide-[var(--border)]">
+        {SHORTCUTS.map((s) => (
+          <div
+            key={s.keys}
+            className="flex items-center justify-between gap-3 py-2 text-[12px]"
+          >
+            <span className="text-[var(--muted-foreground)]">{s.desc}</span>
+            <kbd className="shrink-0 rounded-[4px] border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--foreground)]">
+              {s.keys}
+            </kbd>
+          </div>
+        ))}
+      </div>
+    </DialogFrame>
+  );
+}

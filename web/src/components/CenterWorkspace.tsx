@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ArrowDown,
   ArrowUpLeft,
   CheckCircle2,
   ChevronDown,
@@ -10,7 +11,9 @@ import {
   Mail,
   MessageSquareMore,
   Radio,
+  Send,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Users,
 } from "lucide-react";
@@ -27,23 +30,102 @@ import {
   statusTone,
 } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
-import type { Post } from "../types";
+import { useToastStore } from "../store/use-toast-store";
+import type { Post, Run } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
 import { ComposerBar } from "./ComposerBar";
+import { LiveStreamCard } from "./LiveStreamCard";
 import { TeamTaskBoardCard } from "./TeamTaskBoardCard";
-import { Badge, Button, StatusDot } from "./ui/primitives";
+import { CopyButton } from "./ui/CopyButton";
+import { DialogFrame } from "./ui/dialogs";
+import { MarkdownView } from "./ui/MarkdownView";
+import { Badge, Button, StatusDot, Textarea } from "./ui/primitives";
 import { WorktreeDiffCard } from "./WorktreeDiffCard";
+
+const STARTER_PROMPTS = [
+  "审计当前仓库并发与错误处理隐患，拆任务让队友并行取证并交叉核验，给出验证结论",
+  "排查最近提交引入的性能或测试稳定性问题，隔离分支补齐回归单测并跑通验证",
+  "调研当前核心模块的架构演进方案，对比两种设计并在隔离分支给出可运行原型",
+];
+
+function TurnOutputCard({
+  output,
+  error,
+  durationMs,
+  tokens,
+  costUsd,
+}: {
+  output?: string;
+  error?: string;
+  durationMs?: number;
+  tokens: number;
+  costUsd?: number;
+}) {
+  const lineCount = useMemo(
+    () => (output ? output.split("\n").length : 0),
+    [output],
+  );
+  const [collapsed, setCollapsed] = useState(false);
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 5 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.14 }}
+      className="group rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5"
+    >
+      {output && (
+        <div className={collapsed ? "max-h-36 overflow-hidden opacity-80" : ""}>
+          <MarkdownView content={output} />
+        </div>
+      )}
+      {error && (
+        <div className="mt-2.5 whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-[var(--red-border)] bg-[var(--red-bg)] px-3 py-2 font-mono text-[12px] text-[var(--red)]">
+          {error}
+        </div>
+      )}
+      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border)] pt-2">
+        <div className="flex items-center gap-2 font-mono text-[11px] text-[var(--subtle-foreground)] tabular">
+          {durationMs ? <span>{fmtDur(durationMs)}</span> : null}
+          {tokens ? <span>· {fmtTok(tokens)}</span> : null}
+          {costUsd ? <span>· ${costUsd.toFixed(2)}</span> : null}
+        </div>
+        <div className="flex items-center gap-1 opacity-75 transition-opacity group-hover:opacity-100">
+          {lineCount > 24 && (
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              {collapsed ? `展开全文 (${lineCount} 行)` : "折叠"}
+            </Button>
+          )}
+          {output && <CopyButton text={output} showLabel label="复制回答" />}
+        </div>
+      </div>
+    </motion.div>
+  );
+}
 
 export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
   const selectRun = useEnsembleStore((s) => s.selectRun);
+  const pushToast = useToastStore((s) => s.pushToast);
 
   const [teammatesOpen, setTeammatesOpen] = useState(true);
   const [debateOpen, setDebateOpen] = useState(true);
-  const [liveLog, setLiveLog] = useState("");
-  const livePreRef = useRef<HTMLPreElement | null>(null);
+  const [draftSeed, setDraftSeed] = useState("");
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+
+  // Direct human -> specific peer mailbox modal
+  const [mailTarget, setMailTarget] = useState<Run | null>(null);
+  const [mailBody, setMailBody] = useState("");
+  const [mailSending, setMailSending] = useState(false);
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickBottomRef = useRef(true);
 
   const curRun = useMemo(
     () => overview.runs.find((r) => r.id === selectedRunId) || null,
@@ -128,34 +210,6 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     [curRun, overview.approvals],
   );
 
-  // Poll live streaming log while current run is executing
-  useEffect(() => {
-    if (!curRun || isTerminalStatus(curRun.status)) {
-      setLiveLog("");
-      return;
-    }
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const res = await api.getLiveLog(curRun.id);
-        if (!cancelled) {
-          setLiveLog(res.log || "");
-          if (livePreRef.current) {
-            livePreRef.current.scrollTop = livePreRef.current.scrollHeight;
-          }
-        }
-      } catch {
-        // ignore transient poll failures
-      }
-    };
-    void poll();
-    const timer = window.setInterval(poll, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [curRun?.id, curRun?.status]);
-
   const turns = useMemo(() => {
     if (!curRun) return [];
     if (Array.isArray(curRun.turns) && curRun.turns.length > 0) {
@@ -177,6 +231,58 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
       },
     ];
   }, [curRun]);
+
+  // Smart stick-to-bottom tracking
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickBottomRef.current = dist < 96;
+    setShowJumpBottom(dist > 220);
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    stickBottomRef.current = true;
+    setShowJumpBottom(false);
+  }, []);
+
+  useEffect(() => {
+    if (!stickBottomRef.current || !scrollRef.current) return;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [turns.length, teamPosts.length, teamTasks.length, curRun?.status]);
+
+  const handleSendDirectPeerMail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const body = mailBody.trim();
+    if (!mailTarget || !body || mailSending) return;
+    setMailSending(true);
+    try {
+      await api.postBoard({
+        project_id: mailTarget.project_id,
+        root_run_id: rootRunId,
+        channel: `team:${rootRunId}`,
+        from_run: "human",
+        to_run: mailTarget.id,
+        kind: "message",
+        tag: "human-mail",
+        body,
+      });
+      pushToast(
+        `已直发邮件给 ${mailTarget.label || mailTarget.id}（空闲将自动热唤醒）`,
+        "green",
+      );
+      setMailTarget(null);
+      setMailBody("");
+      onRefresh();
+    } catch (err) {
+      pushToast(`发送失败: ${(err as Error).message}`, "red");
+    } finally {
+      setMailSending(false);
+    }
+  };
 
   const renderPostBadge = (p: Post) => {
     const toLabel =
@@ -236,18 +342,27 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   };
 
   return (
-    <main className="flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
-      <div className="flex-1 overflow-y-auto px-5 py-6">
+    <main className="relative flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto px-5 py-6"
+      >
         <div className="mx-auto flex w-full max-w-[820px] flex-col gap-4">
           {!curRun ? (
-            <div className="my-12 rounded-[var(--radius-xl)] border border-[var(--border)] bg-[var(--surface)] p-6">
-              <div className="mb-3 flex items-center gap-2.5">
+            <motion.div
+              initial={{ opacity: 0, y: 8 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.18 }}
+              className="my-10 space-y-4 rounded-[var(--radius-xl)] border border-[var(--border)] bg-[var(--surface)] p-6"
+            >
+              <div className="flex items-center gap-2.5">
                 <div className="grid h-9 w-9 place-items-center rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--foreground)]">
                   <Layers className="h-4 w-4" />
                 </div>
                 <div>
                   <h2 className="text-[14.5px] font-semibold tracking-[-0.01em]">
-                    多智能体自治讨论与决策工作台
+                    平级多智能体自治协作工作台
                   </h2>
                   <p className="text-[12px] text-[var(--subtle-foreground)]">
                     当前工作区:{" "}
@@ -258,7 +373,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                 </div>
               </div>
 
-              <div className="grid gap-2.5 pt-2 sm:grid-cols-3">
+              <div className="grid gap-2.5 sm:grid-cols-3">
                 <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
                   <div className="mb-1 flex items-center gap-1.5 text-[12px] font-medium">
                     <Mail className="h-3.5 w-3.5 text-[var(--purple)]" />
@@ -285,18 +400,43 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                 <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
                   <div className="mb-1 flex items-center gap-1.5 text-[12px] font-medium">
                     <ShieldCheck className="h-3.5 w-3.5 text-[var(--blue)]" />
-                    四层主干安全边界
+                    Auto 审批 + 四层主干底线
                   </div>
                   <p className="text-[11.5px] leading-relaxed text-[var(--subtle-foreground)]">
-                    仅在 <code>ensemble/*</code>{" "}
-                    隔离分支改码测试，机器级拦截主分支提交、<code>git push</code>{" "}
-                    与发布动作。
+                    仅在 <code>ensemble/*</code> 隔离分支改码测试，Auto
+                    模式自动放行安全动作并拦截 push / 主分支 / 发布。
                   </p>
                 </div>
               </div>
-            </div>
+
+              {/* Quick Starter Prompt Chips */}
+              <div className="border-t border-[var(--border)] pt-3">
+                <div className="mb-2 flex items-center gap-1.5 text-[11px] font-medium text-[var(--subtle-foreground)]">
+                  <Sparkles className="h-3 w-3" />
+                  一键填入示例目标
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {STARTER_PROMPTS.map((sample) => (
+                    <button
+                      key={sample}
+                      type="button"
+                      onClick={() => setDraftSeed(sample)}
+                      className="cursor-pointer rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-left text-[11.5px] text-[var(--muted-foreground)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)] active:scale-[0.985]"
+                    >
+                      {sample}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </motion.div>
           ) : (
-            <>
+            <motion.div
+              key={curRun.id}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.14 }}
+              className="flex flex-col gap-4"
+            >
               {parentRun && (
                 <div>
                   <Button
@@ -360,7 +500,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                       )}
                     </div>
 
-                    {isFirst && !curRun.parent_run_id && (
+                    {isFirst && (
                       <TeamTaskBoardCard
                         rootRunId={rootRunId}
                         tasks={teamTasks}
@@ -397,25 +537,41 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                               className="divide-y divide-[var(--border)] border-t border-[var(--border)]"
                             >
                               {childRuns.map((c) => (
-                                <button
+                                <div
                                   key={c.id}
-                                  type="button"
-                                  onClick={() => selectRun(c.id)}
-                                  className="flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2 text-left text-[12px] hover:bg-[var(--surface-hover)]"
+                                  className="group flex items-center gap-2 px-3.5 py-2 hover:bg-[var(--surface-hover)]"
                                 >
-                                  <StatusDot status={c.status} />
-                                  <span className="shrink-0 font-medium text-[var(--foreground)]">
-                                    {c.label || c.id}
-                                  </span>
-                                  {Array.isArray(c.turns) &&
-                                    c.turns.length > 1 && (
-                                      <Badge tone="purple" mono>
-                                        {c.turns.length} 轮交锋
-                                      </Badge>
-                                    )}
-                                  <span className="min-w-0 flex-1 truncate text-[var(--subtle-foreground)]">
-                                    {runRootGoal(c)}
-                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => selectRun(c.id)}
+                                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left text-[12px]"
+                                  >
+                                    <StatusDot status={c.status} />
+                                    <span className="shrink-0 font-medium text-[var(--foreground)]">
+                                      {c.label || c.id}
+                                    </span>
+                                    {Array.isArray(c.turns) &&
+                                      c.turns.length > 1 && (
+                                        <Badge tone="purple" mono>
+                                          {c.turns.length} 轮交锋
+                                        </Badge>
+                                      )}
+                                    <span className="min-w-0 flex-1 truncate text-[var(--subtle-foreground)]">
+                                      {runRootGoal(c)}
+                                    </span>
+                                  </button>
+                                  {!isTerminalStatus(c.status) && (
+                                    <Button
+                                      variant="ghost"
+                                      size="xs"
+                                      onClick={() => setMailTarget(c)}
+                                      title={`直接发邮件给 ${c.label || c.id}`}
+                                      className="opacity-0 transition-opacity group-hover:opacity-100"
+                                    >
+                                      <Mail className="h-3 w-3" />
+                                      发信
+                                    </Button>
+                                  )}
                                   <Badge tone={statusTone(c.status)}>
                                     {statusLabel(c.status)}
                                   </Badge>
@@ -424,7 +580,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                                       {fmtDur(c.duration_ms)}
                                     </span>
                                   )}
-                                </button>
+                                </div>
                               ))}
                             </motion.div>
                           )}
@@ -461,7 +617,10 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                                 className="divide-y divide-[var(--border)] border-t border-[var(--border)]"
                               >
                                 {debatePosts.map((p) => (
-                                  <div key={p.seq} className="px-3.5 py-2.5">
+                                  <div
+                                    key={p.seq}
+                                    className="group px-3.5 py-2.5"
+                                  >
                                     <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--subtle-foreground)]">
                                       {renderPostBadge(p)}
                                       {p.tag && (
@@ -474,13 +633,15 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                                           {p.ref}
                                         </span>
                                       )}
-                                      <span className="ml-auto font-mono text-[10.5px] tabular">
+                                      <span className="ml-auto flex items-center gap-1 font-mono text-[10.5px] tabular">
                                         #{p.seq} · {relTime(p.created_at)}
+                                        <CopyButton
+                                          text={p.body}
+                                          className="opacity-0 group-hover:opacity-100"
+                                        />
                                       </span>
                                     </div>
-                                    <div className="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-[var(--muted-foreground)]">
-                                      {p.body}
-                                    </div>
+                                    <MarkdownView content={p.body} compact />
                                   </div>
                                 ))}
                               </motion.div>
@@ -494,7 +655,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                       decisionPosts.map((dp) => (
                         <section
                           key={dp.seq}
-                          className="rounded-[var(--radius-lg)] border border-[var(--green-border)] bg-[var(--green-bg)] p-4"
+                          className="group rounded-[var(--radius-lg)] border border-[var(--green-border)] bg-[var(--green-bg)] p-4"
                         >
                           <div className="mb-2 flex flex-wrap items-center gap-2">
                             <Badge tone="green">
@@ -510,59 +671,32 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                               by {resolveActor(dp.from_run)}
                               {dp.ref ? ` · ${dp.ref}` : ""} · #{dp.seq}
                             </span>
+                            <div className="ml-auto">
+                              <CopyButton
+                                text={dp.body}
+                                showLabel
+                                label="复制结论"
+                              />
+                            </div>
                           </div>
-                          <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--foreground)]">
-                            {dp.body}
-                          </div>
+                          <MarkdownView content={dp.body} />
                         </section>
                       ))}
 
                     {isLast &&
                       !isTerminalStatus(curRun.status) &&
                       curRun.status !== "idle" && (
-                        <section className="rounded-[var(--radius-lg)] border border-[var(--blue-border)] bg-[var(--surface)] p-3">
-                        <div className="mb-2 flex items-center justify-between text-[11.5px]">
-                          <span className="flex items-center gap-2 font-medium text-[var(--blue)]">
-                            <StatusDot status="running" />
-                            实时执行流 ({statusLabel(curRun.status)})
-                          </span>
-                          <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)]">
-                            1.5s 自动刷新
-                          </span>
-                        </div>
-                        <pre
-                          ref={livePreRef}
-                          className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-[11.5px] leading-relaxed text-[var(--code-fg)]"
-                        >
-                          {liveLog || "智能体正在初始化沙盒与上下文..."}
-                        </pre>
-                      </section>
-                    )}
+                        <LiveStreamCard run={curRun} />
+                      )}
 
                     {(t.output || t.error) && (
-                      <div className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5">
-                        {t.output && (
-                          <div className="whitespace-pre-wrap break-words text-[13px] leading-[1.68] text-[var(--foreground)]">
-                            {t.output}
-                          </div>
-                        )}
-                        {t.error && (
-                          <div className="mt-2.5 whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-[var(--red-border)] bg-[var(--red-bg)] px-3 py-2 font-mono text-[12px] text-[var(--red)]">
-                            {t.error}
-                          </div>
-                        )}
-                        {(t.duration_ms || turnToks || t.cost_usd) && (
-                          <div className="mt-2.5 flex items-center gap-2 border-t border-[var(--border)] pt-2 font-mono text-[11px] text-[var(--subtle-foreground)] tabular">
-                            {t.duration_ms ? (
-                              <span>{fmtDur(t.duration_ms)}</span>
-                            ) : null}
-                            {turnToks ? <span>· {fmtTok(turnToks)}</span> : null}
-                            {t.cost_usd ? (
-                              <span>· ${t.cost_usd.toFixed(2)}</span>
-                            ) : null}
-                          </div>
-                        )}
-                      </div>
+                      <TurnOutputCard
+                        output={t.output}
+                        error={t.error}
+                        durationMs={t.duration_ms}
+                        tokens={turnToks}
+                        costUsd={t.cost_usd}
+                      />
                     )}
                   </React.Fragment>
                 );
@@ -579,12 +713,79 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
               {isManagedWorktree(curRun) && (
                 <WorktreeDiffCard run={curRun} onRefresh={onRefresh} />
               )}
-            </>
+            </motion.div>
           )}
         </div>
       </div>
 
-      <ComposerBar curRun={curRun} curProj={curProj} onRefresh={onRefresh} />
+      {/* Floating Scroll-to-Bottom Pill */}
+      <AnimatePresence>
+        {showJumpBottom && (
+          <motion.button
+            type="button"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 8 }}
+            transition={{ duration: 0.14 }}
+            onClick={scrollToBottom}
+            className="absolute right-7 bottom-[118px] z-20 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-3 text-[11.5px] font-medium text-[var(--foreground)] shadow-[0_8px_24px_rgba(0,0,0,0.4)] transition-colors hover:bg-[var(--surface-hover)]"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            回到底部
+          </motion.button>
+        )}
+      </AnimatePresence>
+
+      <ComposerBar
+        curRun={curRun}
+        curProj={curProj}
+        draftSeed={draftSeed}
+        onDraftConsumed={() => setDraftSeed("")}
+        onRefresh={onRefresh}
+      />
+
+      {/* Direct Human -> Peer Mailbox Modal */}
+      <DialogFrame
+        open={mailTarget !== null}
+        title={`直发邮件给 ${mailTarget?.label || mailTarget?.id || ""}`}
+        eyebrow="direct peer mailbox"
+        onClose={() => setMailTarget(null)}
+        busy={mailSending}
+        footer={
+          <>
+            <Button
+              variant="ghost"
+              onClick={() => setMailTarget(null)}
+              disabled={mailSending}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              onClick={handleSendDirectPeerMail}
+              disabled={mailSending || !mailBody.trim()}
+            >
+              <Send className="h-3.5 w-3.5" />
+              发送并唤醒
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={handleSendDirectPeerMail} className="space-y-3">
+          <p className="text-[12px] text-[var(--muted-foreground)]">
+            直接向该队友邮箱投递人工线索或追问（若其处于 <code>idle</code>{" "}
+            态，宿主将在下一拍自动热唤醒它继续协作）。
+          </p>
+          <Textarea
+            rows={4}
+            value={mailBody}
+            onChange={(e) => setMailBody(e.target.value)}
+            placeholder="例如：请重点核实 store/team.go:371 的事务边界，并直接同步给 sibling..."
+            className="w-full"
+            autoFocus
+          />
+        </form>
+      </DialogFrame>
     </main>
   );
 }

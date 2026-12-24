@@ -108,6 +108,7 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 			if run.Depth == 0 {
 				_, _ = d.store.CloseTeam(ctx, run.ID, false)
 			}
+			d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, lease)
 			d.broker.Publish(Event{
 				Type:      "run.done",
 				ProjectID: proj.ID,
@@ -174,12 +175,37 @@ func (d *Daemon) cleanupFailedRun(ctx context.Context, run store.Run) {
 
 func (d *Daemon) markDone(ctx context.Context, projectID, runID string, lease *sandbox.Lease, resp runner.Response) {
 	_ = d.store.UpdateRunMetrics(ctx, runID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, 0, 0, resp.Duration.Milliseconds())
+	d.cleanupEmptyWorktreeIfUnused(ctx, runID, lease)
 	d.broker.Publish(Event{
 		Type:      "run.done",
 		ProjectID: projectID,
 		RefID:     runID,
 		Message:   fmt.Sprintf("Completed %s in %s", runID, resp.Duration.Round(time.Millisecond)),
 	})
+}
+
+// cleanupEmptyWorktreeIfUnused automatically removes a managed worktree & temporary branch
+// when a completed run made zero commits and zero file changes (e.g. pure Q&A / research),
+// provided no other non-terminal peer is still referencing that worktree directory.
+func (d *Daemon) cleanupEmptyWorktreeIfUnused(ctx context.Context, runID string, lease *sandbox.Lease) {
+	if lease == nil || !lease.ManagedWT || lease.WorkDir == "" || lease.RepoRoot == "" {
+		return
+	}
+	rootID := d.store.ResolveRootRunID(ctx, runID)
+	if peers, err := d.store.ListTeamPeers(ctx, rootID); err == nil {
+		for _, p := range peers {
+			if p.ID != runID && !p.Status.IsTerminal() && p.WorktreePath == lease.WorkDir {
+				return
+			}
+		}
+	}
+	rep, err := sandbox.InspectDiff(ctx, lease.RepoRoot, lease.WorkDir, lease.BranchName, true)
+	if err != nil || !rep.Exists || rep.HasChanges {
+		return
+	}
+	if err := sandbox.CleanWorktree(ctx, d.store.HomeDir(), lease.RepoRoot, lease.WorkDir, lease.BranchName, false); err == nil {
+		_ = d.store.ClearRunWorktree(ctx, runID)
+	}
 }
 
 func (d *Daemon) markIdle(ctx context.Context, projectID, runID string, lease *sandbox.Lease, resp runner.Response) {

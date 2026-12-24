@@ -596,3 +596,47 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 		t.Fatalf("expected manual mode to leave approval pending, got %+v", gotMan)
 	}
 }
+
+func TestEmptyWorktreeAutoCleanedOnNoOpRun(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := initGitRepo(t)
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "noopwt",
+		Path:        repo,
+		SandboxMode: store.SandboxWorktree,
+		MaxParallel: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var seenWT string
+	r := &fakeRunner{fn: func(ctx context.Context, req runner.Request) (runner.Response, error) {
+		seenWT = req.WorkDir
+		return runner.Response{Output: "pure research answer without modifying files"}, nil
+	}}
+	d := New(st, r, Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+
+	run, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeSolo, Goal: "What is the news today?"})
+	d.Tick(ctx)
+	d.WaitIdle()
+
+	got, _ := st.GetRun(ctx, run.ID)
+	if got.Status != store.RunDone {
+		t.Fatalf("expected done, got %s", got.Status)
+	}
+	if got.WorktreePath != "" {
+		t.Fatalf("expected zero-change worktree cleared from run, still got %q", got.WorktreePath)
+	}
+	if seenWT != "" {
+		if _, err := os.Stat(seenWT); !os.IsNotExist(err) {
+			t.Fatalf("expected empty worktree directory %q auto-removed", seenWT)
+		}
+	}
+}

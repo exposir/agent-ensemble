@@ -1,27 +1,35 @@
-import React, { useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, LoaderCircle, Sparkles } from "lucide-react";
+import {
+  ArrowUp,
+  Bot,
+  Cpu,
+  FolderGit2,
+  GitBranch,
+  LoaderCircle,
+  Sparkles,
+  Users,
+} from "lucide-react";
 
 import { api } from "../lib/api";
 import { cn } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Project, Run, RunMode, SandboxMode } from "../types";
-import {
-  Button,
-  Input,
-  MicroLabel,
-  Select,
-  Textarea,
-} from "./ui/primitives";
+import { NovaSelect } from "./ui/NovaSelect";
+import { Button, Input, MicroLabel } from "./ui/primitives";
 
 export function ComposerBar({
   curRun,
   curProj,
+  draftSeed,
+  onDraftConsumed,
   onRefresh,
 }: {
   curRun: Run | null;
   curProj: Project | null;
+  draftSeed?: string;
+  onDraftConsumed?: () => void;
   onRefresh: () => void;
 }) {
   const projects = useEnsembleStore((s) => s.overview.projects);
@@ -45,8 +53,75 @@ export function ComposerBar({
 
   const [promptText, setPromptText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isSteer = Boolean(curRun && composerMode === "steer");
+
+  // Accept one-click starter prompt from empty state
+  useEffect(() => {
+    if (!draftSeed) return;
+    setPromptText(draftSeed);
+    onDraftConsumed?.();
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, [draftSeed, onDraftConsumed]);
+
+  // Smooth auto-resize textarea up to 220px
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(220, Math.max(48, el.scrollHeight))}px`;
+  }, [promptText]);
+
+  const projectOptions = useMemo(
+    () =>
+      projects.map((p) => ({
+        value: p.id,
+        label: p.name,
+        sub: p.path,
+      })),
+    [projects],
+  );
+
+  const modeOptions = useMemo(
+    () => [
+      { value: "team", label: "平级团队", sub: "共享任务池 + 点对点直连" },
+      { value: "solo", label: "Solo 单兵", sub: "单会话独立完成" },
+    ],
+    [],
+  );
+
+  const agentOptions = useMemo(
+    () => [
+      { value: "", label: "Peer · claude", sub: "默认经 magpie" },
+      { value: "claude", label: "Peer · claude" },
+      { value: "codex", label: "Peer · codex" },
+      { value: "pi", label: "Peer · pi" },
+      { value: "opencode", label: "Peer · opencode" },
+      { value: "qoder", label: "Peer · qoder" },
+      { value: "dst", label: "Peer · dst" },
+    ],
+    [],
+  );
+
+  const modelOptions = useMemo(
+    () => [
+      { value: "group/deepseek1214", label: "DeepSeek 1214", sub: "默认高性价比" },
+      { value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { value: "gpt-5.4", label: "GPT-5.4" },
+      { value: "", label: "CLI 默认模型" },
+    ],
+    [],
+  );
+
+  const sandboxOptions = useMemo(
+    () => [
+      { value: "", label: "隔离分支", sub: "git worktree (默认)" },
+      { value: "readonly", label: "只读调研", sub: "readonly 无写入" },
+      { value: "orbstack", label: "容器沙盒", sub: "OrbStack 无网隔离" },
+    ],
+    [],
+  );
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -80,7 +155,7 @@ export function ComposerBar({
         selectRun(created.id);
         pushToast(
           runMode === "team"
-            ? "已派发多智能体 Team 讨论决策任务"
+            ? "已派发平级多智能体团队任务"
             : "已派发单兵任务",
           "green",
         );
@@ -97,10 +172,11 @@ export function ComposerBar({
     <div className="shrink-0 border-t border-[var(--border)] bg-[var(--background)] px-5 py-3">
       <form
         onSubmit={handleSubmit}
-        className="mx-auto max-w-[820px] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-2.5 transition-colors focus-within:border-[var(--subtle-foreground)]"
+        className="mx-auto max-w-[820px] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.16)] transition-all focus-within:border-[var(--subtle-foreground)]"
       >
-        <Textarea
-          rows={2}
+        <textarea
+          ref={textareaRef}
+          rows={1}
           value={promptText}
           onChange={(e) => setPromptText(e.target.value)}
           onKeyDown={(e) => {
@@ -116,9 +192,9 @@ export function ComposerBar({
           placeholder={
             isSteer && curRun
               ? `向当前会话 (${curRun.label || curRun.id}) 追加纠偏或补充要求（保留原隔离分支与热上下文）...`
-              : "输入议题或工程目标，智能体团队将自动在隔离分支展开多轮辩论、验证并形成决策 (Enter 发送，Shift+Enter 换行)..."
+              : "输入工程目标或待验证议题，按 Enter 发送、Shift+Enter 换行，⌘K 打开全局命令面板..."
           }
-          className="max-h-40 min-h-[52px] w-full resize-none border-none bg-transparent px-1.5 py-1 text-[13px] focus:border-none focus-visible:outline-none"
+          className="max-h-[220px] min-h-[48px] w-full resize-none border-none bg-transparent px-1.5 py-1 text-[13px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
         />
 
         <AnimatePresence initial={false}>
@@ -127,6 +203,7 @@ export function ComposerBar({
               initial={{ height: 0, opacity: 0 }}
               animate={{ height: "auto", opacity: 1 }}
               exit={{ height: 0, opacity: 0 }}
+              transition={{ duration: 0.14 }}
               className="overflow-hidden"
             >
               <div className="mt-1.5 flex items-center gap-2 border-t border-[var(--border)] pt-2">
@@ -175,65 +252,41 @@ export function ComposerBar({
 
             {!isSteer && (
               <>
-                <Select
+                <NovaSelect
                   value={curProj?.id || ""}
-                  onChange={(e) => selectProject(e.target.value)}
+                  options={projectOptions}
+                  onChange={(id) => selectProject(id)}
+                  icon={<FolderGit2 className="h-3 w-3" />}
                   title="目标工作区"
-                >
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </Select>
-
-                <Select
+                />
+                <NovaSelect
                   value={runMode}
-                  onChange={(e) => setRunMode(e.target.value as RunMode)}
+                  options={modeOptions}
+                  onChange={(v) => setRunMode(v as RunMode)}
+                  icon={<Users className="h-3 w-3" />}
                   title="协作模式"
-                >
-                  <option value="team">Team 讨论决策</option>
-                  <option value="solo">Solo 单兵执行</option>
-                </Select>
-
-                <Select
+                />
+                <NovaSelect
                   value={agentCli}
-                  onChange={(e) => setAgentCli(e.target.value)}
+                  options={agentOptions}
+                  onChange={(v) => setAgentCli(v)}
+                  icon={<Bot className="h-3 w-3" />}
                   title="Peer 底层 Agent"
-                >
-                  <option value="">Peer · claude (默认)</option>
-                  <option value="claude">Peer · claude</option>
-                  <option value="codex">Peer · codex</option>
-                  <option value="pi">Peer · pi</option>
-                  <option value="opencode">Peer · opencode</option>
-                  <option value="qoder">Peer · qoder</option>
-                  <option value="dst">Peer · dst</option>
-                </Select>
-
-                <Select
+                />
+                <NovaSelect
                   value={model}
-                  onChange={(e) => setModel(e.target.value)}
+                  options={modelOptions}
+                  onChange={(v) => setModel(v)}
+                  icon={<Cpu className="h-3 w-3" />}
                   title="推理模型"
-                >
-                  <option value="group/deepseek1214">
-                    DeepSeek 1214 (默认)
-                  </option>
-                  <option value="claude-sonnet-4-6">Claude Sonnet 4.6</option>
-                  <option value="gpt-5.4">GPT-5.4</option>
-                  <option value="">CLI 默认模型</option>
-                </Select>
-
-                <Select
+                />
+                <NovaSelect
                   value={sandboxMode}
-                  onChange={(e) =>
-                    setSandboxMode(e.target.value as SandboxMode)
-                  }
+                  options={sandboxOptions}
+                  onChange={(v) => setSandboxMode(v as SandboxMode)}
+                  icon={<GitBranch className="h-3 w-3" />}
                   title="沙盒隔离级别"
-                >
-                  <option value="">隔离分支 (worktree)</option>
-                  <option value="readonly">只读讨论 (readonly)</option>
-                  <option value="orbstack">容器沙盒 (orbstack)</option>
-                </Select>
+                />
 
                 <Button
                   variant={verifyOpen ? "secondary" : "ghost"}
@@ -251,7 +304,7 @@ export function ComposerBar({
             type="submit"
             disabled={submitting || !promptText.trim()}
             title={isSteer ? "发送纠偏指令" : "启动自治任务"}
-            className="grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35"
+            className="grid h-7 w-7 shrink-0 cursor-pointer place-items-center rounded-full bg-[var(--primary)] text-[var(--primary-foreground)] transition-all hover:opacity-90 active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-35"
           >
             {submitting ? (
               <LoaderCircle className="h-3.5 w-3.5 animate-spin" />

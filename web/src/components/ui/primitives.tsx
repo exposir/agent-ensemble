@@ -103,7 +103,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         ref={ref}
         type={type}
         className={cn(
-          "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-md)] border font-medium whitespace-nowrap transition-colors disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-40",
+          "inline-flex shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-md)] border font-medium whitespace-nowrap transition-all active:scale-[0.98] disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-40",
           variantClasses[variant],
           sizeClasses[size],
           className,
@@ -230,7 +230,7 @@ export function StatusDot({
 }) {
   const color =
     status === "running" || status === "claimed" || status === "verifying"
-      ? "bg-[var(--blue)] shadow-[0_0_0_3px_var(--blue-bg)]"
+      ? "bg-[var(--blue)] nova-dot-pulse"
       : status === "idle"
         ? "bg-[var(--purple)] shadow-[0_0_0_3px_var(--purple-bg)]"
         : status === "waiting_approval"
