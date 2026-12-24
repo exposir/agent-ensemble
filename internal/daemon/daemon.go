@@ -79,6 +79,9 @@ type Daemon struct {
 	sem    chan struct{}
 	wg     sync.WaitGroup
 	logger *log.Logger
+
+	mu     sync.Mutex
+	active map[string]context.CancelFunc
 }
 
 func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daemon {
@@ -98,10 +101,68 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 		cfg:    cfg,
 		sem:    make(chan struct{}, cfg.MaxGlobal),
 		logger: logger,
+		active: make(map[string]context.CancelFunc),
 	}
 }
 
 func (d *Daemon) Broker() *Broker { return d.broker }
+
+// CancelRun marks a run cancelled in SQLite and immediately cancels its live worker context if running.
+func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
+	r, err := d.store.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if !r.Status.IsTerminal() {
+		if err := d.store.UpdateRunStatus(ctx, runID, store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	cancelFn := d.active[runID]
+	d.mu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+	d.broker.Publish(Event{
+		Type:      "run.cancelled",
+		ProjectID: r.ProjectID,
+		RefID:     runID,
+		Message:   "Cancelled " + runID,
+	})
+	return nil
+}
+
+func (d *Daemon) registerActive(runID string, cancel context.CancelFunc) {
+	d.mu.Lock()
+	d.active[runID] = cancel
+	d.mu.Unlock()
+}
+
+func (d *Daemon) unregisterActive(runID string) {
+	d.mu.Lock()
+	delete(d.active, runID)
+	d.mu.Unlock()
+}
+
+func (d *Daemon) syncExternalCancels(ctx context.Context) {
+	d.mu.Lock()
+	if len(d.active) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	entries := make(map[string]context.CancelFunc, len(d.active))
+	for id, fn := range d.active {
+		entries[id] = fn
+	}
+	d.mu.Unlock()
+
+	for id, fn := range entries {
+		if r, err := d.store.GetRun(ctx, id); err == nil && r.Status == store.RunCancelled {
+			fn()
+		}
+	}
+}
 
 func (d *Daemon) Run(ctx context.Context) error {
 	d.logger.Printf("[ensemble-daemon] started (runner=%s, max_global=%d, poll=%s)", d.runner.Name(), d.cfg.MaxGlobal, d.cfg.PollInterval)
@@ -124,6 +185,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 }
 
 func (d *Daemon) Tick(ctx context.Context) {
+	d.syncExternalCancels(ctx)
 	d.processDueSchedules(ctx)
 	d.dispatchPendingRuns(ctx)
 }
@@ -237,6 +299,18 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		return
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	d.registerActive(run.ID, cancelRun)
+	defer func() {
+		d.unregisterActive(run.ID)
+		cancelRun()
+	}()
+
+	// Refresh run from DB in case it was cancelled just before launch.
+	if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status == store.RunCancelled {
+		return
+	}
+
 	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunRunning, lease.WorkDir, lease.BranchName, "", "", 0, 0)
 	d.broker.Publish(Event{
 		Type:      "run.running",
@@ -246,7 +320,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	})
 
 	meter, _ := d.store.GetMeter(ctx, proj.ID, run.ID)
-	resp, runErr := d.runner.Run(ctx, runner.Request{
+	resp, runErr := d.runner.Run(runCtx, runner.Request{
 		HomeDir: d.store.HomeDir(),
 		Project: proj,
 		Run:     run,
@@ -254,6 +328,13 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		Meter:   meter,
 	})
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
+
+	if runCtx.Err() != nil {
+		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status == store.RunCancelled {
+			_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunCancelled, lease.WorkDir, lease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+			return
+		}
+	}
 
 	if runErr != nil {
 		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
@@ -263,7 +344,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 
 	// Hard outer wall 3: out-of-band protected-path check + optional deterministic verify_cmd.
 	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunVerifying, lease.WorkDir, lease.BranchName, resp.Output, "", resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
-	vres := verifier.Run(ctx, lease, policy, run.VerifyCmd)
+	vres := verifier.Run(runCtx, lease, policy, run.VerifyCmd)
 	if !vres.Passed {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
 		if len(vres.ProtectedViolation) > 0 {

@@ -18,6 +18,7 @@ import (
 	"github.com/exposir/agent-ensemble/internal/guard"
 	"github.com/exposir/agent-ensemble/internal/runner"
 	"github.com/exposir/agent-ensemble/internal/sandbox"
+	"github.com/exposir/agent-ensemble/internal/service"
 	"github.com/exposir/agent-ensemble/internal/store"
 	"github.com/exposir/agent-ensemble/internal/web"
 )
@@ -65,6 +66,16 @@ func runMain(args []string) {
 		cmdWait(ctx, st, rest)
 	case "runs", "run":
 		cmdRuns(ctx, st, rest)
+	case "logs", "log":
+		cmdLogs(ctx, st, rest)
+	case "diff":
+		cmdDiff(ctx, st, rest)
+	case "land":
+		cmdLand(ctx, st, rest)
+	case "clean":
+		cmdClean(ctx, st, rest)
+	case "gc":
+		cmdGC(ctx, st, rest)
 	case "meter":
 		cmdMeter(ctx, st, rest)
 	case "post":
@@ -81,6 +92,8 @@ func runMain(args []string) {
 		cmdState(ctx, st, rest)
 	case "schedule":
 		cmdSchedule(ctx, st, rest)
+	case "service":
+		cmdService(st, rest)
 	case "daemon":
 		cmdDaemon(st, rest)
 	case "status":
@@ -105,13 +118,19 @@ Workspace & Host:
   project add --name N --path DIR [flags]     Register/update workspace & outer boundaries
   project list                                List registered workspaces
   daemon [--addr 127.0.0.1:7337] [flags]      Start thin host loop + embedded Web UI
+  service <install|uninstall|status|plist>    Manage macOS launchd background daemon
   status [--json]                             Show global overview
 
 Live Runtime Levers (usable by both humans and live agents in shell):
   goal|spawn [--project P] [--wait] "<goal>"  Queue a run (enforces max_depth & budget; --wait blocks and prints output)
-  steer <run_id> [--wait] "<follow-up>"       Continue an existing run in its same worktree & warm peer session (priority 90)
+  steer <run_id> [--wait] "<follow-up>"       Continue a finished run in its same worktree & warm session (priority 90)
   wait [--timeout 30m] <run_id...>            Wait for parallel runs to reach terminal state
-  runs [list|show|cancel] ...                 Inspect or cancel runs
+  runs [list|show|cancel] ...                 Inspect or cancel runs (kills active subprocess on next tick/API call)
+  logs <run_id> [-f]                          Read or follow live stdout/stderr & peer stream of a run
+  diff <run_id> [--stat] [--json]             Inspect committed + uncommitted + untracked changes in run worktree
+  land <run_id> [--message M] [--keep]        Commit & merge run worktree cleanly into target repo (cleans worktree by default)
+  clean <run_id> [--force]                    Remove a finished run's managed worktree
+  gc [--project P] [--force]                  Garbage-collect clean/merged terminal worktrees
   meter [--project P] [--run R] [--json]      Print objective one-line resource meter
   post [--project P] [--tag T] "<body...>"    Publish finding/note to shared blackboard
   board [--project P] [--grep Q] [--tail N]   Pull posts from shared blackboard on demand
@@ -424,11 +443,19 @@ func cmdRuns(ctx context.Context, st *store.Store, args []string) {
 			fatal("%v", err)
 		}
 		for _, r := range list {
-			goalLine := strings.ReplaceAll(r.Goal, "\n", " ")
-			if len(goalLine) > 72 {
-				goalLine = goalLine[:72] + "..."
+			basePrompt := r.Goal
+			if len(r.Turns) > 0 && r.Turns[0].Prompt != "" {
+				basePrompt = r.Turns[0].Prompt
 			}
-			fmt.Printf("%-13s %-16s d=%d %-14s %s\n", r.ID, r.Status, r.Depth, r.Label, goalLine)
+			goalLine := strings.ReplaceAll(basePrompt, "\n", " ")
+			if len(goalLine) > 68 {
+				goalLine = goalLine[:68] + "..."
+			}
+			turnBadge := ""
+			if len(r.Turns) > 1 {
+				turnBadge = fmt.Sprintf(" [%dt]", len(r.Turns))
+			}
+			fmt.Printf("%-13s %-16s d=%d %-14s %s%s\n", r.ID, r.Status, r.Depth, r.Label, goalLine, turnBadge)
 		}
 	case "show":
 		if len(rest) < 1 {
@@ -450,6 +477,248 @@ func cmdRuns(ctx context.Context, st *store.Store, args []string) {
 		fmt.Printf("Cancelled %s\n", rest[0])
 	default:
 		fatal("unknown runs subcommand: %s", sub)
+	}
+}
+
+func cmdLogs(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("logs", flag.ExitOnError)
+	follow := fs.Bool("f", false, "follow live output until run finishes")
+	maxBytes := fs.Int("bytes", 32768, "max tail bytes")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fatal("usage: ensemble logs [-f] <run_id>")
+	}
+	id := fs.Arg(0)
+
+	lastPrinted := ""
+	for {
+		r, err := st.GetRun(ctx, id)
+		if err != nil {
+			fatal("%v", err)
+		}
+		text := runner.ReadLiveLog(st.HomeDir(), "", r.ID, !r.Status.IsTerminal(), *maxBytes)
+		if text == "" && r.Output != "" {
+			text = r.Output
+		}
+		if text != lastPrinted {
+			if strings.HasPrefix(text, lastPrinted) && lastPrinted != "" {
+				fmt.Print(text[len(lastPrinted):])
+				if !strings.HasSuffix(text, "\n") {
+					fmt.Println()
+				}
+			} else if text != "" {
+				fmt.Println(text)
+			}
+			lastPrinted = text
+		}
+		if !*follow || r.Status.IsTerminal() {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
+func cmdDiff(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("diff", flag.ExitOnError)
+	statOnly := fs.Bool("stat", false, "show diffstat only")
+	asJSON := fs.Bool("json", false, "output JSON report")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fatal("usage: ensemble diff [--stat] [--json] <run_id>")
+	}
+	r, err := st.GetRun(ctx, fs.Arg(0))
+	if err != nil {
+		fatal("%v", err)
+	}
+	var repoRoot string
+	if proj, err := st.GetProject(ctx, r.ProjectID); err == nil {
+		repoRoot = proj.Path
+	}
+	rep, err := sandbox.InspectDiff(ctx, repoRoot, r.WorktreePath, r.BranchName, *statOnly)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	if !rep.Exists {
+		fmt.Printf("Run %s has no active worktree on disk.\n", r.ID)
+		return
+	}
+	if !rep.HasChanges {
+		fmt.Printf("Worktree %s (%s) is clean (0 changes vs %s).\n", rep.WorkDir, rep.BranchName, rep.BaseRef)
+		return
+	}
+	fmt.Printf("# Worktree: %s (branch=%s, commits_ahead=%d, uncommitted=%d)\n", rep.WorkDir, rep.BranchName, rep.CommitsAhead, rep.Uncommitted)
+	if rep.Stat != "" {
+		fmt.Println(rep.Stat)
+	}
+	if !*statOnly && rep.Patch != "" {
+		fmt.Println()
+		fmt.Println(rep.Patch)
+	}
+}
+
+func cmdLand(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("land", flag.ExitOnError)
+	msg := fs.String("message", "", "commit message if uncommitted edits exist or merge commit needed")
+	keep := fs.Bool("keep", false, "keep worktree after landing instead of cleaning it up")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fatal("usage: ensemble land [--message M] [--keep] <run_id>")
+	}
+	r, err := st.GetRun(ctx, fs.Arg(0))
+	if err != nil {
+		fatal("%v", err)
+	}
+	if !r.Status.IsTerminal() {
+		fatal("run %s is %s; wait or cancel before landing", r.ID, r.Status)
+	}
+	proj, err := st.GetProject(ctx, r.ProjectID)
+	if err != nil {
+		fatal("%v", err)
+	}
+	commitMsg := strings.TrimSpace(*msg)
+	if commitMsg == "" {
+		title := r.Label
+		if title == "" && len(r.Turns) > 0 {
+			title = r.Turns[0].Prompt
+		}
+		if idx := strings.IndexByte(title, '\n'); idx >= 0 {
+			title = title[:idx]
+		}
+		if len(title) > 64 {
+			title = title[:64]
+		}
+		commitMsg = fmt.Sprintf("feat(%s): %s (%s)", proj.Name, strings.TrimSpace(title), r.ID)
+	}
+	res, err := sandbox.LandWorktree(ctx, st.HomeDir(), proj.Path, r.WorktreePath, r.BranchName, commitMsg, !*keep)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if res.Cleaned {
+		_ = st.ClearRunWorktree(ctx, r.ID)
+	}
+	if res.AlreadyUpToDate {
+		fmt.Printf("Already up to date at %s (cleaned=%v)\n", res.CommitSHA, res.Cleaned)
+		return
+	}
+	fmt.Printf("Landed %s into %s -> %s (ff=%v, cleaned=%v)\n", r.ID, proj.Path, res.CommitSHA, res.FastForward, res.Cleaned)
+}
+
+func cmdClean(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("clean", flag.ExitOnError)
+	force := fs.Bool("force", false, "discard unmerged/uncommitted worktree changes")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		fatal("usage: ensemble clean [--force] <run_id>")
+	}
+	r, err := st.GetRun(ctx, fs.Arg(0))
+	if err != nil {
+		fatal("%v", err)
+	}
+	if !r.Status.IsTerminal() {
+		fatal("run %s is %s; cancel or wait before cleaning", r.ID, r.Status)
+	}
+	var repoRoot string
+	if proj, err := st.GetProject(ctx, r.ProjectID); err == nil {
+		repoRoot = proj.Path
+	}
+	if err := sandbox.CleanWorktree(ctx, st.HomeDir(), repoRoot, r.WorktreePath, r.BranchName, *force); err != nil {
+		fatal("%v", err)
+	}
+	_ = st.ClearRunWorktree(ctx, r.ID)
+	fmt.Printf("Cleaned worktree for %s\n", r.ID)
+}
+
+func cmdGC(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("gc", flag.ExitOnError)
+	projName := fs.String("project", "", "optional project filter")
+	force := fs.Bool("force", false, "remove terminal worktrees even if unmerged")
+	_ = fs.Parse(args)
+
+	var pid string
+	if *projName != "" {
+		p, err := st.GetProject(ctx, *projName)
+		if err != nil {
+			fatal("%v", err)
+		}
+		pid = p.ID
+	}
+	runs, err := st.ListRuns(ctx, pid, "", 500)
+	if err != nil {
+		fatal("%v", err)
+	}
+	cleaned, skipped := 0, 0
+	for _, r := range runs {
+		if !r.Status.IsTerminal() || !sandbox.IsManagedWorktreePath(st.HomeDir(), r.WorktreePath) {
+			continue
+		}
+		var repoRoot string
+		if p, err := st.GetProject(ctx, r.ProjectID); err == nil {
+			repoRoot = p.Path
+		}
+		if err := sandbox.CleanWorktree(ctx, st.HomeDir(), repoRoot, r.WorktreePath, r.BranchName, *force); err != nil {
+			skipped++
+			fmt.Printf("skip  %-13s (%v)\n", r.ID, err)
+			continue
+		}
+		_ = st.ClearRunWorktree(ctx, r.ID)
+		cleaned++
+		fmt.Printf("clean %-13s\n", r.ID)
+	}
+	fmt.Printf("GC complete: cleaned=%d skipped=%d\n", cleaned, skipped)
+}
+
+func cmdService(st *store.Store, args []string) {
+	sub := "status"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	fs := flag.NewFlagSet("service "+sub, flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:7337", "HTTP listen address")
+	runnerName := fs.String("runner", "peer", "worker runner backend")
+	binPath := fs.String("bin", "", "override ensemble binary path")
+	plistPath := fs.String("plist", "", "override LaunchAgent plist path")
+	_ = fs.Parse(rest)
+
+	cfg, err := service.NormalizeConfig(service.Config{
+		BinaryPath: *binPath,
+		HomeDir:    st.HomeDir(),
+		Addr:       *addr,
+		Runner:     *runnerName,
+		PlistPath:  *plistPath,
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+
+	switch sub {
+	case "plist":
+		fmt.Print(service.BuildLaunchdPlist(cfg))
+	case "install":
+		p, err := service.Install(cfg)
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Installed and started launchd service %s\nPlist: %s\nWeb  : http://%s\n", service.ServiceLabel, p, cfg.Addr)
+	case "uninstall":
+		if err := service.Uninstall(cfg.PlistPath); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Uninstalled launchd service %s (%s)\n", service.ServiceLabel, cfg.PlistPath)
+	case "status":
+		info := service.Status(cfg.PlistPath, cfg.Addr)
+		fmt.Printf("Service Label   : %s\n", info.Label)
+		fmt.Printf("Plist           : %s (installed=%v)\n", info.PlistPath, info.PlistInstalled)
+		fmt.Printf("Launchd Loaded  : %v\n", info.LaunchdLoaded)
+		fmt.Printf("HTTP Control UI : http://%s (reachable=%v)\n", info.Addr, info.HTTPReachable)
+	default:
+		fatal("usage: ensemble service <install|uninstall|status|plist>")
 	}
 }
 

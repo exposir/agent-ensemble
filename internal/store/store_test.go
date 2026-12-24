@@ -210,15 +210,54 @@ func TestSteerRunPreservesWorktreeAndBumpsPriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "initial goal", WorktreePath: "/tmp/wt/run_x", BranchName: "ensemble/run_x", Status: RunDone})
+	r, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "initial goal", WorktreePath: "/tmp/wt/run_x", BranchName: "ensemble/run_x", Status: RunRunning})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Steering a non-terminal run must fail cleanly so two workers never race on one worktree.
+	if _, err := st.SteerRun(ctx, r.ID, "premature steer"); err == nil {
+		t.Fatal("expected error steering an active non-terminal run")
+	}
+
+	// Finish turn 1 (simulate Verifying -> Done to confirm duration is not double-counted).
+	if err := st.UpdateRunMetrics(ctx, r.ID, RunVerifying, "/tmp/wt/run_x", "ensemble/run_x", "turn1 output", "", 0.25, 1000, 200, 400); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateRunStatus(ctx, r.ID, RunDone, "/tmp/wt/run_x", "ensemble/run_x", "turn1 output", "", 0, 400); err != nil {
+		t.Fatal(err)
+	}
+
 	steered, err := st.SteerRun(ctx, r.ID, "follow-up fix")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if steered.Status != RunPending || steered.Priority != 90 || steered.Goal != "follow-up fix" || steered.WorktreePath != "/tmp/wt/run_x" {
 		t.Fatalf("unexpected steered run: %+v", steered)
+	}
+	if len(steered.Turns) != 2 || steered.Turns[0].Prompt != "initial goal" || steered.Turns[0].Output != "turn1 output" || steered.Turns[1].Prompt != "follow-up fix" {
+		t.Fatalf("expected 2 preserved turns, got %+v", steered.Turns)
+	}
+
+	// Complete turn 2 and verify cumulative metrics + turn history.
+	if err := st.UpdateRunMetrics(ctx, r.ID, RunDone, "/tmp/wt/run_x", "ensemble/run_x", "turn2 output", "", 0.15, 500, 100, 300); err != nil {
+		t.Fatal(err)
+	}
+	final, err := st.GetRun(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final.DurationMS != 700 || final.InputTokens != 1500 || final.OutputTokens != 300 {
+		t.Fatalf("expected accumulated duration=700ms tokens=1500/300, got dur=%d in=%d out=%d", final.DurationMS, final.InputTokens, final.OutputTokens)
+	}
+	if len(final.Turns) != 2 || final.Turns[0].Output != "turn1 output" || final.Turns[1].Output != "turn2 output" {
+		t.Fatalf("expected both turn outputs intact, got %+v", final.Turns)
+	}
+
+	// Cancellation must not be overwritten by a late worker failure report.
+	rCancel, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "long task", Status: RunCancelled, LastError: "cancelled by human"})
+	_ = st.UpdateRunMetrics(ctx, rCancel.ID, RunFailed, "", "", "partial", "signal: killed", 0.05, 100, 20, 150)
+	gotCancel, _ := st.GetRun(ctx, rCancel.ID)
+	if gotCancel.Status != RunCancelled || gotCancel.LastError != "cancelled by human" {
+		t.Fatalf("expected cancelled status preserved, got status=%s err=%q", gotCancel.Status, gotCancel.LastError)
 	}
 }

@@ -5,14 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/guard"
+	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
@@ -111,6 +116,177 @@ func workerEnv(req Request) []string {
 	})
 }
 
+// bindProcessGroup puts the worker in its own Unix process group and kills the entire
+// tree (-pgid) on context cancellation so grandchild processes never orphan or hold pipes open.
+func bindProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
+}
+
+// ---------------- Live Run Logs & Peer Stream Tail ----------------
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (sw *syncWriter) Write(p []byte) (int, error) {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.w.Write(p)
+}
+
+func LogFilePath(homeDir, runID string) string {
+	return filepath.Join(homeDir, "logs", runID+".log")
+}
+
+func openRunLog(req Request) (io.Writer, func()) {
+	if req.HomeDir == "" || req.Run.ID == "" {
+		return io.Discard, func() {}
+	}
+	dir := filepath.Join(req.HomeDir, "logs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return io.Discard, func() {}
+	}
+	f, err := os.OpenFile(LogFilePath(req.HomeDir, req.Run.ID), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return io.Discard, func() {}
+	}
+	turnNum := len(req.Run.Turns)
+	if turnNum < 1 {
+		turnNum = 1
+	}
+	_, _ = fmt.Fprintf(f, "\n=== Turn #%d [%s] ===\n", turnNum, time.Now().UTC().Format(time.RFC3339))
+	sw := &syncWriter{w: f}
+	return sw, func() { _ = f.Close() }
+}
+
+// ReadLiveLog returns the tail of the run's live log file, augmented with any in-flight
+// streaming tokens/tool calls from ~/.peer/topics/ens-<runID>/raw/ while active.
+func ReadLiveLog(homeDir, peerHome, runID string, isActive bool, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = 24 * 1024
+	}
+	var parts []string
+	if homeDir != "" && runID != "" {
+		if tail := readTailFile(LogFilePath(homeDir, runID), maxBytes); tail != "" {
+			parts = append(parts, tail)
+		}
+	}
+	if isActive {
+		if peerHome == "" {
+			peerHome = resolvePeerHome()
+		}
+		if livePeer := ExtractPeerLiveTail(peerHome, "ens-"+runID, 8000); livePeer != "" {
+			parts = append(parts, "[peer live stream]\n"+livePeer)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+func readTailFile(path string, maxBytes int) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() == 0 {
+		return ""
+	}
+	offset := st.Size() - int64(maxBytes)
+	if offset < 0 {
+		offset = 0
+	}
+	buf := make([]byte, st.Size()-offset)
+	n, _ := f.ReadAt(buf, offset)
+	return strings.TrimSpace(string(buf[:n]))
+}
+
+// ExtractPeerLiveTail extracts readable in-flight text deltas and tool names from the newest
+// raw log in ~/.peer/topics/<topic>/raw/ while a peer turn is running.
+func ExtractPeerLiveTail(peerHome, topic string, maxChars int) string {
+	if peerHome == "" || topic == "" {
+		return ""
+	}
+	rawDir := filepath.Join(peerHome, "topics", topic, "raw")
+	entries, err := os.ReadDir(rawDir)
+	if err != nil {
+		return ""
+	}
+	var logs []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() && strings.HasSuffix(name, ".log") {
+			logs = append(logs, filepath.Join(rawDir, name))
+		}
+	}
+	if len(logs) == 0 {
+		return ""
+	}
+	sort.Strings(logs)
+	latest := logs[len(logs)-1]
+	if _, err := os.Stat(latest + ".answer"); err == nil {
+		// Turn already finalized; main run log has or will immediately have the final answer.
+		return ""
+	}
+	chunk := readTailFile(latest, 128*1024)
+	if chunk == "" {
+		return ""
+	}
+
+	var b strings.Builder
+	for _, line := range strings.Split(chunk, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "{") {
+			b.WriteString(line)
+			b.WriteByte('\n')
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		// 1. pi / stream delta format: assistantMessageEvent.delta
+		if ame, ok := obj["assistantMessageEvent"].(map[string]any); ok {
+			if d, ok := ame["delta"].(string); ok {
+				b.WriteString(d)
+				continue
+			}
+		}
+		// 2. Claude stream-json format: content_block_delta -> delta.text
+		if delta, ok := obj["delta"].(map[string]any); ok {
+			if d, ok := delta["text"].(string); ok {
+				b.WriteString(d)
+				continue
+			}
+		}
+		// 3. Tool call announcements
+		if typ, _ := obj["type"].(string); typ == "tool_execution_start" || typ == "tool_use" {
+			if name, _ := obj["toolName"].(string); name != "" {
+				fmt.Fprintf(&b, "\n[tool: %s]\n", name)
+			} else if name, _ := obj["name"].(string); name != "" {
+				fmt.Fprintf(&b, "\n[tool: %s]\n", name)
+			}
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if maxChars > 0 && len(out) > maxChars {
+		out = "..." + out[len(out)-maxChars:]
+	}
+	return out
+}
+
 // ---------------- PeerRunner (reuses local `peer` CLI & all 6 adapters) ----------------
 
 type PeerRunner struct {
@@ -199,12 +375,16 @@ func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 		prompt = BuildSteerPrompt(req)
 	}
 
+	logW, closeLog := openRunLog(req)
+	defer closeLog()
+
 	cmd := exec.CommandContext(ctx, r.PeerBin, args...)
+	bindProcessGroup(cmd)
 	cmd.Env = workerEnv(req)
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = io.MultiWriter(&stdout, logW)
+	cmd.Stderr = io.MultiWriter(&stderr, logW)
 
 	err := cmd.Run()
 	out := strings.TrimSpace(stdout.String())
@@ -261,6 +441,10 @@ func ParseClaudeJSON(raw string) (text string, costUSD float64, inTok, outTok in
 func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
 	args := []string{"-p", "--output-format", "json"}
+	isSteer := len(req.Run.Turns) > 1
+	if isSteer {
+		args = append(args, "--continue")
+	}
 	model := req.Run.Model
 	if model == "" {
 		model = req.Project.DefaultModel
@@ -268,16 +452,28 @@ func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	if model != "" {
 		args = append(args, "--model", model)
 	}
+	prompt := BuildRuntimeCard(req)
+	if isSteer {
+		prompt = BuildSteerPrompt(req)
+	}
+
+	logW, closeLog := openRunLog(req)
+	defer closeLog()
+
 	cmd := exec.CommandContext(ctx, r.Bin, args...)
+	bindProcessGroup(cmd)
 	cmd.Dir = req.WorkDir
 	cmd.Env = workerEnv(req)
-	cmd.Stdin = strings.NewReader(BuildRuntimeCard(req))
+	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = io.MultiWriter(&stderr, logW)
 
 	err := cmd.Run()
 	text, costUSD, inTok, outTok := ParseClaudeJSON(stdout.String())
+	if text != "" {
+		_, _ = io.WriteString(logW, text+"\n")
+	}
 	resp := Response{
 		Output:       text,
 		CostUSD:      costUSD,
@@ -301,12 +497,25 @@ func (r *ShellRunner) Name() string { return "shell" }
 
 func (r *ShellRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	cmd := exec.CommandContext(ctx, "sh", "-lc", req.Run.Goal)
-	cmd.Dir = req.WorkDir
+	logW, closeLog := openRunLog(req)
+	defer closeLog()
+
+	var cmd *exec.Cmd
+	if effectiveSandbox(req) == store.SandboxOrbStack {
+		if _, err := exec.LookPath("docker"); err != nil {
+			return Response{Duration: time.Since(start)}, fmt.Errorf("orbstack sandbox requires docker/orbstack CLI in PATH: %w", err)
+		}
+		cmd = exec.CommandContext(ctx, "docker", sandbox.BuildOrbStackArgs(req.WorkDir, "", req.Run.Goal)...)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-lc", req.Run.Goal)
+		cmd.Dir = req.WorkDir
+	}
+	bindProcessGroup(cmd)
 	cmd.Env = workerEnv(req)
 	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	mw := io.MultiWriter(&buf, logW)
+	cmd.Stdout = mw
+	cmd.Stderr = mw
 	err := cmd.Run()
 	out := strings.TrimSpace(buf.String())
 	if err != nil {

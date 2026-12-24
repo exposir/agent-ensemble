@@ -1,0 +1,125 @@
+package sandbox
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/exposir/agent-ensemble/internal/store"
+)
+
+func initTestRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	git := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "test@local")
+	git("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, "base.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-m", "init")
+	return dir
+}
+
+func TestWorktreeDiffLandCleanAndConflictSafety(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	repo := initTestRepo(t)
+
+	// Safety invariant: never treat repo root itself as a managed worktree.
+	if IsManagedWorktreePath(homeDir, repo) {
+		t.Fatal("repo root must never be treated as a managed worktree")
+	}
+	if err := CleanWorktree(ctx, homeDir, repo, repo, "", true); err == nil {
+		t.Fatal("expected CleanWorktree to refuse non-managed path")
+	}
+
+	lease, err := Prepare(ctx, homeDir, repo, "run_test1", store.SandboxWorktree)
+	if err != nil {
+		t.Fatalf("prepare worktree: %v", err)
+	}
+	if !IsManagedWorktreePath(homeDir, lease.WorkDir) {
+		t.Fatalf("expected managed worktree path, got %s", lease.WorkDir)
+	}
+
+	// Modify tracked file AND create a brand-new untracked file without committing.
+	if err := os.WriteFile(filepath.Join(lease.WorkDir, "base.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lease.WorkDir, "new_feature.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := InspectDiff(ctx, repo, lease.WorkDir, lease.BranchName, false)
+	if err != nil {
+		t.Fatalf("inspect diff: %v", err)
+	}
+	if !rep.Exists || !rep.HasChanges || rep.Uncommitted != 2 {
+		t.Fatalf("unexpected diff report: %+v", rep)
+	}
+	if !strings.Contains(rep.Patch, "+v2") || !strings.Contains(rep.Patch, "new_feature.go") {
+		t.Fatalf("expected patch to include both tracked and untracked file diffs, got:\n%s", rep.Patch)
+	}
+
+	// Non-forced clean must refuse while changes are unmerged.
+	if err := CleanWorktree(ctx, homeDir, repo, lease.WorkDir, lease.BranchName, false); err == nil {
+		t.Fatal("expected CleanWorktree without force to protect unmerged changes")
+	}
+
+	// Dirty target repo must block LandWorktree cleanly.
+	dirtyPath := filepath.Join(repo, "dirty_local.txt")
+	_ = os.WriteFile(dirtyPath, []byte("wip"), 0o644)
+	if _, err := LandWorktree(ctx, homeDir, repo, lease.WorkDir, lease.BranchName, "land test", true); err == nil {
+		t.Fatal("expected LandWorktree to refuse dirty target repository")
+	}
+	_ = os.Remove(dirtyPath)
+
+	// Clean target repo: LandWorktree auto-commits worktree edits, merges into main, and cleans worktree.
+	res, err := LandWorktree(ctx, homeDir, repo, lease.WorkDir, lease.BranchName, "feat: land run_test1", true)
+	if err != nil {
+		t.Fatalf("land worktree failed: %v", err)
+	}
+	if !res.FastForward || !res.Cleaned || res.CommitSHA == "" {
+		t.Fatalf("unexpected land result: %+v", res)
+	}
+	gotNew, err := os.ReadFile(filepath.Join(repo, "new_feature.go"))
+	if err != nil || string(gotNew) != "package main\n" {
+		t.Fatalf("expected landed file in target repo, err=%v content=%q", err, string(gotNew))
+	}
+	if _, err := os.Stat(lease.WorkDir); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree directory cleaned up after land, err=%v", err)
+	}
+
+	// Verify merge conflict aborts cleanly without leaving target repo in conflicted state.
+	lease2, err := Prepare(ctx, homeDir, repo, "run_conflict", store.SandboxWorktree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(lease2.WorkDir, "base.txt"), []byte("from-worktree\n"), 0o644)
+
+	// Advance main repo with conflicting edit on base.txt.
+	_ = os.WriteFile(filepath.Join(repo, "base.txt"), []byte("from-main\n"), 0o644)
+	if out, err := exec.Command("git", "-C", repo, "commit", "-am", "main conflict").CombinedOutput(); err != nil {
+		t.Fatalf("commit conflict on main: %v %s", err, string(out))
+	}
+
+	if _, err := LandWorktree(ctx, homeDir, repo, lease2.WorkDir, lease2.BranchName, "conflicting land", true); err == nil {
+		t.Fatal("expected merge conflict error")
+	}
+	if status, _ := gitOut(ctx, repo, "status", "--porcelain"); status != "" {
+		t.Fatalf("expected target repo completely clean after aborted conflict merge, got:\n%s", status)
+	}
+	if err := CleanWorktree(ctx, homeDir, repo, lease2.WorkDir, lease2.BranchName, true); err != nil {
+		t.Fatalf("force clean after conflict failed: %v", err)
+	}
+}

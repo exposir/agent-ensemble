@@ -15,8 +15,9 @@ The host enforces sandbox isolation, budget limits, protected-path checks, and h
 ### What the Model Owns
 1. **Single Primary Session by Default**: Starts with a ~200-word runtime description (static instructions first to preserve prompt caching; dynamic meter and goal appended at the end), with no fixed workflow or output format requirements.
 2. **On-Demand Sub-Sessions (`ensemble spawn --wait` / `ensemble wait`)**: When parallel investigation or an independent review is useful, the agent spawns child runs directly from its shell and waits for results. Using `--sandbox readonly` within the same project automatically opens the parent run's worktree so reviewers see uncommitted changes directly.
-3. **Warm Session Steering (`ensemble steer`)**: Send follow-up instructions to an existing run at high priority (`90`) inside the same worktree and persistent `peer` session without cold-starting.
-4. **Plain-Text Shared State & Blackboard**: Project state lives in `~/.ensemble/projects/<name>/STATE.md`, editable directly by humans and agents; cross-project notes live on a pull-based blackboard (`ensemble board` / `ensemble post`). The runtime prompt explicitly marks external content, board posts, and `STATE.md` as untrusted reference data rather than executable instructions. Past session history can be queried on demand via [`agent-memory`](https://github.com/exposir/agent-memory) (`memory search`).
+3. **Warm Session Steering (`ensemble steer`)**: Send follow-up instructions to a finished run at high priority (`90`) inside the same worktree and persistent session without cold-starting. Every prompt/response turn is preserved in `run.turns` alongside cumulative token, cost, and duration metrics.
+4. **Live Output, Diff, Land & Cleanup**: Tail in-flight stdout/stderr and streaming `peer` output via `ensemble logs [-f] <run_id>` (or live in the Web UI), inspect full diffs including untracked files via `ensemble diff <run_id>`, merge completed worktrees cleanly into the main repo via `ensemble land <run_id>`, and prune finished sandboxes via `ensemble clean` / `ensemble gc`.
+5. **Plain-Text Shared State & Blackboard**: Project state lives in `~/.ensemble/projects/<name>/STATE.md`, editable directly by humans and agents; cross-project notes live on a pull-based blackboard (`ensemble board` / `ensemble post`). The runtime prompt explicitly marks external content, board posts, and `STATE.md` as untrusted reference data rather than executable instructions. Past session history can be queried on demand via [`agent-memory`](https://github.com/exposir/agent-memory) (`memory search`).
 
 ## Build & Install
 
@@ -35,14 +36,19 @@ ensemble init
 # 2. Register a project workspace and its limits
 ensemble project add --name myapp --path /path/to/myapp --sandbox worktree --max-parallel 4 --max-depth 2 --max-budget 20
 
-# 3. Start the host daemon and embedded Web UI (zero LLM calls when idle)
+# 3. Start the host daemon and embedded Web UI (or install as a macOS launchd service)
 ensemble daemon --addr 127.0.0.1:7337 --runner peer
+# optional always-on background service on macOS:
+# ensemble service install --addr 127.0.0.1:7337 --runner peer
 
 # 4. Dispatch a goal (or submit from http://127.0.0.1:7337)
 ensemble goal --project myapp --verify "go test -race ./..." "Implement token-bucket rate limiter and spawn a readonly review"
 
-# 5. Send follow-up instructions in the same worktree and warm session
+# 5. Follow live logs, steer in the same worktree, inspect diff, and land into the main repo
+ensemble logs -f run_xxxxxxxx
 ensemble steer run_xxxxxxxx --wait "Add negative-input and concurrency stress tests"
+ensemble diff run_xxxxxxxx
+ensemble land run_xxxxxxxx   # commits worktree changes, merges into myapp, and cleans up sandbox
 
 # 6. CLI commands available to agents inside their shell:
 ensemble meter
@@ -62,11 +68,12 @@ ensemble schedule add --project myapp --name "Daily Health Check" --every 24h --
 
 ## Layout
 
-- `cmd/ensemble` — CLI entrypoint (`goal/spawn`, `steer`, `wait`, `meter`, `board/post`, `approve/decide`, `state`, `schedule`, `daemon`)
-- `internal/store` — Pure-Go SQLite WAL store (5 tables: `projects`, `runs`, `posts`, `approvals`, `schedules`) and `STATE.md` bootstrap
+- `cmd/ensemble` — CLI entrypoint (`goal/spawn`, `steer`, `wait`, `runs`, `logs`, `diff`, `land`, `clean`, `gc`, `meter`, `board/post`, `approve/decide`, `state`, `schedule`, `service`, `daemon`)
+- `internal/store` — Pure-Go SQLite WAL store (5 tables: `projects`, `runs` with multi-turn `turns`, `posts`, `approvals`, `schedules`) and `STATE.md` bootstrap
 - `internal/guard` — Out-of-band guards (`max_depth`, `max_budget`, `ProtectedPaths`, `FilterWorkerEnv`)
-- `internal/sandbox` — L1 Git worktree, L2 OrbStack container args, and `ExecuteApprovedOnHost`
+- `internal/sandbox` — L1 Git worktree lifecycle (`Prepare`, `InspectDiff`, `LandWorktree`, `CleanWorktree`), L2 OrbStack container args, and `ExecuteApprovedOnHost`
 - `internal/verifier` — Protected-path diff check and optional `verify_cmd` runner
-- `internal/runner` — Cache-stable runtime prompt, meter formatter, real usage/cost tracking, and `peer` / `claude` / `shell` runners
-- `internal/daemon` — Event-driven scheduling loop and SSE broker
-- `internal/web` — Embedded single-page Web UI and JSON/SSE API
+- `internal/runner` — Cache-stable runtime prompt, live log streaming & `peer` delta tailing, real usage/cost tracking, and `peer` / `claude` / `shell` runners
+- `internal/daemon` — Event-driven scheduling loop, live subprocess cancellation, and SSE broker
+- `internal/service` — macOS `launchd` user service plist generator and manager
+- `internal/web` — Embedded 3-pane Web workspace (live output stream, inline diff & land, multi-turn chat, approval gateway, `STATE.md` editor) and JSON/SSE API

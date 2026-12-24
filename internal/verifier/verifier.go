@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/guard"
@@ -51,6 +52,15 @@ func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyC
 		cmd = exec.CommandContext(vctx, "sh", "-lc", verifyCmd)
 		cmd.Dir = lease.WorkDir
 	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

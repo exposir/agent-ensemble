@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,4 +149,296 @@ func isGitRepo(ctx context.Context, dir string) bool {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--is-inside-work-tree")
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// IsManagedWorktreePath ensures cleanup/land operations strictly touch directories inside
+// <homeDir>/worktrees/<runID> and can NEVER delete or mutate a project's root repository.
+func IsManagedWorktreePath(homeDir, workDir string) bool {
+	if homeDir == "" || workDir == "" {
+		return false
+	}
+	rootAbs, err1 := filepath.Abs(filepath.Join(homeDir, "worktrees"))
+	wtAbs, err2 := filepath.Abs(workDir)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	prefix := rootAbs + string(filepath.Separator)
+	return strings.HasPrefix(wtAbs, prefix) && wtAbs != rootAbs
+}
+
+type DiffReport struct {
+	WorkDir      string   `json:"work_dir"`
+	BranchName   string   `json:"branch_name,omitempty"`
+	BaseRef      string   `json:"base_ref,omitempty"`
+	CommitsAhead int      `json:"commits_ahead"`
+	Uncommitted  int      `json:"uncommitted"`
+	ChangedFiles []string `json:"changed_files"`
+	Stat         string   `json:"stat"`
+	Patch        string   `json:"patch,omitempty"`
+	HasChanges   bool     `json:"has_changes"`
+	Exists       bool     `json:"exists"`
+}
+
+type LandResult struct {
+	CommitSHA       string `json:"commit_sha"`
+	FastForward     bool   `json:"fast_forward"`
+	AlreadyUpToDate bool   `json:"already_up_to_date"`
+	Cleaned         bool   `json:"cleaned"`
+}
+
+func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	var out, stderr bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// InspectDiff inspects both committed branch changes (relative to merge-base with repoRoot HEAD)
+// and uncommitted/untracked files inside workDir.
+func InspectDiff(ctx context.Context, repoRoot, workDir, branchName string, statOnly bool) (DiffReport, error) {
+	rep := DiffReport{
+		WorkDir:    workDir,
+		BranchName: branchName,
+	}
+	if workDir == "" {
+		return rep, nil
+	}
+	if st, err := os.Stat(workDir); err != nil || !st.IsDir() {
+		return rep, nil
+	}
+	rep.Exists = true
+	if !isGitRepo(ctx, workDir) {
+		return rep, nil
+	}
+
+	baseRef := "HEAD"
+	if repoRoot != "" && isGitRepo(ctx, repoRoot) {
+		if repoSHA, err := gitOut(ctx, repoRoot, "rev-parse", "HEAD"); err == nil && repoSHA != "" {
+			if mb, err := gitOut(ctx, workDir, "merge-base", "HEAD", repoSHA); err == nil && mb != "" {
+				baseRef = mb
+			}
+		}
+	}
+	rep.BaseRef = baseRef
+
+	if cntStr, err := gitOut(ctx, workDir, "rev-list", "--count", baseRef+"..HEAD"); err == nil {
+		rep.CommitsAhead, _ = strconv.Atoi(cntStr)
+	}
+
+	porcelain, _ := gitOut(ctx, workDir, "status", "--porcelain")
+	if porcelain != "" {
+		for _, line := range strings.Split(porcelain, "\n") {
+			if strings.TrimSpace(line) != "" {
+				rep.Uncommitted++
+			}
+		}
+	}
+
+	seenFiles := map[string]bool{}
+	var changed []string
+	addFile := func(f string) {
+		f = strings.TrimSpace(f)
+		if f != "" && !seenFiles[f] {
+			seenFiles[f] = true
+			changed = append(changed, f)
+		}
+	}
+
+	if names, err := gitOut(ctx, workDir, "diff", "--name-only", baseRef); err == nil && names != "" {
+		for _, f := range strings.Split(names, "\n") {
+			addFile(f)
+		}
+	}
+	untrackedOut, _ := gitOut(ctx, workDir, "ls-files", "--others", "--exclude-standard")
+	var untracked []string
+	if untrackedOut != "" {
+		for _, f := range strings.Split(untrackedOut, "\n") {
+			f = strings.TrimSpace(f)
+			if f != "" {
+				untracked = append(untracked, f)
+				addFile(f)
+			}
+		}
+	}
+	rep.ChangedFiles = changed
+
+	statText, _ := gitOut(ctx, workDir, "diff", "--stat", baseRef)
+	if len(untracked) > 0 {
+		var ub strings.Builder
+		if statText != "" {
+			ub.WriteString(statText)
+			ub.WriteByte('\n')
+		}
+		for _, f := range untracked {
+			fmt.Fprintf(&ub, " %s (untracked new file)\n", f)
+		}
+		statText = strings.TrimSpace(ub.String())
+	}
+	rep.Stat = statText
+	rep.HasChanges = rep.CommitsAhead > 0 || rep.Uncommitted > 0 || len(rep.ChangedFiles) > 0
+
+	if !statOnly && rep.HasChanges {
+		var patchBuf strings.Builder
+		if diffText, err := gitOut(ctx, workDir, "diff", baseRef); err == nil && diffText != "" {
+			patchBuf.WriteString(diffText)
+		}
+		// Include preview of untracked files so newly created files are visible before commit.
+		for i, f := range untracked {
+			if i >= 20 || patchBuf.Len() > 192*1024 {
+				fmt.Fprintf(&patchBuf, "\n... (%d more untracked files omitted)\n", len(untracked)-i)
+				break
+			}
+			full := filepath.Join(workDir, f)
+			b, err := os.ReadFile(full)
+			if err != nil {
+				continue
+			}
+			if bytes.IndexByte(b, 0) >= 0 {
+				fmt.Fprintf(&patchBuf, "\ndiff --git a/%s b/%s\nnew binary file (%d bytes)\n", f, f, len(b))
+				continue
+			}
+			if len(b) > 16*1024 {
+				b = append(b[:16*1024], []byte("\n... (truncated)")...)
+			}
+			if patchBuf.Len() > 0 {
+				patchBuf.WriteByte('\n')
+			}
+			fmt.Fprintf(&patchBuf, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", f, f, f)
+			for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+				patchBuf.WriteByte('+')
+				patchBuf.WriteString(line)
+				patchBuf.WriteByte('\n')
+			}
+		}
+		patchStr := strings.TrimSpace(patchBuf.String())
+		const maxPatch = 256 * 1024
+		if len(patchStr) > maxPatch {
+			patchStr = patchStr[:maxPatch] + "\n... (diff truncated at 256KB)"
+		}
+		rep.Patch = patchStr
+	}
+	return rep, nil
+}
+
+// LandWorktree commits any uncommitted work inside an isolated managed worktree, verifies the
+// target repository has a clean working tree, and merges (fast-forward preferred) into repoRoot.
+// On merge conflict, it aborts cleanly so repoRoot is never left in a dirty state.
+func LandWorktree(ctx context.Context, homeDir, repoRoot, workDir, branchName, commitMsg string, cleanup bool) (LandResult, error) {
+	if !IsManagedWorktreePath(homeDir, workDir) {
+		return LandResult{}, fmt.Errorf("run does not have an isolated managed worktree (%s)", workDir)
+	}
+	if st, err := os.Stat(workDir); err != nil || !st.IsDir() {
+		return LandResult{}, fmt.Errorf("worktree directory no longer exists: %s", workDir)
+	}
+	if !isGitRepo(ctx, repoRoot) {
+		return LandResult{}, fmt.Errorf("target workspace is not a git repository: %s", repoRoot)
+	}
+
+	// Never clobber uncommitted human changes in the target workspace.
+	if dirty, err := gitOut(ctx, repoRoot, "status", "--porcelain"); err != nil {
+		return LandResult{}, err
+	} else if dirty != "" {
+		return LandResult{}, fmt.Errorf("target workspace %s has uncommitted changes; commit or stash them before landing", repoRoot)
+	}
+
+	if strings.TrimSpace(commitMsg) == "" {
+		commitMsg = "feat(ensemble): land changes from " + filepath.Base(workDir)
+	}
+
+	// Auto-commit any uncommitted/untracked edits inside the agent's worktree first.
+	if wtDirty, _ := gitOut(ctx, workDir, "status", "--porcelain"); wtDirty != "" {
+		if _, err := gitOut(ctx, workDir, "add", "-A"); err != nil {
+			return LandResult{}, fmt.Errorf("stage worktree changes: %w", err)
+		}
+		if _, err := gitOut(ctx, workDir, "-c", "user.name=Agent Ensemble", "-c", "user.email=ensemble@local", "commit", "-m", commitMsg); err != nil {
+			return LandResult{}, fmt.Errorf("commit worktree changes: %w", err)
+		}
+	}
+
+	wtSHA, err := gitOut(ctx, workDir, "rev-parse", "HEAD")
+	if err != nil {
+		return LandResult{}, err
+	}
+	repoSHA, err := gitOut(ctx, repoRoot, "rev-parse", "HEAD")
+	if err != nil {
+		return LandResult{}, err
+	}
+
+	// Check if wtSHA is already an ancestor of repoSHA (nothing new to merge).
+	if wtSHA == repoSHA || exec.CommandContext(ctx, "git", "-C", repoRoot, "merge-base", "--is-ancestor", wtSHA, repoSHA).Run() == nil {
+		res := LandResult{CommitSHA: repoSHA, AlreadyUpToDate: true}
+		if cleanup {
+			if err := CleanWorktree(ctx, homeDir, repoRoot, workDir, branchName, true); err == nil {
+				res.Cleaned = true
+			}
+		}
+		return res, nil
+	}
+
+	mergeRef := branchName
+	if mergeRef == "" {
+		mergeRef = wtSHA
+	}
+
+	ffOK := false
+	if _, err := gitOut(ctx, repoRoot, "merge", "--ff-only", mergeRef); err == nil {
+		ffOK = true
+	} else {
+		if _, merr := gitOut(ctx, repoRoot, "-c", "user.name=Agent Ensemble", "-c", "user.email=ensemble@local", "merge", "--no-edit", "-m", commitMsg, mergeRef); merr != nil {
+			_, _ = gitOut(ctx, repoRoot, "merge", "--abort")
+			return LandResult{}, fmt.Errorf("merge conflict landing %s into %s (aborted cleanly): %w", mergeRef, repoRoot, merr)
+		}
+	}
+
+	landedSHA, _ := gitOut(ctx, repoRoot, "rev-parse", "HEAD")
+	res := LandResult{
+		CommitSHA:   landedSHA,
+		FastForward: ffOK,
+	}
+	if cleanup {
+		if err := CleanWorktree(ctx, homeDir, repoRoot, workDir, branchName, true); err == nil {
+			res.Cleaned = true
+		}
+	}
+	return res, nil
+}
+
+// CleanWorktree safely removes a managed worktree (and its local ensemble/<runID> branch).
+// Unless force is true, it refuses to delete a worktree that still has uncommitted or unmerged changes.
+func CleanWorktree(ctx context.Context, homeDir, repoRoot, workDir, branchName string, force bool) error {
+	if !IsManagedWorktreePath(homeDir, workDir) {
+		return fmt.Errorf("refusing to clean non-managed path: %s", workDir)
+	}
+	if st, err := os.Stat(workDir); err == nil && st.IsDir() {
+		if !force {
+			rep, err := InspectDiff(ctx, repoRoot, workDir, branchName, true)
+			if err == nil && (rep.Uncommitted > 0 || rep.CommitsAhead > 0) {
+				return fmt.Errorf("worktree %s still has unmerged changes (%d uncommitted, %d commits ahead); land first or pass --force",
+					filepath.Base(workDir), rep.Uncommitted, rep.CommitsAhead)
+			}
+		}
+		if repoRoot != "" && isGitRepo(ctx, repoRoot) {
+			if _, err := gitOut(ctx, repoRoot, "worktree", "remove", "--force", workDir); err != nil {
+				_ = os.RemoveAll(workDir)
+				_, _ = gitOut(ctx, repoRoot, "worktree", "prune")
+			}
+		} else {
+			_ = os.RemoveAll(workDir)
+		}
+	} else if repoRoot != "" && isGitRepo(ctx, repoRoot) {
+		_, _ = gitOut(ctx, repoRoot, "worktree", "prune")
+	}
+
+	if branchName != "" && strings.HasPrefix(branchName, "ensemble/") && repoRoot != "" && isGitRepo(ctx, repoRoot) {
+		flag := "-d"
+		if force {
+			flag = "-D"
+		}
+		_, _ = gitOut(ctx, repoRoot, "branch", flag, branchName)
+	}
+	return nil
 }

@@ -54,6 +54,22 @@ type Project struct {
 	UpdatedAt      time.Time   `json:"updated_at"`
 }
 
+// RunTurn captures a single prompt/response turn within a Run (initial goal = turn 1,
+// subsequent `ensemble steer` continuations = turn 2..N).
+type RunTurn struct {
+	Seq          int        `json:"seq"`
+	Prompt       string     `json:"prompt"`
+	CreatedBy    string     `json:"created_by"`
+	Output       string     `json:"output,omitempty"`
+	Error        string     `json:"error,omitempty"`
+	CostUSD      float64    `json:"cost_usd,omitempty"`
+	InputTokens  int64      `json:"input_tokens,omitempty"`
+	OutputTokens int64      `json:"output_tokens,omitempty"`
+	DurationMS   int64      `json:"duration_ms,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	FinishedAt   *time.Time `json:"finished_at,omitempty"`
+}
+
 // Run is the single unified execution primitive: top-level human goals, scheduled sweeps,
 // and agent-spawned parallel sub-sessions are all Runs in one flat parent/child hierarchy.
 type Run struct {
@@ -63,6 +79,7 @@ type Run struct {
 	Depth        int         `json:"depth"`
 	Label        string      `json:"label,omitempty"`
 	Goal         string      `json:"goal"`
+	Turns        []RunTurn   `json:"turns,omitempty"`
 	SandboxMode  SandboxMode `json:"sandbox_mode,omitempty"`
 	AgentCLI     string      `json:"agent_cli,omitempty"`
 	Model        string      `json:"model,omitempty"`

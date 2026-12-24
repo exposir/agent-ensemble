@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/daemon"
+	"github.com/exposir/agent-ensemble/internal/runner"
 	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
@@ -171,10 +172,6 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	trimmed := strings.TrimPrefix(r.URL.Path, "/api/runs/")
 	parts := strings.Split(trimmed, "/")
 	if len(parts) != 2 {
@@ -182,6 +179,53 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, action := parts[0], parts[1]
+	ctx := r.Context()
+
+	if r.Method == http.MethodGet {
+		switch action {
+		case "live":
+			run, err := s.store.GetRun(ctx, id)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			logText := runner.ReadLiveLog(s.store.HomeDir(), "", run.ID, !run.Status.IsTerminal(), 32*1024)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id":         run.ID,
+				"status":     run.Status,
+				"log":        logText,
+				"updated_at": run.UpdatedAt,
+			})
+			return
+		case "diff":
+			run, err := s.store.GetRun(ctx, id)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				return
+			}
+			var repoRoot string
+			if proj, err := s.store.GetProject(ctx, run.ProjectID); err == nil {
+				repoRoot = proj.Path
+			}
+			statOnly := r.URL.Query().Get("stat") == "1"
+			rep, err := sandbox.InspectDiff(ctx, repoRoot, run.WorktreePath, run.BranchName, statOnly)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, rep)
+			return
+		default:
+			http.NotFound(w, r)
+			return
+		}
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
 	switch action {
 	case "steer":
 		var req struct {
@@ -191,7 +235,7 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		out, err := s.store.SteerRun(r.Context(), id, req.Message)
+		out, err := s.store.SteerRun(ctx, id, req.Message)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
@@ -199,12 +243,104 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		s.publish("run.created", out.ProjectID, out.ID, "Steered "+out.ID)
 		writeJSON(w, http.StatusOK, out)
 	case "cancel":
-		if err := s.store.UpdateRunStatus(r.Context(), id, store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
+		if s.daemon != nil {
+			if err := s.daemon.CancelRun(ctx, id); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		} else {
+			if err := s.store.UpdateRunStatus(ctx, id, store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			s.publish("run.cancelled", "", id, "Cancelled "+id)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+	case "land":
+		var req struct {
+			Message string `json:"message"`
+			Cleanup *bool  `json:"cleanup"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		cleanup := true
+		if req.Cleanup != nil {
+			cleanup = *req.Cleanup
+		}
+		run, err := s.store.GetRun(ctx, id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if !run.Status.IsTerminal() {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "wait for run to finish before landing worktree"})
+			return
+		}
+		proj, err := s.store.GetProject(ctx, run.ProjectID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		msg := strings.TrimSpace(req.Message)
+		if msg == "" {
+			title := run.Label
+			if title == "" && len(run.Turns) > 0 {
+				title = run.Turns[0].Prompt
+			}
+			if idx := strings.IndexByte(title, '\n'); idx >= 0 {
+				title = title[:idx]
+			}
+			if len(title) > 64 {
+				title = title[:64]
+			}
+			msg = fmt.Sprintf("feat(%s): %s (%s)", proj.Name, strings.TrimSpace(title), run.ID)
+		}
+		res, err := sandbox.LandWorktree(ctx, s.store.HomeDir(), proj.Path, run.WorktreePath, run.BranchName, msg, cleanup)
+		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		s.publish("run.failed", "", id, "Cancelled "+id)
-		writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+		if res.Cleaned {
+			_ = s.store.ClearRunWorktree(ctx, run.ID)
+		}
+		shortSHA := res.CommitSHA
+		if len(shortSHA) > 8 {
+			shortSHA = shortSHA[:8]
+		}
+		_, _ = s.store.PostMessage(ctx, store.Post{
+			ProjectID: proj.ID,
+			Channel:   proj.Name,
+			FromRun:   "human",
+			Tag:       "landed",
+			Ref:       shortSHA,
+			Body:      fmt.Sprintf("Landed %s into %s (%s)", run.ID, proj.Name, shortSHA),
+		})
+		s.publish("run.updated", proj.ID, run.ID, "Landed "+run.ID)
+		writeJSON(w, http.StatusOK, res)
+	case "clean":
+		var req struct {
+			Force bool `json:"force"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		run, err := s.store.GetRun(ctx, id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		if !run.Status.IsTerminal() {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cancel or wait for run before cleaning worktree"})
+			return
+		}
+		var repoRoot string
+		if proj, err := s.store.GetProject(ctx, run.ProjectID); err == nil {
+			repoRoot = proj.Path
+		}
+		if err := sandbox.CleanWorktree(ctx, s.store.HomeDir(), repoRoot, run.WorktreePath, run.BranchName, req.Force); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = s.store.ClearRunWorktree(ctx, run.ID)
+		s.publish("run.updated", run.ProjectID, run.ID, "Cleaned worktree for "+run.ID)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "cleaned"})
 	default:
 		http.NotFound(w, r)
 	}

@@ -79,3 +79,31 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		t.Fatalf("steer prompt should be minimal append-only follow-up, got:\n%s", steer)
 	}
 }
+
+func TestExtractPeerLiveTail(t *testing.T) {
+	peerHome := t.TempDir()
+	rawDir := filepath.Join(peerHome, "topics", "ens-run_live", "raw")
+	if err := os.MkdirAll(rawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stream := strings.Join([]string{
+		`{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Checking "}}`,
+		`{"type":"content_block_delta","delta":{"type":"text_delta","text":"lock contention..."}}`,
+		`{"type":"tool_execution_start","toolName":"grep"}`,
+	}, "\n")
+	logPath := filepath.Join(rawDir, "001-pi.log")
+	if err := os.WriteFile(logPath, []byte(stream), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := ExtractPeerLiveTail(peerHome, "ens-run_live", 4000)
+	if !strings.Contains(got, "Checking lock contention...") || !strings.Contains(got, "[tool: grep]") {
+		t.Fatalf("unexpected extracted peer live tail: %q", got)
+	}
+
+	// Once finalized (.answer file exists), live tail returns empty so finished output is not duplicated.
+	_ = os.WriteFile(logPath+".answer", []byte("done"), 0o644)
+	if after := ExtractPeerLiveTail(peerHome, "ens-run_live", 4000); after != "" {
+		t.Fatalf("expected empty live tail after .answer finalized, got %q", after)
+	}
+}

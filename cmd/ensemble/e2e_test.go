@@ -8,12 +8,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/daemon"
 	"github.com/exposir/agent-ensemble/internal/runner"
+	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
 	"github.com/exposir/agent-ensemble/internal/web"
 )
@@ -138,4 +141,128 @@ func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 	}
 
 	cancel()
+}
+
+func TestFullWorktreeSteerDiffLandAndGCWorkflow(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	git := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "e2e@local")
+	git("config", "user.name", "E2E")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-m", "initial")
+
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "wtdemo", "--path", repoDir, "--sandbox", "worktree"})
+	runMain([]string{"--home", homeDir, "service", "plist"})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{
+		PollInterval: 40 * time.Millisecond,
+		MaxGlobal:    2,
+	}, log.New(io.Discard, "", 0))
+	srv := web.NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	go func() { _ = d.Run(ctx) }()
+
+	proj, _ := st.GetProject(ctx, "wtdemo")
+
+	// Turn 1: create step1.txt inside isolated worktree.
+	r1, err := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Label:     "feature-wt",
+		Goal:      `printf "turn-1\n" > step1.txt && echo "TURN1_DONE"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitDone := func(id string) store.Run {
+		deadline := time.Now().Add(8 * time.Second)
+		for {
+			cur, err := st.GetRun(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cur.Status == store.RunDone {
+				return cur
+			}
+			if cur.Status == store.RunFailed || cur.Status == store.RunCancelled {
+				t.Fatalf("run %s ended %s: %s", id, cur.Status, cur.LastError)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s (cur=%s)", id, cur.Status)
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	}
+	done1 := waitDone(r1.ID)
+
+	// Main repo must still be untouched before land.
+	if _, err := os.Stat(filepath.Join(repoDir, "step1.txt")); !os.IsNotExist(err) {
+		t.Fatal("step1.txt leaked to main repo before land")
+	}
+
+	// Turn 2: Steer via HTTP API to add step2.txt in the SAME worktree.
+	steerRes, err := http.Post(ts.URL+"/api/runs/"+r1.ID+"/steer", "application/json",
+		strings.NewReader(`{"message":"test -f step1.txt && printf \"turn-2\\n\" > step2.txt && echo TURN2_DONE"}`))
+	if err != nil || steerRes.StatusCode != 200 {
+		t.Fatalf("steer failed: resp=%v err=%v", steerRes, err)
+	}
+	steerRes.Body.Close()
+	done2 := waitDone(r1.ID)
+	if len(done2.Turns) != 2 || !strings.Contains(done2.Turns[0].Output, "TURN1_DONE") || !strings.Contains(done2.Turns[1].Output, "TURN2_DONE") {
+		t.Fatalf("expected 2 preserved turns after steer, got %+v", done2.Turns)
+	}
+	if done2.WorktreePath != done1.WorktreePath {
+		t.Fatalf("expected steer to reuse worktree %s, got %s", done1.WorktreePath, done2.WorktreePath)
+	}
+
+	// Inspect diff via HTTP API & CLI entrypoints.
+	diffRes, err := http.Get(ts.URL + "/api/runs/" + r1.ID + "/diff")
+	if err != nil || diffRes.StatusCode != 200 {
+		t.Fatalf("diff API failed: resp=%v err=%v", diffRes, err)
+	}
+	var drep sandbox.DiffReport
+	_ = json.NewDecoder(diffRes.Body).Decode(&drep)
+	diffRes.Body.Close()
+	if !drep.HasChanges || len(drep.ChangedFiles) != 2 {
+		t.Fatalf("expected 2 changed files in diff report, got %+v", drep)
+	}
+
+	runMain([]string{"--home", homeDir, "logs", r1.ID})
+	runMain([]string{"--home", homeDir, "diff", "--stat", r1.ID})
+
+	// Land worktree into main repo via HTTP API (auto-commits and cleans worktree).
+	landRes, err := http.Post(ts.URL+"/api/runs/"+r1.ID+"/land", "application/json", strings.NewReader(`{"cleanup":true}`))
+	if err != nil || landRes.StatusCode != 200 {
+		t.Fatalf("land API failed: resp=%v err=%v", landRes, err)
+	}
+	landRes.Body.Close()
+
+	b1, err1 := os.ReadFile(filepath.Join(repoDir, "step1.txt"))
+	b2, err2 := os.ReadFile(filepath.Join(repoDir, "step2.txt"))
+	if err1 != nil || err2 != nil || strings.TrimSpace(string(b1)) != "turn-1" || strings.TrimSpace(string(b2)) != "turn-2" {
+		t.Fatalf("expected both step1.txt & step2.txt landed in main repo; err1=%v err2=%v", err1, err2)
+	}
+
+	runMain([]string{"--home", homeDir, "gc", "--project", "wtdemo"})
 }

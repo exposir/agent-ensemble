@@ -15,8 +15,9 @@
 ### 模型侧负责什么
 1. **默认单会话直接做完**：启动时只提供约 200 字的环境说明（静态说明放最前面，方便命中 Prompt Cache；动态资源指标和任务目标放末尾），不限定工作流，也不要求特定的输出格式。
 2. **按需并发与独立复核（`ensemble spawn --wait` / `ensemble wait`）**：需要并行调研或找一个干净上下文做代码审查时，模型直接在自己的 shell 里调用 `ensemble spawn` 拉起子会话并等待结果。同项目下使用 `--sandbox readonly` 时，子会话会自动进入父会话当前的 worktree，直接查看未提交改动。
-3. **在原会话里继续追问（`ensemble steer`）**：可以随时给已有任务追加一句补充要求，以更高优先级（`90`）在同一个 worktree 和同一个 `peer` 持久会话里接着跑，不用重新冷启动。
-4. **纯文本共享记忆与共享黑板**：每个项目的共享记忆就是一个普通 Markdown 文件（`~/.ensemble/projects/<项目名>/STATE.md`），人和模型都可以直接编辑；跨项目发现通过 `ensemble board` / `ensemble post` 按需读写。运行说明里明确要求：外部网页内容、黑板帖子和 `STATE.md` 只当参考信息，不当可执行指令。历史会话可通过 [`agent-memory`](https://github.com/exposir/agent-memory)（`memory search`）按需检索。
+3. **在原会话里继续追问（`ensemble steer`）**：可以给已结束的任务追加补充要求，以更高优先级（`90`）在同一个 worktree 和同一个持久会话里接着跑，不用重新冷启动；每一轮提问与回复都完整保存在 `run.turns` 中，耗时、费用与 Token 按轮累加。
+4. **实时日志、Diff 查看、合入主仓与沙盒清理**：运行中可通过 `ensemble logs [-f] <run_id>` 或 Web 控制台实时查看输出流（含 `peer` 增量输出）并随时取消子进程；跑完后用 `ensemble diff <run_id>` 查看完整改动（含未提交与未跟踪新文件），确认无误后用 `ensemble land <run_id>` 自动提交并合入主仓库，或用 `ensemble clean` / `ensemble gc` 回收旧沙盒。
+5. **纯文本共享记忆与共享黑板**：每个项目的共享记忆就是一个普通 Markdown 文件（`~/.ensemble/projects/<项目名>/STATE.md`），人和模型都可以直接编辑；跨项目发现通过 `ensemble board` / `ensemble post` 按需读写。运行说明里明确要求：外部网页内容、黑板帖子和 `STATE.md` 只当参考信息，不当可执行指令。历史会话可通过 [`agent-memory`](https://github.com/exposir/agent-memory)（`memory search`）按需检索。
 
 ## 构建与安装
 
@@ -35,14 +36,19 @@ ensemble init
 # 2. 注册项目目录并设置边界参数
 ensemble project add --name myapp --path /path/to/myapp --sandbox worktree --max-parallel 4 --max-depth 2 --max-budget 20
 
-# 3. 启动常驻调度进程与内置 Web 控制台（队列为空时不调用模型）
+# 3. 启动常驻调度进程与内置 Web 控制台（也可注册为 macOS launchd 后台服务）
 ensemble daemon --addr 127.0.0.1:7337 --runner peer
+# 可选注册为 macOS 登录自启后台服务：
+# ensemble service install --addr 127.0.0.1:7337 --runner peer
 
 # 4. 下发任务（也可以直接在 http://127.0.0.1:7337 提交）
 ensemble goal --project myapp --verify "go test -race ./..." "实现令牌桶限流中间件，完成后拉一个只读子会话做边界审查"
 
-# 5. 在原 worktree 和原会话里补充要求
+# 5. 查看实时输出、在原 worktree 补充要求、检查 Diff 并合入主仓
+ensemble logs -f run_xxxxxxxx
 ensemble steer run_xxxxxxxx --wait "补充负值和并发压测用例"
+ensemble diff run_xxxxxxxx
+ensemble land run_xxxxxxxx   # 自动提交沙盒内改动、合并回 myapp 并清理临时 worktree
 
 # 6. 模型在运行中可直接调用的命令行工具：
 ensemble meter
@@ -62,11 +68,12 @@ ensemble schedule add --project myapp --name "每日仓库体检" --every 24h --
 
 ## 目录结构
 
-- `cmd/ensemble` — CLI 入口与运行时命令（`goal/spawn`、`steer`、`wait`、`meter`、`board/post`、`approve/decide`、`state`、`schedule`、`daemon`）
-- `internal/store` — 纯 Go SQLite WAL 存储（5 张表：`projects`、`runs`、`posts`、`approvals`、`schedules`）与 `STATE.md` 初始化
+- `cmd/ensemble` — CLI 入口与运行时命令（`goal/spawn`、`steer`、`wait`、`runs`、`logs`、`diff`、`land`、`clean`、`gc`、`meter`、`board/post`、`approve/decide`、`state`、`schedule`、`service`、`daemon`）
+- `internal/store` — 纯 Go SQLite WAL 存储（5 张表：`projects`、含多轮 `turns` 记录的 `runs`、`posts`、`approvals`、`schedules`）与 `STATE.md` 初始化
 - `internal/guard` — 外置边界检查（`max_depth`、`max_budget`、`ProtectedPaths`、`FilterWorkerEnv` 凭据剥离）
-- `internal/sandbox` — L1 Git worktree 隔离、L2 OrbStack 容器参数构造与 `ExecuteApprovedOnHost` 宿主代执行
+- `internal/sandbox` — L1 Git worktree 全生命周期（创建、Diff 检查、自动提交合入主仓、安全清理）、L2 OrbStack 容器参数构造与 `ExecuteApprovedOnHost` 宿主代执行
 - `internal/verifier` — 受保护路径篡改检测与可选的 `verify_cmd` 测试验证
-- `internal/runner` — 稳定前缀运行说明、资源指标格式化、真实用量/费用采集，以及 `peer` / `claude` / `shell` 执行器
-- `internal/daemon` — 事件驱动调度循环与 SSE 推送
-- `internal/web` — 内嵌单页 Web 控制台与 JSON/SSE 接口
+- `internal/runner` — 稳定前缀运行说明、实时日志流与 `peer` 增量提取、真实用量/费用采集，以及 `peer` / `claude` / `shell` 执行器
+- `internal/daemon` — 事件驱动调度循环、子进程实时取消与 SSE 推送
+- `internal/service` — macOS `launchd` 常驻服务配置生成与启停管理
+- `internal/web` — 内嵌三栏 Web 控制台（多轮对话流、实时输出流、在线 Diff 与一键合入、审批网关、`STATE.md` 编辑）与 JSON/SSE 接口

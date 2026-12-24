@@ -94,8 +94,8 @@ button,input,select,textarea{font:inherit;color:inherit}
 .pill.xs{padding:1px 6px;font-size:11px;line-height:1.35}
 .pill.done{background:var(--green-bg);border-color:var(--green-line);color:var(--green)}
 .pill.waiting_approval{background:var(--amber-bg);border-color:var(--amber-line);color:var(--amber)}
-.pill.failed{background:var(--red-bg);border-color:rgba(224,90,79,.35);color:var(--red)}
-.pill.running{background:rgba(88,148,245,.12);border-color:rgba(88,148,245,.35);color:var(--blue)}
+.pill.failed,.pill.cancelled{background:var(--red-bg);border-color:rgba(224,90,79,.35);color:var(--red)}
+.pill.running,.pill.claimed,.pill.verifying{background:rgba(88,148,245,.12);border-color:rgba(88,148,245,.35);color:var(--blue)}
 
 .stream{flex:1;overflow-y:auto;padding:26px 24px 24px;display:flex;flex-direction:column}
 .stream-inner{width:100%;max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px;flex:1}
@@ -121,6 +121,19 @@ button,input,select,textarea{font:inherit;color:inherit}
 .agent-msg code{font-family:var(--mono);font-size:12.5px;background:var(--bg-elev);border:1px solid var(--line);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
 .agent-foot{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;font-size:12px;color:var(--mute);padding-top:4px;font-family:var(--mono);overflow-wrap:anywhere;word-break:break-word}
 .err-box{background:var(--red-bg);border:1px solid rgba(224,90,79,.35);border-radius:10px;padding:12px 14px;color:#f3a8a2;font-family:var(--mono);font-size:12.5px;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+
+/* Live Log Stream & Worktree Diff Bar */
+.live-card,.wt-card{background:var(--bg-elev);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.live-head,.wt-head{padding:9px 13px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--ink-2)}
+.wt-info{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 220px;font-family:var(--mono);font-size:11.5px;color:var(--mute)}
+.wt-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wt-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:none}
+.live-pre,.diff-box{margin:0;padding:11px 13px;background:#111215;border-top:1px solid var(--line);font-family:var(--mono);font-size:12px;line-height:1.55;max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;color:var(--ink-2)}
+.diff-line-add{color:#6fd69c}
+.diff-line-del{color:#f28b82}
+.diff-line-hunk{color:#7aaaf7}
+.diff-line-hdr{color:var(--ink);font-weight:600}
+.icon-btn.is-on{color:var(--green);background:var(--green-bg)}
 
 /* Inline Approval Card */
 .apr-card{background:var(--bg-elev);border:1px solid var(--amber-line);border-radius:11px;padding:14px 16px}
@@ -245,6 +258,7 @@ button,input,select,textarea{font:inherit;color:inherit}
     <div class="left-top">
       <i class="brand-dot" id="sseDot"></i>
       <span class="brand-name">Agent Ensemble</span>
+      <button class="icon-btn" id="notifyBtn" title="开启审批/失败桌面通知" onclick="toggleNotifications()">🔔</button>
       <button class="icon-btn" title="新建任务" onclick="startNewGoal()">+</button>
     </div>
     <div class="search-wrap">
@@ -323,8 +337,88 @@ const S = {
   collapsedWs: {},
   boardFilter: '',
   stateCache: {},
-  dirtyState: false
+  dirtyState: false,
+  liveLogs: {},
+  openLogs: {},
+  openDiff: {},
+  diffCache: {},
+  notifyOn: localStorage.getItem('ens_notify') === '1'
 };
+
+function isTerminal(st){
+  return st === 'done' || st === 'failed' || st === 'cancelled';
+}
+
+function runRootGoal(r){
+  if(r && Array.isArray(r.turns) && r.turns.length > 0 && r.turns[0].prompt){
+    return r.turns[0].prompt;
+  }
+  return (r && r.goal) || '';
+}
+
+function isManagedWorktree(r){
+  return Boolean(r && r.worktree_path && (r.worktree_path.includes('/worktrees/') || (r.branch_name || '').startsWith('ensemble/')));
+}
+
+function formatDiffHTML(rep){
+  if(!rep) return '<span style="color:var(--mute)">加载 Diff 中...</span>';
+  if(!rep.exists) return '<span style="color:var(--mute)">该沙盒目录已清理。</span>';
+  if(!rep.has_changes) return '<span style="color:var(--mute)">当前沙盒无未合入改动（与主仓基线一致）。</span>';
+  const lines = [];
+  if(rep.stat){
+    lines.push(`<span style="color:var(--mute)">${esc(rep.stat)}</span>`, '');
+  }
+  for(const raw of String(rep.patch || '').split('\n')){
+    if(raw.startsWith('diff --git ') || raw.startsWith('--- ') || raw.startsWith('+++ ')){
+      lines.push(`<span class="diff-line-hdr">${esc(raw)}</span>`);
+    } else if(raw.startsWith('@@')){
+      lines.push(`<span class="diff-line-hunk">${esc(raw)}</span>`);
+    } else if(raw.startsWith('+')){
+      lines.push(`<span class="diff-line-add">${esc(raw)}</span>`);
+    } else if(raw.startsWith('-')){
+      lines.push(`<span class="diff-line-del">${esc(raw)}</span>`);
+    } else {
+      lines.push(esc(raw));
+    }
+  }
+  return lines.join('\n');
+}
+
+async function toggleNotifications(){
+  if(!('Notification' in window)){
+    toast('当前浏览器不支持 Notification API');
+    return;
+  }
+  if(!S.notifyOn){
+    const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    if(perm !== 'granted'){
+      toast('通知权限未授予');
+      return;
+    }
+    S.notifyOn = true;
+    localStorage.setItem('ens_notify', '1');
+    toast('已开启审批与异常通知');
+  } else {
+    S.notifyOn = false;
+    localStorage.setItem('ens_notify', '0');
+    toast('已关闭桌面通知');
+  }
+  syncNotifyBtn();
+}
+
+function syncNotifyBtn(){
+  const btn = $('notifyBtn');
+  if(btn) btn.classList.toggle('is-on', Boolean(S.notifyOn && 'Notification' in window && Notification.permission === 'granted'));
+}
+
+function syncDocTitle(){
+  const st = S.data.stats || {};
+  const aprs = st.pending_approvals || 0;
+  const running = st.running_runs || 0;
+  if(aprs > 0) document.title = `(${aprs} 待审批) Agent Ensemble`;
+  else if(running > 0) document.title = `(${running} 运行中) Agent Ensemble`;
+  else document.title = 'Agent Ensemble — Workspace';
+}
 
 function toast(msg){
   const el = $('toast');
@@ -411,9 +505,11 @@ function toggleComposerMode(){
 }
 
 function syncComposerUI(){
-  const canSteer = Boolean(S.selectedRunId);
+  const curRun = (S.data.runs || []).find(r => r.id === S.selectedRunId);
+  const canSteer = Boolean(curRun);
   if(!canSteer) S.composerMode = 'goal';
   const isSteer = S.composerMode === 'steer';
+  const busy = Boolean(curRun && !isTerminal(curRun.status));
   $('modeBtn').textContent = isSteer ? 'Steer 当前会话' : '新建 Goal';
   $('modeBtn').classList.toggle('on', true);
   $('projSelect').style.display = isSteer ? 'none' : '';
@@ -421,7 +517,7 @@ function syncComposerUI(){
   $('verifyToggle').style.display = isSteer ? 'none' : '';
   if(isSteer) $('verifyRow').classList.remove('show');
   $('composerInput').placeholder = isSteer
-    ? '给当前会话追加纠偏或补充要求（保留原 worktree 与热缓存）...'
+    ? (busy ? '当前会话正在运行中，等待本轮结束（或取消）后可追加 Steer...' : '给当前会话追加纠偏或补充要求（保留原 worktree 与热会话上下文）...')
     : '描述目标，交给主智能体自主推进（按 Enter 发送，Shift+Enter 换行）...';
 }
 
@@ -511,6 +607,85 @@ async function triggerSchedule(id, action){
   refresh();
 }
 
+async function cancelRun(id){
+  try {
+    await api(`/api/runs/${encodeURIComponent(id)}/cancel`, {method:'POST'});
+    toast('已取消 ' + id);
+    refresh();
+  } catch(err){
+    toast('取消失败: ' + err.message);
+  }
+}
+
+async function fetchLiveLog(id){
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(id)}/live`);
+    S.liveLogs[id] = res.log || '';
+    const pre = $('liveLogPre');
+    if(pre && S.selectedRunId === id){
+      const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 36;
+      pre.textContent = S.liveLogs[id] || (isTerminal(res.status) ? '（无日志文件输出）' : '等待智能体输出流...');
+      if(atBottom) pre.scrollTop = pre.scrollHeight;
+    }
+  } catch(e){}
+}
+
+async function toggleRunLogs(id){
+  S.openLogs[id] = !S.openLogs[id];
+  renderCenter();
+  if(S.openLogs[id]) fetchLiveLog(id);
+}
+
+async function toggleRunDiff(id){
+  S.openDiff[id] = !S.openDiff[id];
+  renderCenter();
+  if(S.openDiff[id]){
+    try {
+      S.diffCache[id] = await api(`/api/runs/${encodeURIComponent(id)}/diff`);
+      renderCenter();
+    } catch(err){
+      toast('读取 Diff 失败: ' + err.message);
+    }
+  }
+}
+
+async function landWorktree(id){
+  try {
+    const res = await api(`/api/runs/${encodeURIComponent(id)}/land`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({cleanup: true})
+    });
+    delete S.diffCache[id];
+    S.openDiff[id] = false;
+    const sha = (res.commit_sha || '').slice(0, 8);
+    toast(res.already_up_to_date ? `主仓已是最新 (${sha})` : `已合入主仓 ${sha}`);
+    refresh();
+  } catch(err){
+    toast('合入失败: ' + err.message);
+  }
+}
+
+async function cleanWorktree(id, force=false){
+  try {
+    await api(`/api/runs/${encodeURIComponent(id)}/clean`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({force})
+    });
+    delete S.diffCache[id];
+    S.openDiff[id] = false;
+    toast('已清理沙盒目录');
+    refresh();
+  } catch(err){
+    if(!force && String(err.message || '').includes('unmerged changes')){
+      if(confirm('该沙盒仍有未合入主仓的改动，确定强制丢弃并清理吗？')){
+        return cleanWorktree(id, true);
+      }
+      return;
+    }
+    toast('清理失败: ' + err.message);
+  }
+}
+
 async function submitComposer(){
   const text = $('composerInput').value.trim();
   if(!text) return;
@@ -584,7 +759,7 @@ function renderSidebar(){
   html += `<div class="sec-label"><span>工作区</span><span>${projs.length}</span></div>`;
   projs.forEach((p, idx) => {
     const color = badgeColors[idx % badgeColors.length];
-    const pRuns = runs.filter(r => r.project_id === p.id && (!q || (r.goal||'').toLowerCase().includes(q) || (r.label||'').toLowerCase().includes(q) || p.name.toLowerCase().includes(q)));
+    const pRuns = runs.filter(r => r.project_id === p.id && (!q || runRootGoal(r).toLowerCase().includes(q) || (r.goal||'').toLowerCase().includes(q) || (r.label||'').toLowerCase().includes(q) || p.name.toLowerCase().includes(q)));
     // Order parents with children grouped right beneath them
     const roots = pRuns.filter(r => !r.parent_run_id);
     const byParent = {};
@@ -610,7 +785,9 @@ function renderSidebar(){
         html += `<div style="padding:4px 14px 6px;font-size:12px;color:var(--mute)">暂无运行</div>`;
       } else {
         ordered.forEach(r => {
-          const title = r.label ? `${r.label} · ${r.goal}` : r.goal;
+          const baseGoal = runRootGoal(r);
+          const turnCnt = Array.isArray(r.turns) && r.turns.length > 1 ? ` (${r.turns.length}轮)` : '';
+          const title = (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
           html += `<div class="run-row ${r.depth>0?'is-child':''} ${S.selectedRunId===r.id?'is-active':''}" onclick="selectRun('${esc(r.id)}')">
             <i class="st-dot ${esc(r.status)}"></i>
             <span class="run-row-title">${esc(title)}</span>
@@ -667,56 +844,113 @@ function renderCenter(){
 
   $('centerTitle').textContent = run.label || run.id;
   $('centerWs').textContent = proj ? proj.name : '';
-  $('centerStatus').innerHTML = `<span class="pill ${esc(run.status)}">${esc(statusLabel(run.status))}</span>`;
+  const cancelBtn = !isTerminal(run.status)
+    ? ` <button class="btn danger sm" style="height:24px;padding:0 8px;font-size:11.5px" onclick="cancelRun('${esc(run.id)}')">取消</button>`
+    : '';
+  $('centerStatus').innerHTML = `<span class="pill ${esc(run.status)}">${esc(statusLabel(run.status))}</span>${cancelBtn}`;
   const parts = [];
+  if(Array.isArray(run.turns) && run.turns.length > 1) parts.push(`${run.turns.length} 轮`);
   if(run.duration_ms) parts.push(fmtDur(run.duration_ms));
   const toks = (run.input_tokens || 0) + (run.output_tokens || 0);
   if(toks) parts.push(fmtTok(toks));
   if(run.cost_usd) parts.push('$' + run.cost_usd.toFixed(2));
   $('centerMetric').textContent = parts.join(' · ');
 
+  const turns = (Array.isArray(run.turns) && run.turns.length > 0)
+    ? run.turns
+    : [{seq:1, prompt:run.goal, created_by:run.created_by, output:run.output, error:run.last_error}];
+
   let html = '';
 
-  // 1. Goal bubble
-  html += `<div class="user-bubble"><div class="user-meta"><span>${esc(run.created_by || 'human')}</span><span>·</span><span>${esc(run.id)}</span>${run.sandbox_mode?`<span>· ${esc(run.sandbox_mode)}</span>`:''}</div><div class="user-goal">${esc(run.goal)}</div>${run.verify_cmd ? `<div style="margin-top:6px;font-family:var(--mono);font-size:11.5px;color:var(--mute)">verify: ${esc(run.verify_cmd)}</div>` : ''}</div>`;
+  turns.forEach((t, idx) => {
+    const isFirst = idx === 0;
+    const isLast = idx === turns.length - 1;
+    const turnTag = turns.length > 1 ? (isFirst ? 'Turn #1' : `Steer #${t.seq || (idx+1)}`) : '';
 
-  // 2. Spawned child runs inline trace card
-  if(children.length > 0){
-    const doneC = children.filter(c=>c.status==='done').length;
-    html += `<div class="trace-card open">
-      <div class="trace-head" onclick="this.parentElement.classList.toggle('open')">
-        <span class="trace-label">⑂ 子会话过程 · ${children.length} 个（${doneC} 完成）</span>
-        <span class="trace-toggle">展开/收起</span>
+    // 1. User / Goal / Steer bubble
+    html += `<div class="user-bubble">
+      <div class="user-meta">
+        <span>${esc(t.created_by || run.created_by || 'human')}</span>
+        ${turnTag ? `<span>· ${esc(turnTag)}</span>` : ''}
+        ${isFirst ? `<span>· ${esc(run.id)}</span>` : ''}
+        ${isFirst && run.sandbox_mode ? `<span>· ${esc(run.sandbox_mode)}</span>` : ''}
       </div>
-      <div class="trace-body">
-        ${children.map(c => `<div class="child-item">
-          <div class="child-head">
-            <i class="st-dot ${esc(c.status)}"></i>
-            <span class="child-name" title="${esc(c.label || c.id)}">${esc(c.label || c.id)}</span>
-            <span class="pill xs ${esc(c.status)}">${esc(statusLabel(c.status))}</span>
-            <span class="child-metric">${fmtDur(c.duration_ms)}${c.cost_usd ? (c.duration_ms ? ' · ' : '') + '$' + c.cost_usd.toFixed(2) : ''}</span>
-          </div>
-          <div class="child-out">${formatProse(c.output || c.last_error || c.goal)}</div>
-        </div>`).join('')}
+      <div class="user-goal">${esc(t.prompt)}</div>
+      ${isFirst && run.verify_cmd ? `<div style="margin-top:6px;font-family:var(--mono);font-size:11.5px;color:var(--mute)">verify: ${esc(run.verify_cmd)}</div>` : ''}
+    </div>`;
+
+    // 2. Spawned child runs inline trace card (anchored right after Turn 1 prompt)
+    if(isFirst && children.length > 0){
+      const doneC = children.filter(c=>c.status==='done').length;
+      html += `<div class="trace-card open">
+        <div class="trace-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="trace-label">⑂ 子会话过程 · ${children.length} 个（${doneC} 完成）</span>
+          <span class="trace-toggle">展开/收起</span>
+        </div>
+        <div class="trace-body">
+          ${children.map(c => `<div class="child-item">
+            <div class="child-head">
+              <i class="st-dot ${esc(c.status)}"></i>
+              <span class="child-name" title="${esc(c.label || c.id)}">${esc(c.label || c.id)}</span>
+              <span class="pill xs ${esc(c.status)}">${esc(statusLabel(c.status))}</span>
+              <span class="child-metric">${fmtDur(c.duration_ms)}${c.cost_usd ? (c.duration_ms ? ' · ' : '') + '$' + c.cost_usd.toFixed(2) : ''}</span>
+            </div>
+            <div class="child-out">${formatProse(c.output || c.last_error || runRootGoal(c))}</div>
+          </div>`).join('')}
+        </div>
+      </div>`;
+    }
+
+    // 3. Turn output or error
+    const outText = t.output || (isLast && turns.length === 1 ? run.output : '');
+    const errText = t.error || (isLast ? run.last_error : '');
+    if(outText){
+      html += `<div class="agent-msg">${formatProse(outText)}</div>`;
+    }
+    if(errText){
+      html += `<div class="err-box">${esc(errText)}</div>`;
+    }
+  });
+
+  // 4. Live Stream Card (auto-shown while running, or toggled via "查看日志")
+  const activeStream = !isTerminal(run.status);
+  const showLogs = activeStream || Boolean(S.openLogs[run.id]);
+  if(showLogs){
+    const cachedLog = S.liveLogs[run.id];
+    html += `<div class="live-card">
+      <div class="live-head">
+        <span>${activeStream ? '● 实时输出流' : '运行日志'} · <code style="font-family:var(--mono)">${esc(run.id)}</code></span>
+        <div class="wt-actions">
+          <button class="btn sm" onclick="fetchLiveLog('${esc(run.id)}')">刷新</button>
+          ${!activeStream ? `<button class="btn sm" onclick="toggleRunLogs('${esc(run.id)}')">收起</button>` : ''}
+        </div>
       </div>
+      <pre class="live-pre" id="liveLogPre">${esc(cachedLog || (activeStream ? '正在读取实时输出...' : '加载日志中...'))}</pre>
+    </div>`;
+    if(cachedLog === undefined) setTimeout(() => fetchLiveLog(run.id), 10);
+  }
+
+  // 5. Worktree & Log Action Card + Inline Diff Viewer
+  const managedWt = isManagedWorktree(run);
+  if(run.worktree_path || run.branch_name || isTerminal(run.status)){
+    html += `<div class="wt-card">
+      <div class="wt-head">
+        <div class="wt-info">
+          ${run.branch_name ? `<span>⑂ ${esc(run.branch_name)}</span>` : ''}
+          <span class="wt-path" title="${esc(run.worktree_path || '主工作区 / 已清理')}">${esc(run.worktree_path || '沙盒已合入或清理')}</span>
+        </div>
+        <div class="wt-actions">
+          ${!activeStream ? `<button class="btn sm" onclick="toggleRunLogs('${esc(run.id)}')">${S.openLogs[run.id] ? '隐藏日志' : '查看日志'}</button>` : ''}
+          ${run.worktree_path ? `<button class="btn sm" onclick="toggleRunDiff('${esc(run.id)}')">${S.openDiff[run.id] ? '收起 Diff' : '查看 Diff'}</button>` : ''}
+          ${isTerminal(run.status) && managedWt ? `<button class="btn primary sm" onclick="landWorktree('${esc(run.id)}')">合入主仓</button>` : ''}
+          ${isTerminal(run.status) && managedWt ? `<button class="btn danger sm" onclick="cleanWorktree('${esc(run.id)}')">清理沙盒</button>` : ''}
+        </div>
+      </div>
+      ${S.openDiff[run.id] ? `<pre class="diff-box">${formatDiffHTML(S.diffCache[run.id])}</pre>` : ''}
     </div>`;
   }
 
-  // 3. Agent Output
-  if(run.output){
-    html += `<div class="agent-msg">${formatProse(run.output)}</div>`;
-  }
-  if(run.last_error){
-    html += `<div class="err-box">${esc(run.last_error)}</div>`;
-  }
-  if(run.worktree_path || run.branch_name){
-    html += `<div class="agent-foot">
-      ${run.branch_name ? `<span>⑂ ${esc(run.branch_name)}</span>` : ''}
-      ${run.worktree_path ? `<span>${esc(run.worktree_path)}</span>` : ''}
-    </div>`;
-  }
-
-  // 4. Inline Approval Cards for this Run
+  // 6. Inline Approval Cards for this Run
   aprs.forEach(a => {
     html += renderApprovalCard(a);
   });
@@ -781,7 +1015,7 @@ function renderRight(){
 
       html += `<div class="sec-label" style="padding-left:0"><span>执行树</span><span>${group.length}</span></div>`;
       group.forEach((g, i) => {
-        const gTitle = g.label || g.goal.slice(0, 48);
+        const gTitle = g.label || runRootGoal(g).slice(0, 48);
         html += `<div class="step-item" style="cursor:pointer" onclick="selectRun('${esc(g.id)}')">
           <span class="step-num">${i+1}</span>
           <i class="st-dot ${esc(g.status)}" style="margin-top:5px"></i>
@@ -866,6 +1100,8 @@ function renderRight(){
 }
 
 function renderAll(){
+  syncNotifyBtn();
+  syncDocTitle();
   renderSidebar();
   renderCenter();
   if(!(S.rightTab === 'state' && S.dirtyState)) renderRight();
@@ -893,14 +1129,34 @@ $('composerInput').addEventListener('keydown', e => {
   }
 });
 
+function maybeNotify(title, body){
+  if(!S.notifyOn || !('Notification' in window) || Notification.permission !== 'granted') return;
+  try { new Notification(title, { body }); } catch(e){}
+}
+
 function connectSSE(){
   const es = new EventSource('/api/events');
   es.onopen = () => $('sseDot').classList.remove('off');
   es.onerror = () => $('sseDot').classList.add('off');
-  ['run.created','run.running','run.done','run.failed','post.created','approval.created','approval.decided','schedule.triggered'].forEach(ev => {
-    es.addEventListener(ev, () => refresh());
+  ['run.created','run.running','run.done','run.failed','run.cancelled','run.updated','post.created','approval.created','approval.decided','schedule.triggered'].forEach(ev => {
+    es.addEventListener(ev, e => {
+      refresh();
+      if(ev === 'approval.created' || ev === 'run.failed'){
+        try {
+          const payload = JSON.parse(e.data || '{}');
+          maybeNotify(ev === 'approval.created' ? 'Agent Ensemble 待人工审批' : 'Agent Ensemble 任务异常', payload.message || '');
+        } catch(_){}
+      }
+    });
   });
 }
+
+setInterval(() => {
+  const cur = (S.data.runs || []).find(r => r.id === S.selectedRunId);
+  if(cur && !isTerminal(cur.status)){
+    fetchLiveLog(cur.id);
+  }
+}, 1500);
 
 refresh();
 connectSSE();

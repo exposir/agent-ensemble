@@ -218,3 +218,66 @@ func TestReadonlyChildInheritsParentWorktreeAndTracksTokens(t *testing.T) {
 		t.Fatalf("expected meter tokens=16000 spend~$0.60, got %+v", m)
 	}
 }
+
+func TestLiveLogStreamingAndSubprocessCancellation(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "streamcancel",
+		Path:        t.TempDir(),
+		SandboxMode: store.SandboxNone,
+		MaxParallel: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d := New(st, runner.NewShellRunner(), Config{PollInterval: 40 * time.Millisecond, MaxGlobal: 2}, log.New(io.Discard, "", 0))
+
+	// Script emits an immediate line to stdout, then sleeps 15s unless killed by cancellation.
+	run, err := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Goal:      `echo "LIVE_CHUNK_READY"; sleep 15`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d.Tick(ctx)
+
+	// Wait until LIVE_CHUNK_READY appears in the live run log while run is still active.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		live := runner.ReadLiveLog(homeDir, "", run.ID, true, 8192)
+		if strings.Contains(live, "LIVE_CHUNK_READY") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for live streamed log; got %q", live)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	// Simulate external CLI cancellation (`ensemble runs cancel <id>` updating SQLite)
+	// followed by a daemon Tick syncing external cancels, OR direct d.CancelRun.
+	cancelStart := time.Now()
+	if err := st.UpdateRunStatus(ctx, run.ID, store.RunCancelled, "", "", "", "cancelled from cli", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	d.Tick(ctx)
+	d.WaitIdle()
+
+	if elapsed := time.Since(cancelStart); elapsed > 3*time.Second {
+		t.Fatalf("expected active subprocess killed promptly on cancel, took %s", elapsed)
+	}
+	got, _ := st.GetRun(ctx, run.ID)
+	if got.Status != store.RunCancelled {
+		t.Fatalf("expected final status cancelled, got %s (err=%s)", got.Status, got.LastError)
+	}
+}
