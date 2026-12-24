@@ -188,6 +188,7 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	goal := fs.String("goal", "", "objective for the run")
 	label := fs.String("label", "", "optional free-form label (e.g. blind-review, explore-db)")
 	sb := fs.String("sandbox", "", "sandbox override (worktree|readonly|orbstack|none)")
+	cwdFlag := fs.String("cwd", "", "explicit working directory for readonly/none child runs (defaults to parent worktree when spawning readonly in same project)")
 	agent := fs.String("agent", "", "agent CLI override")
 	model := fs.String("model", "", "model override")
 	verifyCmd := fs.String("verify", "", "optional deterministic verify command")
@@ -212,14 +213,29 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	parentRunID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
 	depth := 0
 	createdBy := "human"
+	var inheritedWorkDir string
+	if *cwdFlag != "" {
+		if abs, err := filepath.Abs(*cwdFlag); err == nil {
+			inheritedWorkDir = abs
+		}
+	}
 	if parentRunID != "" {
 		createdBy = parentRunID
-		if dStr := os.Getenv("ENSEMBLE_DEPTH"); dStr != "" {
+		if pr, err := st.GetRun(ctx, parentRunID); err == nil {
+			depth = pr.Depth + 1
+			// When a parent inside a worktree spawns a readonly/none child (e.g. blind reviewer)
+			// in the same project, default to inspecting the parent's live worktree directly.
+			effMode := store.SandboxMode(*sb)
+			if effMode == "" {
+				effMode = proj.SandboxMode
+			}
+			if inheritedWorkDir == "" && pr.ProjectID == proj.ID && pr.WorktreePath != "" && (effMode == store.SandboxReadonly || effMode == store.SandboxNone) {
+				inheritedWorkDir = pr.WorktreePath
+			}
+		} else if dStr := os.Getenv("ENSEMBLE_DEPTH"); dStr != "" {
 			if pd, err := strconv.Atoi(dStr); err == nil {
 				depth = pd + 1
 			}
-		} else if pr, err := st.GetRun(ctx, parentRunID); err == nil {
-			depth = pr.Depth + 1
 		}
 	}
 
@@ -244,18 +260,19 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	}
 
 	r, err := st.CreateRun(ctx, store.Run{
-		ProjectID:   proj.ID,
-		ParentRunID: parentRunID,
-		Depth:       depth,
-		Label:       *label,
-		Goal:        *goal,
-		SandboxMode: store.SandboxMode(*sb),
-		AgentCLI:    *agent,
-		Model:       *model,
-		VerifyCmd:   *verifyCmd,
-		Priority:    *prio,
-		DependsOn:   depList,
-		CreatedBy:   createdBy,
+		ProjectID:    proj.ID,
+		ParentRunID:  parentRunID,
+		Depth:        depth,
+		Label:        *label,
+		Goal:         *goal,
+		SandboxMode:  store.SandboxMode(*sb),
+		WorktreePath: inheritedWorkDir,
+		AgentCLI:     *agent,
+		Model:        *model,
+		VerifyCmd:    *verifyCmd,
+		Priority:     *prio,
+		DependsOn:    depList,
+		CreatedBy:    createdBy,
 	})
 	if err != nil {
 		fatal("%v", err)

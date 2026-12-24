@@ -227,7 +227,11 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	if mode == "" {
 		mode = proj.SandboxMode
 	}
-	lease, err := sandbox.Prepare(ctx, d.store.HomeDir(), proj.Path, run.ID, mode)
+	basePath := proj.Path
+	if run.WorktreePath != "" && (mode == store.SandboxReadonly || mode == store.SandboxNone) {
+		basePath = run.WorktreePath
+	}
+	lease, err := sandbox.Prepare(ctx, d.store.HomeDir(), basePath, run.ID, mode)
 	if err != nil {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", "sandbox prepare failed: "+err.Error(), 0, 0)
 		return
@@ -252,13 +256,13 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
 
 	if runErr != nil {
-		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.Duration.Milliseconds())
+		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
 		d.broker.Publish(Event{Type: "run.failed", ProjectID: proj.ID, RefID: run.ID, Message: runErr.Error()})
 		return
 	}
 
 	// Hard outer wall 3: out-of-band protected-path check + optional deterministic verify_cmd.
-	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunVerifying, lease.WorkDir, lease.BranchName, resp.Output, "", resp.CostUSD, resp.Duration.Milliseconds())
+	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunVerifying, lease.WorkDir, lease.BranchName, resp.Output, "", resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
 	vres := verifier.Run(ctx, lease, policy, run.VerifyCmd)
 	if !vres.Passed {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())

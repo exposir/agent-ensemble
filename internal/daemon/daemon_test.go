@@ -145,3 +145,76 @@ func TestProtectedPathTamperingCaughtOutOfBand(t *testing.T) {
 		t.Fatalf("expected protected_path approval, got %+v", aprs)
 	}
 }
+
+func TestReadonlyChildInheritsParentWorktreeAndTracksTokens(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := initGitRepo(t)
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "reviewdemo",
+		Path:        repo,
+		SandboxMode: store.SandboxWorktree,
+		MaxParallel: 4,
+		MaxDepth:    2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var childSeenWorkDir string
+	r := &fakeRunner{fn: func(ctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth == 0 {
+			_ = os.WriteFile(filepath.Join(req.WorkDir, "uncommitted.txt"), []byte("parent-change\n"), 0o644)
+			return runner.Response{Output: "parent done", CostUSD: 0.42, InputTokens: 10000, OutputTokens: 1500}, nil
+		}
+		childSeenWorkDir = req.WorkDir
+		if _, err := os.Stat(filepath.Join(req.WorkDir, "uncommitted.txt")); err != nil {
+			return runner.Response{}, err
+		}
+		return runner.Response{Output: "reviewed uncommitted.txt directly", CostUSD: 0.18, InputTokens: 4000, OutputTokens: 500}, nil
+	}}
+	d := New(st, r, Config{MaxGlobal: 4}, log.New(io.Discard, "", 0))
+
+	parent, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Goal: "make change"})
+	d.Tick(ctx)
+	d.WaitIdle()
+
+	gotParent, _ := st.GetRun(ctx, parent.ID)
+	if gotParent.WorktreePath == "" || gotParent.WorktreePath == repo {
+		t.Fatalf("expected parent to run in managed worktree, got %q", gotParent.WorktreePath)
+	}
+
+	// Child spawned in readonly mode inheriting parent's WorktreePath.
+	child, _ := st.CreateRun(ctx, store.Run{
+		ProjectID:    proj.ID,
+		ParentRunID:  parent.ID,
+		Depth:        1,
+		Label:        "blind-review",
+		Goal:         "review parent diff",
+		SandboxMode:  store.SandboxReadonly,
+		WorktreePath: gotParent.WorktreePath,
+	})
+	d.Tick(ctx)
+	d.WaitIdle()
+
+	gotChild, _ := st.GetRun(ctx, child.ID)
+	if gotChild.Status != store.RunDone {
+		t.Fatalf("expected readonly child done, got %s err=%s", gotChild.Status, gotChild.LastError)
+	}
+	if childSeenWorkDir != gotParent.WorktreePath {
+		t.Fatalf("expected readonly child to land in parent worktree %q, got %q", gotParent.WorktreePath, childSeenWorkDir)
+	}
+
+	m, err := st.GetMeter(ctx, proj.ID, gotParent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ProjectTokens != 16000 || m.BudgetUsedUSD < 0.59 || m.BudgetUsedUSD > 0.61 {
+		t.Fatalf("expected meter tokens=16000 spend~$0.60, got %+v", m)
+	}
+}

@@ -1,11 +1,40 @@
 package runner
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
+
+func TestReadPeerTopicUsageAndClaudeJSON(t *testing.T) {
+	peerHome := t.TempDir()
+	topicDir := filepath.Join(peerHome, "topics", "ens-run_abc")
+	if err := os.MkdirAll(topicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stateJSON := `{"topic":"ens-run_abc","usage":{"turns":1,"input_tokens":58813,"output_tokens":6085,"cost_usd":0.6251}}`
+	if err := os.WriteFile(filepath.Join(topicDir, "state.json"), []byte(stateJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cost, inTok, outTok := ReadPeerTopicUsage(peerHome, "ens-run_abc")
+	if cost != 0.6251 || inTok != 58813 || outTok != 6085 {
+		t.Fatalf("unexpected peer usage: cost=%v in=%d out=%d", cost, inTok, outTok)
+	}
+
+	txt, cCost, cIn, cOut := ParseClaudeJSON(`{"result":"all good","total_cost_usd":0.1234,"usage":{"input_tokens":1200,"output_tokens":300}}`)
+	if txt != "all good" || cCost != 0.1234 || cIn != 1200 || cOut != 300 {
+		t.Fatalf("unexpected claude json parse: txt=%q cost=%v in=%d out=%d", txt, cCost, cIn, cOut)
+	}
+
+	plain, pCost, _, _ := ParseClaudeJSON("plain text fallback")
+	if plain != "plain text fallback" || pCost != 0 {
+		t.Fatalf("unexpected plain fallback: %q %v", plain, pCost)
+	}
+}
 
 func TestBuildFreehandRuntimeCard(t *testing.T) {
 	card := BuildRuntimeCard(Request{

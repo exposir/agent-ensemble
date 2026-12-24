@@ -3,9 +3,11 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -23,9 +25,11 @@ type Request struct {
 }
 
 type Response struct {
-	Output   string
-	CostUSD  float64
-	Duration time.Duration
+	Output       string
+	CostUSD      float64
+	InputTokens  int64
+	OutputTokens int64
+	Duration     time.Duration
 }
 
 // Runner launches a live autonomous agent inside its sandboxed work directory.
@@ -36,9 +40,9 @@ type Runner interface {
 
 // FormatMeter formats the objective one-line resource meter (facts only, zero rules).
 func FormatMeter(m store.Meter) string {
-	return fmt.Sprintf("[meter] project=%s run=%s depth=%d/%d active=%d/%d spend=$%.2f/$%.2f elapsed=%ds approvals_pending=%d board_posts=%d state=%s",
+	return fmt.Sprintf("[meter] project=%s run=%s depth=%d/%d active=%d/%d spend=$%.4f/$%.2f tokens=%d elapsed=%ds approvals_pending=%d board_posts=%d state=%s",
 		m.ProjectName, m.RunID, m.Depth, m.MaxDepth, m.ActiveRuns, m.MaxParallel,
-		m.BudgetUsedUSD, m.MaxBudgetUSD, m.ElapsedSec, m.PendingApprovals, m.BoardPosts, m.StateFile)
+		m.BudgetUsedUSD, m.MaxBudgetUSD, m.ProjectTokens, m.ElapsedSec, m.PendingApprovals, m.BoardPosts, m.StateFile)
 }
 
 // BuildRuntimeCard constructs a concise (~200-word) purely descriptive Freehand runtime card.
@@ -96,7 +100,8 @@ func workerEnv(req Request) []string {
 // ---------------- PeerRunner (reuses local `peer` CLI & all 6 adapters) ----------------
 
 type PeerRunner struct {
-	PeerBin string
+	PeerBin  string
+	PeerHome string
 }
 
 func NewPeerRunner() *PeerRunner {
@@ -104,7 +109,42 @@ func NewPeerRunner() *PeerRunner {
 	if bin == "" {
 		bin = "peer"
 	}
-	return &PeerRunner{PeerBin: bin}
+	return &PeerRunner{PeerBin: bin, PeerHome: resolvePeerHome()}
+}
+
+func resolvePeerHome() string {
+	if v := strings.TrimSpace(os.Getenv("PEER_HOME")); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".peer"
+	}
+	return filepath.Join(home, ".peer")
+}
+
+type peerStateUsage struct {
+	Usage *struct {
+		InputTokens  int64   `json:"input_tokens"`
+		OutputTokens int64   `json:"output_tokens"`
+		CostUSD      float64 `json:"cost_usd"`
+	} `json:"usage"`
+}
+
+// ReadPeerTopicUsage extracts real token and USD spend from ~/.peer/topics/<topic>/state.json.
+func ReadPeerTopicUsage(peerHome, topic string) (costUSD float64, inTok, outTok int64) {
+	if peerHome == "" || topic == "" {
+		return 0, 0, 0
+	}
+	b, err := os.ReadFile(filepath.Join(peerHome, "topics", topic, "state.json"))
+	if err != nil {
+		return 0, 0, 0
+	}
+	var st peerStateUsage
+	if err := json.Unmarshal(b, &st); err != nil || st.Usage == nil {
+		return 0, 0, 0
+	}
+	return st.Usage.CostUSD, st.Usage.InputTokens, st.Usage.OutputTokens
 }
 
 func (r *PeerRunner) Name() string { return "peer" }
@@ -123,7 +163,8 @@ func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 		model = req.Project.DefaultModel
 	}
 
-	args := []string{"new", agent, "--cwd", req.WorkDir, "--scope", "ensemble-" + req.Run.ID}
+	topic := "ens-" + req.Run.ID
+	args := []string{"ask", topic, "--agent", agent, "--cwd", req.WorkDir, "--scope", "ensemble-" + req.Run.ID}
 	if model != "" {
 		args = append(args, "--model", model)
 	}
@@ -140,10 +181,22 @@ func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 
 	err := cmd.Run()
 	out := strings.TrimSpace(stdout.String())
-	if err != nil {
-		return Response{Output: out, Duration: time.Since(start)}, fmt.Errorf("peer %s failed: %w: %s", agent, err, trim(stderr.String(), 500))
+	peerHome := r.PeerHome
+	if peerHome == "" {
+		peerHome = resolvePeerHome()
 	}
-	return Response{Output: out, Duration: time.Since(start)}, nil
+	costUSD, inTok, outTok := ReadPeerTopicUsage(peerHome, topic)
+	resp := Response{
+		Output:       out,
+		CostUSD:      costUSD,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		Duration:     time.Since(start),
+	}
+	if err != nil {
+		return resp, fmt.Errorf("peer %s failed: %w: %s", agent, err, trim(stderr.String(), 500))
+	}
+	return resp, nil
 }
 
 // ---------------- Direct ClaudeRunner ----------------
@@ -162,9 +215,26 @@ func NewClaudeRunner() *ClaudeRunner {
 
 func (r *ClaudeRunner) Name() string { return "claude" }
 
+type claudeJSONOutput struct {
+	Result       string  `json:"result"`
+	TotalCostUSD float64 `json:"total_cost_usd"`
+	Usage        struct {
+		InputTokens  int64 `json:"input_tokens"`
+		OutputTokens int64 `json:"output_tokens"`
+	} `json:"usage"`
+}
+
+func ParseClaudeJSON(raw string) (text string, costUSD float64, inTok, outTok int64) {
+	var parsed claudeJSONOutput
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &parsed); err == nil && (parsed.Result != "" || parsed.TotalCostUSD > 0 || parsed.Usage.InputTokens > 0) {
+		return strings.TrimSpace(parsed.Result), parsed.TotalCostUSD, parsed.Usage.InputTokens, parsed.Usage.OutputTokens
+	}
+	return strings.TrimSpace(raw), 0, 0, 0
+}
+
 func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	args := []string{"-p", "--output-format", "text"}
+	args := []string{"-p", "--output-format", "json"}
 	model := req.Run.Model
 	if model == "" {
 		model = req.Project.DefaultModel
@@ -181,11 +251,18 @@ func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	cmd.Stderr = &stderr
 
 	err := cmd.Run()
-	out := strings.TrimSpace(stdout.String())
-	if err != nil {
-		return Response{Output: out, Duration: time.Since(start)}, fmt.Errorf("claude failed: %w: %s", err, trim(stderr.String(), 500))
+	text, costUSD, inTok, outTok := ParseClaudeJSON(stdout.String())
+	resp := Response{
+		Output:       text,
+		CostUSD:      costUSD,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		Duration:     time.Since(start),
 	}
-	return Response{Output: out, Duration: time.Since(start)}, nil
+	if err != nil {
+		return resp, fmt.Errorf("claude failed: %w: %s", err, trim(stderr.String(), 500))
+	}
+	return resp, nil
 }
 
 // ---------------- ShellRunner (deterministic shell execution & testing) ----------------

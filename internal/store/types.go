@@ -76,6 +76,8 @@ type Run struct {
 	Output       string      `json:"output,omitempty"`
 	LastError    string      `json:"last_error,omitempty"`
 	CostUSD      float64     `json:"cost_usd"`
+	InputTokens  int64       `json:"input_tokens"`
+	OutputTokens int64       `json:"output_tokens"`
 	DurationMS   int64       `json:"duration_ms"`
 	CreatedBy    string      `json:"created_by"`
 	StartedAt    *time.Time  `json:"started_at,omitempty"`
@@ -145,6 +147,7 @@ type Meter struct {
 	MaxParallel      int     `json:"max_parallel"`
 	BudgetUsedUSD    float64 `json:"budget_used_usd"`
 	MaxBudgetUSD     float64 `json:"max_budget_usd"`
+	ProjectTokens    int64   `json:"project_tokens"`
 	ElapsedSec       int64   `json:"elapsed_sec"`
 	PendingApprovals int     `json:"pending_approvals"`
 	BoardPosts       int     `json:"board_posts"`

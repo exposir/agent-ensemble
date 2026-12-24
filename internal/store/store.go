@@ -112,6 +112,8 @@ CREATE TABLE IF NOT EXISTS runs (
 	output TEXT NOT NULL DEFAULT '',
 	last_error TEXT NOT NULL DEFAULT '',
 	cost_usd REAL NOT NULL DEFAULT 0.0,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
 	duration_ms INTEGER NOT NULL DEFAULT 0,
 	created_by TEXT NOT NULL DEFAULT 'human',
 	started_at TEXT NOT NULL DEFAULT '',
@@ -177,7 +179,17 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 `
 	_, err := s.db.Exec(schema)
-	return err
+	if err != nil {
+		return err
+	}
+	// Idempotent column upgrades for existing databases.
+	for _, stmt := range []string{
+		`ALTER TABLE runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
+	} {
+		_, _ = s.db.Exec(stmt)
+	}
+	return nil
 }
 
 func formatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -389,12 +401,12 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	r.UpdatedAt = now
 
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO runs(id, project_id, parent_run_id, depth, label, goal, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO runs(id, project_id, parent_run_id, depth, label, goal, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ProjectID, r.ParentRunID, r.Depth, r.Label, r.Goal, string(r.SandboxMode),
 		r.AgentCLI, r.Model, string(r.Status), r.Priority, r.ClaimedBy, r.WorktreePath,
 		r.BranchName, r.VerifyCmd, marshalJSON(r.DependsOn), r.Output, r.LastError,
-		r.CostUSD, r.DurationMS, r.CreatedBy, "", "", formatTime(r.CreatedAt), formatTime(r.UpdatedAt),
+		r.CostUSD, r.InputTokens, r.OutputTokens, r.DurationMS, r.CreatedBy, "", "", formatTime(r.CreatedAt), formatTime(r.UpdatedAt),
 	)
 	return r, err
 }
@@ -406,7 +418,7 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &r.Label, &r.Goal, &mode,
 		&r.AgentCLI, &r.Model, &status, &r.Priority, &r.ClaimedBy, &r.WorktreePath,
 		&r.BranchName, &r.VerifyCmd, &depsJSON, &r.Output, &r.LastError,
-		&r.CostUSD, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up,
+		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Run{}, ErrNotFound
@@ -431,7 +443,7 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 
 func (s *Store) GetRun(ctx context.Context, id string) (Run, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, project_id, parent_run_id, depth, label, goal, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, duration_ms, created_by, started_at, finished_at, created_at, updated_at
+		SELECT id, project_id, parent_run_id, depth, label, goal, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at
 		FROM runs WHERE id=?`, id)
 	return scanRun(row)
 }
@@ -450,7 +462,7 @@ func (s *Store) ListRuns(ctx context.Context, projectID string, status RunStatus
 		clauses = append(clauses, "status=?")
 		args = append(args, string(status))
 	}
-	q := `SELECT id, project_id, parent_run_id, depth, label, goal, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, duration_ms, created_by, started_at, finished_at, created_at, updated_at FROM runs`
+	q := `SELECT id, project_id, parent_run_id, depth, label, goal, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at FROM runs`
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
@@ -483,7 +495,7 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.label, r.goal, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
+		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.label, r.goal, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
 		FROM runs r
 		JOIN projects p ON p.id = r.project_id
 		WHERE r.status = 'pending'
@@ -538,6 +550,10 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 }
 
 func (s *Store) UpdateRunStatus(ctx context.Context, id string, status RunStatus, worktree, branch, output, lastErr string, costUSD float64, durMS int64) error {
+	return s.UpdateRunMetrics(ctx, id, status, worktree, branch, output, lastErr, costUSD, 0, 0, durMS)
+}
+
+func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatus, worktree, branch, output, lastErr string, costUSD float64, inTok, outTok, durMS int64) error {
 	now := formatTime(time.Now().UTC())
 	fin := ""
 	if status.IsTerminal() {
@@ -551,6 +567,8 @@ func (s *Store) UpdateRunStatus(ctx context.Context, id string, status RunStatus
 		    output=CASE WHEN ?<>'' THEN ? ELSE output END,
 		    last_error=?,
 		    cost_usd=cost_usd+?,
+		    input_tokens=input_tokens+?,
+		    output_tokens=output_tokens+?,
 		    duration_ms=CASE WHEN ?>0 THEN ? ELSE duration_ms END,
 		    finished_at=CASE WHEN ?<>'' THEN ? ELSE finished_at END,
 		    updated_at=?
@@ -561,6 +579,8 @@ func (s *Store) UpdateRunStatus(ctx context.Context, id string, status RunStatus
 		output, output,
 		lastErr,
 		costUSD,
+		inTok,
+		outTok,
 		durMS, durMS,
 		fin, fin,
 		now, id,
@@ -908,6 +928,7 @@ func (s *Store) GetMeter(ctx context.Context, projectID, runID string) (Meter, e
 		StateFile:     s.StateFilePath(proj.Name),
 	}
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE project_id=? AND status IN ('claimed','running','waiting_approval','verifying')`, proj.ID).Scan(&m.ActiveRuns)
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(input_tokens+output_tokens),0) FROM runs WHERE project_id=?`, proj.ID).Scan(&m.ProjectTokens)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE status='pending'`).Scan(&m.PendingApprovals)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts WHERE project_id=?`, proj.ID).Scan(&m.BoardPosts)
 	if runID != "" {
