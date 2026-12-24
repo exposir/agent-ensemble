@@ -82,9 +82,14 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	}
 	steerResp.Body.Close()
 	steered, _ := st.GetRun(context.Background(), run.ID)
-	if steered.Status != store.RunPending || steered.Priority != 90 || steered.Goal != "follow up steer" {
+	if steered.Status != store.RunPending || steered.Priority != 90 || steered.Goal != "initial" || len(steered.Turns) != 2 || steered.Turns[1].Prompt != "follow up steer" {
 		t.Fatalf("unexpected steered run: %+v", steered)
 	}
+	detailResp, err := http.Get(ts.URL + "/api/runs/" + run.ID)
+	if err != nil || detailResp.StatusCode != 200 {
+		t.Fatalf("get single run detail failed: %v", err)
+	}
+	detailResp.Body.Close()
 
 	prioResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/priority", "application/json",
 		bytes.NewBufferString(`{"priority":75}`))

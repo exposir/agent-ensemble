@@ -82,44 +82,46 @@
   --code-fg: #18181b;
 }
 
-* {
-  box-sizing: border-box;
-  border-color: var(--border);
-}
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border);
+  }
 
-html,
-body,
-#root {
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  overflow: hidden;
-  background: var(--background);
-  color: var(--foreground);
-  font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.5;
-  -webkit-font-smoothing: antialiased;
-  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-}
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
 
-button,
-input,
-select,
-textarea {
-  font: inherit;
-  color: inherit;
-}
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
 
-:where(button, a[href], input, select, textarea, [tabindex]):focus-visible {
-  outline: 1.5px solid var(--focus-ring);
-  outline-offset: 1px;
-}
+  :where(button, a[href], input, select, textarea, [tabindex]):focus-visible {
+    outline: 1.5px solid var(--focus-ring);
+    outline-offset: 1px;
+  }
 
-code,
-pre {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
+  code,
+  pre {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
 }
 
 .tabular {
@@ -173,13 +175,94 @@ html[data-macos="true"] .nova-titlebar {
 
 @keyframes nova-pulse-ring {
   0% {
-    box-shadow: 0 0 0 0 var(--blue-border);
+    box-shadow: 0 0 0 0 var(--green-border);
   }
   70% {
-    box-shadow: 0 0 0 5px transparent;
+    box-shadow: 0 0 0 6px transparent;
   }
   100% {
     box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes nova-radar-ping {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.78;
+  }
+  75%,
+  100% {
+    transform: scale(2.45);
+    opacity: 0;
+  }
+}
+
+@keyframes nova-wave-eq {
+  0%,
+  100% {
+    transform: scaleY(0.34);
+    opacity: 0.62;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes nova-beam-glide {
+  0% {
+    transform: translate3d(-115%, 0, 0);
+  }
+  100% {
+    transform: translate3d(115%, 0, 0);
+  }
+}
+
+@keyframes nova-tool-sheen {
+  0% {
+    transform: translate3d(-120%, 0, 0);
+  }
+  65%,
+  100% {
+    transform: translate3d(220%, 0, 0);
+  }
+}
+
+@keyframes topo-running-breathe {
+  0%,
+  100% {
+    border-color: color-mix(in srgb, var(--green) 44%, var(--border-strong));
+    box-shadow:
+      0 0 0 1px color-mix(in srgb, var(--green) 16%, transparent),
+      0 0 18px color-mix(in srgb, var(--green) 12%, transparent),
+      0 10px 26px rgb(0 0 0 / 30%);
+  }
+  50% {
+    border-color: color-mix(in srgb, var(--green) 86%, var(--border-strong));
+    box-shadow:
+      0 0 0 1.5px color-mix(in srgb, var(--green) 34%, transparent),
+      0 0 26px color-mix(in srgb, var(--green) 24%, transparent),
+      0 10px 26px rgb(0 0 0 / 30%);
+  }
+}
+
+@keyframes topo-running-selected-breathe {
+  0%,
+  100% {
+    border-color: color-mix(in srgb, var(--green) 62%, var(--foreground));
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--foreground) 32%, transparent),
+      0 0 0 1.5px color-mix(in srgb, var(--green) 26%, transparent),
+      0 0 22px color-mix(in srgb, var(--green) 18%, transparent),
+      0 12px 28px rgb(0 0 0 / 34%);
+  }
+  50% {
+    border-color: color-mix(in srgb, var(--green) 88%, var(--foreground));
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--foreground) 44%, transparent),
+      0 0 0 1.5px color-mix(in srgb, var(--green) 45%, transparent),
+      0 0 30px color-mix(in srgb, var(--green) 30%, transparent),
+      0 12px 28px rgb(0 0 0 / 34%);
   }
 }
 
@@ -196,6 +279,67 @@ html[data-macos="true"] .nova-titlebar {
   animation: nova-pulse-ring 1.8s cubic-bezier(0.24, 0, 0.38, 1) infinite;
 }
 
+.nova-radar-ring {
+  will-change: transform, opacity;
+  animation: nova-radar-ping 1.75s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.nova-wave-bar {
+  transform-origin: bottom center;
+  will-change: transform, opacity;
+  animation: nova-wave-eq 0.92s ease-in-out infinite;
+}
+
+.nova-running-card {
+  position: relative;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--green) 52%, var(--border-strong));
+  animation: topo-running-breathe 2.7s ease-in-out infinite;
+}
+
+.nova-running-card::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--green) 35%, transparent) 22%,
+    var(--green) 50%,
+    color-mix(in srgb, var(--blue) 75%, var(--green)) 62%,
+    transparent 100%
+  );
+  will-change: transform;
+  pointer-events: none;
+  animation: nova-beam-glide 2.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.nova-live-tool-bar {
+  position: relative;
+  overflow: hidden;
+  border-color: color-mix(in srgb, var(--green) 32%, var(--border));
+  background: color-mix(in srgb, var(--green-bg) 34%, var(--code-bg));
+}
+
+.nova-live-tool-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 52%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--green) 14%, transparent) 50%,
+    transparent 100%
+  );
+  will-change: transform;
+  pointer-events: none;
+  animation: nova-tool-sheen 2.9s ease-in-out infinite;
+}
+
 .nova-shimmer-text {
   background: linear-gradient(
     90deg,
@@ -208,4 +352,418 @@ html[data-macos="true"] .nova-titlebar {
   background-clip: text;
   color: transparent;
   animation: nova-shimmer 2.6s linear infinite;
+}
+
+/* ---------------- Infinite Multi-Agent Topology Canvas ---------------- */
+
+.topo-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  user-select: none;
+  cursor: grab;
+  background-color: var(--background);
+  background-image: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--border-strong) 85%, transparent) 1.1px,
+    transparent 1.1px
+  );
+  background-size: 24px 24px;
+}
+
+:root[data-theme="light"] .topo-stage {
+  background-color: #f8f9fb;
+  background-image: radial-gradient(
+    circle,
+    rgb(148 163 184 / 45%) 1.1px,
+    transparent 1.1px
+  );
+}
+
+.topo-stage.is-panning {
+  cursor: grabbing;
+}
+
+.topo-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.topo-cluster {
+  position: absolute;
+  z-index: 1;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 82%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface) 76%, transparent);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 20%);
+  pointer-events: none;
+}
+
+:root[data-theme="light"] .topo-cluster {
+  background: rgb(255 255 255 / 76%);
+  border-color: rgb(203 213 225 / 85%);
+  box-shadow: 0 8px 24px rgb(15 23 42 / 6%);
+}
+
+.topo-cluster.is-live.tone-blue,
+.topo-cluster.is-live.tone-green {
+  border-color: color-mix(in srgb, var(--green) 42%, var(--border-strong));
+  background: color-mix(in srgb, var(--green-bg) 28%, var(--surface));
+}
+
+.topo-cluster.is-live.tone-purple {
+  border-color: color-mix(in srgb, var(--purple) 40%, var(--border-strong));
+  background: color-mix(in srgb, var(--purple-bg) 24%, var(--surface));
+}
+
+.topo-cluster.is-live.tone-amber {
+  border-color: color-mix(in srgb, var(--amber) 45%, var(--border-strong));
+}
+
+.topo-cluster-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 14px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  border-radius: 13px 13px 0 0;
+  background: color-mix(in srgb, var(--surface-elevated) 78%, transparent);
+  cursor: grab;
+  pointer-events: auto;
+}
+
+.topo-cluster-head:active {
+  cursor: grabbing;
+}
+
+.topo-edges-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.topo-edge {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  opacity: 0.88;
+  transition: opacity 0.15s ease, stroke-width 0.15s ease;
+}
+
+.topo-edge.is-dimmed {
+  opacity: 0.2;
+}
+
+.topo-edge.is-highlighted {
+  opacity: 1;
+  stroke-width: 2.5;
+}
+
+.topo-edge.kind-dispatch {
+  stroke: color-mix(in srgb, var(--blue) 62%, var(--border-strong));
+}
+
+.topo-edge.kind-peer_mail,
+.topo-edge.kind-causal_wake {
+  stroke: color-mix(in srgb, var(--purple) 80%, var(--border-strong));
+  stroke-dasharray: 5 4;
+}
+
+.topo-edge.kind-task_claim {
+  stroke: color-mix(in srgb, var(--blue) 70%, var(--border-strong));
+}
+
+.topo-edge.kind-task_dep {
+  stroke: color-mix(in srgb, var(--amber) 75%, var(--border-strong));
+}
+
+.topo-edge.kind-board,
+.topo-edge.kind-converge {
+  stroke: color-mix(in srgb, var(--amber) 62%, var(--border-strong));
+  stroke-dasharray: 4 4;
+}
+
+.topo-edge.kind-lifeline {
+  stroke: color-mix(in srgb, var(--subtle-foreground) 45%, transparent);
+  stroke-width: 1.4;
+  stroke-dasharray: 3 4;
+}
+
+.topo-sandbox-zone {
+  position: absolute;
+  z-index: 1;
+  border: 1px dashed color-mix(in srgb, var(--blue) 36%, var(--border-strong));
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--blue-bg) 22%, transparent);
+  pointer-events: none;
+}
+
+.topo-sandbox-label {
+  position: absolute;
+  top: -9px;
+  left: 12px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--subtle-foreground);
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+}
+
+.topo-swimlane {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  align-items: stretch;
+  border: 1px solid color-mix(in srgb, var(--border-strong) 65%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface-elevated) 42%, transparent);
+  pointer-events: none;
+}
+
+.topo-swimlane.is-live {
+  border-color: color-mix(in srgb, var(--green) 48%, var(--border-strong));
+  background: color-mix(in srgb, var(--green-bg) 16%, var(--surface-elevated));
+}
+
+.topo-swimlane-head {
+  width: 212px;
+  flex: 0 0 212px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 10px 14px;
+  border-right: 1px dashed color-mix(in srgb, var(--border-strong) 75%, transparent);
+  background: color-mix(in srgb, var(--surface-elevated) 75%, transparent);
+  border-radius: 9px 0 0 9px;
+}
+
+.topo-edge.tone-green {
+  stroke: var(--green);
+}
+
+.topo-edge.tone-blue {
+  stroke: var(--blue);
+}
+
+.topo-edge.tone-purple {
+  stroke: var(--purple);
+}
+
+.topo-edge.tone-amber {
+  stroke: var(--amber);
+}
+
+.topo-edge.tone-red {
+  stroke: var(--red);
+}
+
+.topo-edge.is-animated {
+  stroke-width: 2.15;
+  stroke-dasharray: 7 5;
+  animation: topo-edge-flow 1.05s linear infinite;
+}
+
+@keyframes topo-edge-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.topo-node {
+  position: absolute;
+  z-index: 3;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 11px;
+  background: var(--surface-elevated);
+  color: var(--foreground);
+  cursor: pointer;
+  box-shadow:
+    0 1px 0 rgb(255 255 255 / 3%),
+    0 8px 22px rgb(0 0 0 / 26%);
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    box-shadow 0.14s ease,
+    opacity 0.15s ease;
+}
+
+:root[data-theme="light"] .topo-node {
+  background: #ffffff;
+  border-color: #dbe1ea;
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 5%),
+    0 6px 16px rgb(15 23 42 / 7%);
+}
+
+.topo-node.is-dimmed {
+  opacity: 0.42;
+}
+
+.topo-node::before {
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: 0;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: transparent;
+  content: "";
+}
+
+.topo-node.tone-green::before {
+  background: var(--green);
+}
+
+.topo-node.tone-blue::before {
+  background: var(--blue);
+}
+
+.topo-node.tone-purple::before {
+  background: var(--purple);
+}
+
+.topo-node.tone-amber::before {
+  background: var(--amber);
+}
+
+.topo-node.tone-red::before {
+  background: var(--red);
+}
+
+.topo-node:hover {
+  border-color: var(--muted-foreground);
+  background: var(--surface-hover);
+}
+
+.topo-node.is-lead {
+  border-color: color-mix(in srgb, var(--blue) 45%, var(--border-strong));
+}
+
+.topo-node.is-selected {
+  border-color: var(--foreground);
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--foreground) 34%, transparent),
+    0 12px 28px rgb(0 0 0 / 34%);
+}
+
+.topo-node.is-running {
+  border-color: color-mix(in srgb, var(--green) 62%, var(--border-strong));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--green-bg) 38%, var(--surface-elevated)) 0%,
+    var(--surface-elevated) 56%
+  );
+  animation: topo-running-breathe 2.7s ease-in-out infinite;
+}
+
+.topo-node.is-running::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 1.75px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--green) 30%, transparent) 20%,
+    var(--green) 50%,
+    color-mix(in srgb, var(--blue) 70%, var(--green)) 66%,
+    transparent 100%
+  );
+  will-change: transform;
+  pointer-events: none;
+  animation: nova-beam-glide 2.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.topo-node.is-running.is-selected {
+  animation: topo-running-selected-breathe 2.7s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nova-dot-pulse,
+  .nova-radar-ring,
+  .nova-wave-bar,
+  .nova-running-card,
+  .nova-running-card::after,
+  .nova-live-tool-bar::after,
+  .topo-node.is-running,
+  .topo-node.is-running::after,
+  .topo-node.is-running.is-selected,
+  .topo-edge.is-animated {
+    animation: none !important;
+  }
+}
+
+.topo-node.is-board,
+.topo-node.is-convergence {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--amber) 58%, var(--border-strong));
+  background: color-mix(in srgb, var(--amber-bg) 32%, var(--surface-elevated));
+}
+
+.topo-node.is-board.is-converged,
+.topo-node.is-convergence.is-converged {
+  border-color: color-mix(in srgb, var(--green) 58%, var(--border-strong));
+  background: color-mix(in srgb, var(--green-bg) 30%, var(--surface-elevated));
+}
+
+.topo-node.is-task {
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--surface) 92%, var(--surface-elevated));
+}
+
+.topo-node.is-turn {
+  border-radius: 9px;
+  padding: 8px 10px;
+}
+
+.topo-edge-pill {
+  position: absolute;
+  z-index: 4;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--purple) 45%, var(--border-strong));
+  background: color-mix(in srgb, var(--surface-elevated) 95%, transparent);
+  color: var(--foreground);
+  font-size: 9.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 28%);
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.topo-edge-pill:hover {
+  transform: translate(-50%, -50%) scale(1.05);
+  border-color: var(--foreground);
 }

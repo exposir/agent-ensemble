@@ -86,6 +86,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		rootFlag := fs.String("root", "", "root run ID")
 		title := fs.String("title", "", "short task title")
 		blockedBy := fs.String("blocked-by", "", "comma-separated dependency task IDs")
+		assignee := fs.String("assignee", "", "optional target peer label or run ID (e.g. verifier)")
 		prio := fs.Int("priority", 50, "task priority (higher claimed first)")
 		_ = fs.Parse(rest)
 
@@ -121,6 +122,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 			Title:     tTitle,
 			Body:      body,
 			Priority:  *prio,
+			Assignee:  strings.TrimSpace(*assignee),
 			BlockedBy: deps,
 			CreatedBy: createdBy,
 		})
@@ -158,7 +160,11 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 			if len(t.BlockedBy) > 0 {
 				deps = fmt.Sprintf(" blocked_by=%v", t.BlockedBy)
 			}
-			fmt.Printf("%-14s %-11s prio=%-3d owner=%-13s %s%s\n", t.ID, t.Status, t.Priority, owner, t.Title, deps)
+			asg := ""
+			if t.Assignee != "" {
+				asg = " assignee=" + t.Assignee
+			}
+			fmt.Printf("%-14s %-11s prio=%-3d owner=%-13s %s%s%s\n", t.ID, t.Status, t.Priority, owner, t.Title, asg, deps)
 			if t.Result != "" {
 				fmt.Printf("   result: %s\n", trimLine(t.Result, 180))
 			}
@@ -251,8 +257,9 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		targetRef := rest[0]
 		fs := flag.NewFlagSet("msg send", flag.ExitOnError)
 		rootFlag := fs.String("root", "", "root run ID")
-		kind := fs.String("kind", "message", "message kind (message|critique|rebuttal|finding)")
+		kind := fs.String("kind", "message", "message kind (message|critique|rebuttal|finding|question|blocker|ack|fyi)")
 		ref := fs.String("ref", "", "optional file:line or commit reference")
+		noWake := fs.Bool("no-wake", false, "record in mailbox without triggering an LLM wakeup turn")
 		_ = fs.Parse(rest[1:])
 		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
 		if body == "" {
@@ -283,6 +290,7 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 			Tag:       *kind,
 			Ref:       strings.TrimSpace(*ref),
 			Body:      body,
+			NoWake:    *noWake,
 		})
 		if err != nil {
 			fatal("%v", err)
@@ -298,6 +306,7 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		rootFlag := fs.String("root", "", "root run ID")
 		kind := fs.String("kind", "broadcast", "message kind")
 		ref := fs.String("ref", "", "optional file:line or commit reference")
+		noWake := fs.Bool("no-wake", false, "record broadcast without triggering LLM wakeup turns")
 		_ = fs.Parse(rest)
 		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
 		if body == "" {
@@ -325,6 +334,7 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 			Tag:       *kind,
 			Ref:       strings.TrimSpace(*ref),
 			Body:      body,
+			NoWake:    *noWake,
 		})
 		if err != nil {
 			fatal("%v", err)

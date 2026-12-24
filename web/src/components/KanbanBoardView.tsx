@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   closestCenter,
   DndContext,
@@ -27,6 +27,8 @@ import {
   cn,
   fmtDur,
   fmtTok,
+  isActivelyRunningStatus,
+  liveElapsedMs,
   relTime,
   runRootGoal,
   statusLabel,
@@ -35,7 +37,7 @@ import {
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Post, Project, Run } from "../types";
-import { Badge, MicroLabel, StatusDot } from "./ui/primitives";
+import { Badge, LiveWaveBars, MicroLabel, StatusDot } from "./ui/primitives";
 
 function KanbanRunCard({
   run,
@@ -43,6 +45,7 @@ function KanbanRunCard({
   childCount,
   debateCount,
   hasDecision,
+  nowMs,
   sortable,
   onOpen,
 }: {
@@ -51,6 +54,7 @@ function KanbanRunCard({
   childCount: number;
   debateCount: number;
   hasDecision: boolean;
+  nowMs: number;
   sortable?: boolean;
   onOpen: () => void;
 }) {
@@ -69,6 +73,8 @@ function KanbanRunCard({
   };
 
   const toks = (run.input_tokens || 0) + (run.output_tokens || 0);
+  const running = isActivelyRunningStatus(run.status);
+  const elapsedMs = liveElapsedMs(run, nowMs);
 
   return (
     <div
@@ -77,6 +83,7 @@ function KanbanRunCard({
       onClick={onOpen}
       className={cn(
         "group cursor-pointer rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3 transition-colors hover:border-[var(--border-strong)]",
+        running && "nova-running-card",
         isDragging && "z-30 opacity-75 shadow-xl",
       )}
     >
@@ -101,7 +108,10 @@ function KanbanRunCard({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {run.mode === "team" && <Badge tone="purple">Team</Badge>}
-          <Badge tone={statusTone(run.status)}>{statusLabel(run.status)}</Badge>
+          <Badge tone={running ? "green" : statusTone(run.status)}>
+            {running && <LiveWaveBars className="mr-0.5" />}
+            {statusLabel(run.status)}
+          </Badge>
         </div>
       </div>
 
@@ -140,9 +150,9 @@ function KanbanRunCard({
       </div>
 
       <div className="mt-2 flex items-center justify-between border-t border-[var(--border)] pt-2 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
-        <span>
+        <span className={cn(running && "font-medium text-[var(--green)]")}>
           {[
-            fmtDur(run.duration_ms),
+            fmtDur(elapsedMs),
             toks ? fmtTok(toks) : "",
             run.cost_usd ? `$${run.cost_usd.toFixed(2)}` : "",
           ]
@@ -240,6 +250,18 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
     [rootRuns],
   );
 
+  const hasRunning = useMemo(
+    () => activeCol.some((r) => isActivelyRunningStatus(r.status)),
+    [activeCol],
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasRunning) return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [hasRunning]);
+
   const handlePendingDragEnd = async (e: DragEndEvent) => {
     const { active, over } = e;
     if (!over || active.id === over.id) return;
@@ -334,6 +356,7 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
                           rPosts.filter((p) => p.kind !== "decision").length
                         }
                         hasDecision={rPosts.some((p) => p.kind === "decision")}
+                        nowMs={nowMs}
                         sortable
                         onOpen={() => selectRun(r.id)}
                       />
@@ -354,6 +377,7 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
                       rPosts.filter((p) => p.kind !== "decision").length
                     }
                     hasDecision={rPosts.some((p) => p.kind === "decision")}
+                    nowMs={nowMs}
                     onOpen={() => selectRun(r.id)}
                   />
                 );

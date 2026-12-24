@@ -171,11 +171,15 @@ export function TeamTaskBoardCard({
                   <span className="min-w-0 flex-1 font-medium text-[var(--foreground)]">
                     {t.title}
                   </span>
-                  {t.owner_run_id && (
+                  {t.owner_run_id ? (
                     <Badge tone="purple" mono>
                       @{resolveActor(t.owner_run_id)}
                     </Badge>
-                  )}
+                  ) : t.assignee ? (
+                    <Badge tone="blue" mono>
+                      指派:{t.assignee}
+                    </Badge>
+                  ) : null}
                   {Array.isArray(t.blocked_by) && t.blocked_by.length > 0 && (
                     <Badge tone="amber" mono>
                       依赖 {t.blocked_by.join(", ")}

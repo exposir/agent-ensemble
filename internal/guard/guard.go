@@ -107,12 +107,16 @@ func (p Policy) CheckChangedFiles(changedFiles []string) []string {
 			if rc == "" {
 				continue
 			}
+			rcTrim := strings.TrimSuffix(rc, "/")
+			if rcTrim == "" {
+				continue
+			}
 			if strings.HasSuffix(rc, "/") {
-				if strings.HasPrefix(clean, rc) || strings.Contains(clean, "/"+rc) {
+				if clean == rcTrim || strings.HasPrefix(clean, rcTrim+"/") || strings.Contains(clean, "/"+rcTrim+"/") {
 					violations = append(violations, clean)
 					break
 				}
-			} else if clean == rc || strings.HasPrefix(clean, rc+"/") || strings.HasSuffix(clean, "/"+rc) {
+			} else if clean == rcTrim || strings.HasPrefix(clean, rcTrim+"/") || strings.HasSuffix(clean, "/"+rcTrim) {
 				violations = append(violations, clean)
 				break
 			}

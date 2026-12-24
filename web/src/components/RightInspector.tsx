@@ -6,6 +6,7 @@ import {
   FileText,
   ListChecks,
   MessageSquareMore,
+  Network,
   Pause,
   Play,
   Save,
@@ -16,6 +17,7 @@ import {
 import { api } from "../lib/api";
 import {
   cn,
+  collectTeamRuns,
   isTerminalStatus,
   relTime,
   runRootGoal,
@@ -42,6 +44,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
   const rightTab = useEnsembleStore((s) => s.rightTab);
   const setRightTab = useEnsembleStore((s) => s.setRightTab);
+  const setViewMode = useEnsembleStore((s) => s.setViewMode);
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
   const selectRun = useEnsembleStore((s) => s.selectRun);
@@ -161,16 +164,11 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     }
   };
 
-  // Execution steps for current run family
-  const familySteps = useMemo(() => {
-    if (!curRun) return [];
-    const root =
-      curRun.parent_run_id
-        ? overview.runs.find((r) => r.id === curRun.parent_run_id) || curRun
-        : curRun;
-    const children = overview.runs.filter((r) => r.parent_run_id === root.id);
-    return [root, ...children];
-  }, [curRun, overview.runs]);
+  // Execution steps for current run family (recursive across arbitrary team depth)
+  const familySteps = useMemo(
+    () => collectTeamRuns(overview.runs, curRun),
+    [curRun, overview.runs],
+  );
 
   const doneSteps = familySteps.filter((s) => s.status === "done").length;
   const pct =
@@ -290,62 +288,94 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       <div className="flex-1 overflow-y-auto p-3">
         {rightTab === "progress" && (
           <div className="space-y-4">
-            {/* Family Progress Card */}
+            {/* Family Topology Tree Card + 1-click jump to Infinite Canvas */}
             <section className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <MicroLabel>当前任务拓扑</MicroLabel>
-                {familySteps.length > 0 && (
-                  <span className="font-mono text-[11px] text-[var(--subtle-foreground)] tabular">
-                    {doneSteps}/{familySteps.length} · {pct}%
-                  </span>
-                )}
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MicroLabel>当前任务拓扑</MicroLabel>
+                  {familySteps.length > 0 && (
+                    <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
+                      {doneSteps}/{familySteps.length} · {pct}%
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("topology")}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--foreground)] transition-colors hover:border-[var(--blue)] hover:text-[var(--blue)]"
+                >
+                  <Network className="h-3 w-3 text-[var(--blue)]" />
+                  无限拓扑图
+                </button>
               </div>
 
               {familySteps.length === 0 ? (
                 <p className="text-[12px] text-[var(--subtle-foreground)]">
-                  选择左侧任务查看主控与派生队友执行进度。
+                  选择左侧任务查看主控与派生队友拓扑，或点右上角进入全局无限画布。
                 </p>
               ) : (
                 <>
-                  <div className="mb-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--background)]">
+                  <div className="mb-2.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--background)]">
                     <div
                       style={{ width: `${pct}%` }}
                       className="h-full rounded-full bg-[var(--green)] transition-all duration-300"
                     />
                   </div>
                   <div className="space-y-1">
-                    {familySteps.map((s, idx) => {
+                    {familySteps.map((s) => {
                       const active = s.id === selectedRunId;
+                      const isLead = s.depth === 0;
+                      const mailCnt = (overview.posts || []).filter(
+                        (p) =>
+                          p.kind !== "decision" &&
+                          (p.from_run === s.id || p.to_run === s.id),
+                      ).length;
+                      const ownedTask = (overview.tasks || []).find(
+                        (t) => t.owner_run_id === s.id,
+                      );
                       return (
                         <button
                           key={s.id}
                           type="button"
+                          style={{
+                            paddingLeft: `${8 + Math.min(2, s.depth) * 14}px`,
+                          }}
                           onClick={() => selectRun(s.id)}
                           className={cn(
-                            "flex w-full cursor-pointer items-start gap-2 rounded-[var(--radius-md)] px-2 py-1.5 text-left text-[12px] transition-colors",
+                            "flex w-full cursor-pointer items-start gap-2 rounded-[var(--radius-md)] py-1.5 pr-2 text-left text-[12px] transition-colors",
                             active
                               ? "bg-[var(--surface-active)] text-[var(--foreground)]"
                               : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)]",
                           )}
                         >
-                          <span className="mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded-full border border-[var(--border-strong)] font-mono text-[10px]">
-                            {s.status === "done" ? (
-                              <CheckCircle2 className="h-3 w-3 text-[var(--green)]" />
-                            ) : (
-                              idx + 1
-                            )}
-                          </span>
+                          {!isLead && (
+                            <span className="mt-0.5 shrink-0 font-mono text-[11px] text-[var(--subtle-foreground)]">
+                              └─
+                            </span>
+                          )}
+                          <StatusDot status={s.status} className="mt-1.5" />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-1.5">
                               <span className="truncate font-medium">
-                                {s.label || s.id}
+                                {isLead
+                                  ? `Lead · ${s.label || s.id}`
+                                  : s.label || s.id}
                               </span>
-                              <Badge tone={statusTone(s.status)}>
-                                {statusLabel(s.status)}
-                              </Badge>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {mailCnt > 0 && (
+                                  <span className="rounded bg-[var(--purple-bg)] px-1 font-mono text-[9.5px] text-[var(--purple)] tabular">
+                                    ⇄{mailCnt}
+                                  </span>
+                                )}
+                                <Badge tone={statusTone(s.status)}>
+                                  {statusLabel(s.status)}
+                                </Badge>
+                              </div>
                             </div>
-                            <p className="mt-0.5 line-clamp-1 text-[11px] text-[var(--subtle-foreground)]">
-                              {runRootGoal(s)}
+                            <p className="mt-0.5 line-clamp-1 text-[10.5px] text-[var(--subtle-foreground)]">
+                              {ownedTask
+                                ? `📋 ${ownedTask.title}`
+                                : runRootGoal(s)}
                             </p>
                           </div>
                         </button>

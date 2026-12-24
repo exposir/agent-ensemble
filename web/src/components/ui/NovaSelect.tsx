@@ -16,7 +16,9 @@ export function NovaSelect({
   onChange,
   icon,
   title,
+  variant = "default",
   placement = "top",
+  align = "left",
   className,
   menuClassName,
 }: {
@@ -25,7 +27,9 @@ export function NovaSelect({
   onChange: (value: string) => void;
   icon?: React.ReactNode;
   title?: string;
+  variant?: "default" | "ghost";
   placement?: "top" | "bottom";
+  align?: "left" | "right";
   className?: string;
   menuClassName?: string;
 }) {
@@ -53,7 +57,7 @@ export function NovaSelect({
   }, [open]);
 
   return (
-    <div ref={rootRef} className={cn("relative inline-block", className)}>
+    <div ref={rootRef} className={cn("relative inline-flex shrink-0", className)}>
       <button
         type="button"
         title={title}
@@ -61,8 +65,17 @@ export function NovaSelect({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={cn(
-          "inline-flex h-7 max-w-[168px] cursor-pointer items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--foreground)] transition-all hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] active:scale-[0.98]",
-          open && "border-[var(--border-strong)] bg-[var(--surface-hover)]",
+          "inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-md)] text-[11.5px] font-medium whitespace-nowrap transition-colors active:scale-[0.98]",
+          variant === "ghost"
+            ? cn(
+                "h-7 max-w-[156px] border border-transparent bg-transparent px-2 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+                open && "bg-[var(--surface-hover)] text-[var(--foreground)]",
+              )
+            : cn(
+                "h-7 max-w-[168px] border border-[var(--border)] bg-[var(--surface)] px-2 text-[var(--foreground)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]",
+                open &&
+                  "border-[var(--border-strong)] bg-[var(--surface-hover)]",
+              ),
         )}
       >
         {icon && (
@@ -75,8 +88,8 @@ export function NovaSelect({
         </span>
         <ChevronDown
           className={cn(
-            "h-3 w-3 shrink-0 text-[var(--subtle-foreground)] transition-transform duration-150",
-            open && "rotate-180",
+            "h-3 w-3 shrink-0 text-[var(--subtle-foreground)] opacity-70 transition-transform duration-150",
+            open && "rotate-180 opacity-100",
           )}
         />
       </button>
@@ -98,8 +111,9 @@ export function NovaSelect({
             }}
             transition={{ duration: 0.12 }}
             className={cn(
-              "absolute left-0 z-50 max-h-64 min-w-[196px] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-[0_16px_48px_rgba(0,0,0,0.48)]",
+              "absolute z-50 max-h-64 min-w-[204px] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-[0_16px_48px_rgba(0,0,0,0.48)]",
               placement === "top" ? "bottom-full mb-1.5" : "top-full mt-1.5",
+              align === "right" ? "right-0" : "left-0",
               menuClassName,
             )}
           >
@@ -116,7 +130,7 @@ export function NovaSelect({
                     setOpen(false);
                   }}
                   className={cn(
-                    "flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors",
+                    "flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left transition-colors",
                     active
                       ? "bg-[var(--surface-active)] text-[var(--foreground)]"
                       : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",

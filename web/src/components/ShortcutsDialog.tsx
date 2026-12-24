@@ -3,8 +3,9 @@ import { DialogFrame } from "./ui/dialogs";
 const SHORTCUTS = [
   { keys: "⌘ K", desc: "打开全局命令面板（跳转工作区 / 任务 / 动作）" },
   { keys: "⌘ N", desc: "在当前工作区新建自治任务" },
-  { keys: "⌘ 1", desc: "切换到三栏工作台视图" },
-  { keys: "⌘ 2", desc: "切换到四列拖拽看板视图" },
+  { keys: "⌘ 1", desc: "切换到三栏对话工作台视图" },
+  { keys: "⌘ 2", desc: "切换到多智能体无限拓扑图画布" },
+  { keys: "⌘ 3", desc: "切换到四列拖拽队列看板视图" },
   { keys: "⌘ I", desc: "展开 / 折叠右侧检查器面板" },
   { keys: "⌘ ⇧ L", desc: "切换深色 / 浅色 Nova 主题" },
   { keys: "⌘ S", desc: "保存当前工作区 STATE.md" },

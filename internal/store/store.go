@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS posts (
 	tag TEXT NOT NULL DEFAULT '',
 	ref TEXT NOT NULL DEFAULT '',
 	body TEXT NOT NULL,
+	no_wake INTEGER NOT NULL DEFAULT 0,
 	delivered_to_json TEXT NOT NULL DEFAULT '[]',
 	created_at TEXT NOT NULL
 );
@@ -185,6 +186,7 @@ CREATE TABLE IF NOT EXISTS team_tasks (
 	body TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'open',
 	priority INTEGER NOT NULL DEFAULT 50,
+	assignee TEXT NOT NULL DEFAULT '',
 	owner_run_id TEXT NOT NULL DEFAULT '',
 	blocked_by_json TEXT NOT NULL DEFAULT '[]',
 	result TEXT NOT NULL DEFAULT '',
@@ -254,7 +256,9 @@ CREATE TABLE IF NOT EXISTS settings (
 		`ALTER TABLE posts ADD COLUMN root_run_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN to_run TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'`,
+		`ALTER TABLE posts ADD COLUMN no_wake INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE posts ADD COLUMN delivered_to_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE team_tasks ADD COLUMN assignee TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE schedules ADD COLUMN label TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE schedules ADD COLUMN goal TEXT NOT NULL DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_posts_root_run ON posts(root_run_id, seq ASC)`,
@@ -496,9 +500,9 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	}
 
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, auto_steered, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.ID, r.ProjectID, r.ParentRunID, r.Depth, string(r.Mode), r.AutoSteered, r.Label, r.Goal, marshalJSON(r.Turns), string(r.SandboxMode),
+		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.ProjectID, r.ParentRunID, r.Depth, string(r.Mode), r.Label, r.Goal, marshalJSON(r.Turns), string(r.SandboxMode),
 		r.AgentCLI, r.Model, string(r.Status), r.Priority, r.ClaimedBy, r.WorktreePath,
 		r.BranchName, r.VerifyCmd, marshalJSON(r.DependsOn), r.Output, r.LastError,
 		r.CostUSD, r.InputTokens, r.OutputTokens, r.DurationMS, r.CreatedBy, "", "", formatTime(r.CreatedAt), formatTime(r.UpdatedAt),
@@ -506,13 +510,13 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	return r, err
 }
 
-const runSelectCols = `id, project_id, parent_run_id, depth, mode, auto_steered, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at`
+const runSelectCols = `id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at`
 
 func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	var r Run
 	var runMode, turnsJSON, mode, status, depsJSON, started, finished, cr, up string
 	if err := row.Scan(
-		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &runMode, &r.AutoSteered, &r.Label, &r.Goal, &turnsJSON, &mode,
+		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &runMode, &r.Label, &r.Goal, &turnsJSON, &mode,
 		&r.AgentCLI, &r.Model, &status, &r.Priority, &r.ClaimedBy, &r.WorktreePath,
 		&r.BranchName, &r.VerifyCmd, &depsJSON, &r.Output, &r.LastError,
 		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up,
@@ -606,8 +610,10 @@ func (s *Store) ListRuns(ctx context.Context, projectID string, status RunStatus
 	return out, rows.Err()
 }
 
-// ClaimNextRun atomically claims the highest-priority pending run whose dependencies are all done
-// and whose project is below max_parallel.
+// ClaimNextRun atomically claims the highest-priority pending run whose dependencies are satisfied
+// (`done` or persistent `idle`) and whose project has available concurrency slots.
+// Any pending run whose dependency failed, cancelled, or disappeared is immediately marked failed
+// so unsatisfiable dependency chains never deadlock team quiescence or starve runnable work.
 func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -616,7 +622,7 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.auto_steered, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
+		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
 		FROM runs r
 		JOIN projects p ON p.id = r.project_id
 		WHERE r.status = 'pending'
@@ -624,14 +630,8 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 		    SELECT COUNT(*) FROM runs a
 		    WHERE a.project_id = r.project_id
 		      AND a.status IN ('claimed','running','waiting_approval','verifying')
-		      AND NOT EXISTS (
-		        SELECT 1 FROM runs c
-		        WHERE c.parent_run_id = a.id
-		          AND c.status IN ('pending','claimed','running','waiting_approval','verifying')
-		      )
 		  ) < p.max_parallel
-		ORDER BY r.priority DESC, r.depth DESC, r.created_at ASC
-		LIMIT 32`)
+		ORDER BY r.priority DESC, r.depth DESC, r.created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -646,14 +646,40 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 	}
 	rows.Close()
 
+	mutatedFailures := false
 	for _, c := range cands {
 		ready := true
+		var badDep string
 		for _, depID := range c.DependsOn {
+			if depID == "" {
+				continue
+			}
 			var st string
-			if err := tx.QueryRowContext(ctx, `SELECT status FROM runs WHERE id=?`, depID).Scan(&st); err != nil || st != string(RunDone) {
+			err := tx.QueryRowContext(ctx, `SELECT status FROM runs WHERE id=?`, depID).Scan(&st)
+			if err != nil {
+				ready = false
+				badDep = fmt.Sprintf("missing dependency %s", depID)
+				break
+			}
+			if st == string(RunFailed) || st == string(RunCancelled) {
+				ready = false
+				badDep = fmt.Sprintf("dependency %s %s", depID, st)
+				break
+			}
+			// A persistent teammate entering 'idle' after completing its turn satisfies run-level dependencies.
+			if st != string(RunDone) && st != string(RunIdle) {
 				ready = false
 				break
 			}
+		}
+		if badDep != "" {
+			nowStr := formatTime(time.Now().UTC())
+			_, _ = tx.ExecContext(ctx, `
+				UPDATE runs SET status='failed', last_error=?, finished_at=?, updated_at=?
+				WHERE id=? AND status='pending'`,
+				"blocked by "+badDep, nowStr, nowStr, c.ID)
+			mutatedFailures = true
+			continue
 		}
 		if !ready {
 			continue
@@ -675,6 +701,9 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 			c.UpdatedAt = now
 			return &c, nil
 		}
+	}
+	if mutatedFailures {
+		_ = tx.Commit()
 	}
 	return nil, nil
 }
@@ -725,14 +754,15 @@ func (s *Store) HasDecisionPost(ctx context.Context, rootRunID string) bool {
 	return n > 0
 }
 
-// SteerRun re-queues a completed/failed/cancelled run with a high-priority human follow-up turn.
+// SteerRun re-queues a completed/failed/cancelled/idle run with a high-priority human follow-up turn.
 func (s *Store) SteerRun(ctx context.Context, id, message string) (Run, error) {
-	return s.SteerRunByActor(ctx, id, "human", message, false)
+	return s.SteerRunByActor(ctx, id, "human", message)
 }
 
 // SteerRunByActor atomically wakes a terminal or idle run in its warm session and existing worktree
 // inside a single BEGIN IMMEDIATE transaction with CAS status check (zero lost turns).
-func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, bumpAutoSteer bool) (Run, error) {
+// Crucially, runs.goal remains immutable (the original objective); new turn prompts live in turns_json.
+func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string) (Run, error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return Run{}, errors.New("steer message is required")
@@ -762,16 +792,13 @@ func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, 
 		CreatedAt: now,
 	}
 	r.Turns = append(r.Turns, nextTurn)
-	if bumpAutoSteer {
-		r.AutoSteered++
-	}
 	prio := 90
 	if r.Depth > 0 {
 		prio = 95
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET goal=?, turns_json=?, auto_steered=?, status='pending', priority=?, claimed_by='', output='', last_error='', finished_at='', updated_at=?
-		WHERE id=? AND status=?`, message, marshalJSON(r.Turns), r.AutoSteered, prio, formatTime(now), id, string(origStatus))
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', output='', last_error='', finished_at='', updated_at=?
+		WHERE id=? AND status=?`, marshalJSON(r.Turns), prio, formatTime(now), id, string(origStatus))
 	if err != nil {
 		return Run{}, err
 	}
@@ -781,7 +808,6 @@ func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, 
 	if err := tx.Commit(); err != nil {
 		return Run{}, err
 	}
-	r.Goal = message
 	r.Output = ""
 	r.Status = RunPending
 	r.Priority = prio
@@ -904,15 +930,19 @@ func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatu
 
 // ---------------- Global Blackboard & Peer Mailbox ----------------
 
+const postSelectCols = `seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, no_wake, delivered_to_json, created_at`
+
 func scanPost(row interface{ Scan(...any) error }) (Post, error) {
 	var p Post
+	var noWake int
 	var deliveredJSON, cr string
 	if err := row.Scan(
 		&p.Seq, &p.ProjectID, &p.RootRunID, &p.Channel, &p.FromRun, &p.ToRun,
-		&p.Kind, &p.Tag, &p.Ref, &p.Body, &deliveredJSON, &cr,
+		&p.Kind, &p.Tag, &p.Ref, &p.Body, &noWake, &deliveredJSON, &cr,
 	); err != nil {
 		return Post{}, err
 	}
+	p.NoWake = noWake != 0
 	p.DeliveredTo = unmarshalStringSlice(deliveredJSON)
 	p.CreatedAt = parseTime(cr)
 	return p, nil
@@ -931,17 +961,24 @@ func (s *Store) PostMessage(ctx context.Context, p Post) (Post, error) {
 	if p.Kind == "" {
 		p.Kind = "post"
 	}
+	if p.Kind == "ack" || p.Kind == "fyi" {
+		p.NoWake = true
+	}
 	if p.RootRunID == "" && strings.HasPrefix(p.FromRun, "run_") {
 		p.RootRunID = s.ResolveRootRunID(ctx, p.FromRun)
 	}
 	if len(p.DeliveredTo) == 0 && p.FromRun != "" {
 		p.DeliveredTo = []string{p.FromRun}
 	}
+	noWakeInt := 0
+	if p.NoWake {
+		noWakeInt = 1
+	}
 	p.CreatedAt = time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO posts(project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-		p.ProjectID, p.RootRunID, p.Channel, p.FromRun, p.ToRun, p.Kind, p.Tag, p.Ref, p.Body, marshalJSON(p.DeliveredTo), formatTime(p.CreatedAt),
+		INSERT INTO posts(project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, no_wake, delivered_to_json, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		p.ProjectID, p.RootRunID, p.Channel, p.FromRun, p.ToRun, p.Kind, p.Tag, p.Ref, p.Body, noWakeInt, marshalJSON(p.DeliveredTo), formatTime(p.CreatedAt),
 	)
 	if err != nil {
 		return Post{}, err
@@ -955,7 +992,7 @@ func (s *Store) ListTeamPosts(ctx context.Context, rootRunID string) ([]Post, er
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at
+		SELECT `+postSelectCols+`
 		FROM posts WHERE root_run_id=? ORDER BY seq ASC LIMIT 200`, rootRunID)
 	if err != nil {
 		return nil, err
@@ -999,7 +1036,7 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 		clauses = append(clauses, "seq>?")
 		args = append(args, sinceSeq)
 	}
-	q := `SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at FROM posts`
+	q := `SELECT ` + postSelectCols + ` FROM posts`
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}

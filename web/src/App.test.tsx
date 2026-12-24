@@ -171,6 +171,22 @@ describe("Agent Ensemble Nova UI", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
+    window.scrollTo = vi.fn();
+    if (typeof window.PointerEvent === "undefined") {
+      class PolyfillPointerEvent extends MouseEvent {
+        pointerId: number;
+        pointerType: string;
+        constructor(type: string, params: PointerEventInit = {}) {
+          super(type, params);
+          this.pointerId = params.pointerId ?? 1;
+          this.pointerType = params.pointerType ?? "mouse";
+        }
+      }
+      (
+        window as unknown as { PointerEvent: typeof PolyfillPointerEvent }
+      ).PointerEvent = PolyfillPointerEvent;
+    }
+
     useEnsembleStore.setState({
       overview: {
         stats: {
@@ -423,5 +439,313 @@ describe("Agent Ensemble Nova UI", () => {
     // Open Cmd+/ Shortcuts reference dialog
     fireEvent.keyDown(window, { key: "/", metaKey: true });
     expect(await screen.findByText("键盘快捷键")).toBeInTheDocument();
+  });
+
+  it("renders infinite multi-agent topology canvas with dispatch, peer mail, and shared board nodes", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    // Switch to Infinite Topology Canvas view
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    expect(useEnsembleStore.getState().viewMode).toBe("topology");
+    const canvas = await screen.findByTestId("topology-canvas");
+    expect(canvas).toBeInTheDocument();
+    expect(screen.getByText("QUIESCENCE & GUARD")).toBeInTheDocument();
+    expect(screen.getByText(/自治决策已归档 STATE\.md/)).toBeInTheDocument();
+
+    // P0: Simulate real browser W3C pointerdown -> pointerup -> click sequence WITH setPointerCapture spy
+    // verifying setPointerCapture is NOT called on click (< 6px threshold) so card onClick ALWAYS opens the drawer!
+    const captureSpy = vi.fn();
+    const releaseSpy = vi.fn();
+    canvas.setPointerCapture = captureSpy;
+    canvas.releasePointerCapture = releaseSpy;
+
+    const peerCard = canvas.querySelector(
+      '[data-topo-node="run_child1"]',
+    ) as HTMLElement;
+    expect(peerCard).toBeTruthy();
+
+    fireEvent.pointerDown(peerCard, {
+      button: 0,
+      pointerId: 1,
+      clientX: 300,
+      clientY: 240,
+    });
+    fireEvent.pointerMove(canvas, {
+      pointerId: 1,
+      clientX: 302,
+      clientY: 241,
+    }); // < 6px micro-jitter
+    expect(captureSpy).not.toHaveBeenCalled();
+    fireEvent.pointerUp(canvas, {
+      pointerId: 1,
+      clientX: 302,
+      clientY: 241,
+    });
+    fireEvent.click(peerCard);
+
+    expect(useEnsembleStore.getState().viewMode).toBe("topology");
+    const drawer = await screen.findByTestId("topology-inspector-drawer");
+    expect(drawer).toBeInTheDocument();
+    expect(screen.getByText("TEAMMATE")).toBeInTheDocument();
+    expect(screen.getByText(/认领与指派任务/)).toBeInTheDocument();
+
+    // P0: Click first-class Task DAG card on canvas -> drawer switches to TASK DAG NODE
+    const taskCard = canvas.querySelector(
+      '[data-topo-node="task:task_1"]',
+    ) as HTMLElement;
+    expect(taskCard).toBeTruthy();
+    fireEvent.pointerDown(taskCard, { button: 0, pointerId: 2, clientX: 500, clientY: 240 });
+    fireEvent.pointerUp(canvas, { pointerId: 2, clientX: 500, clientY: 240 });
+    fireEvent.click(taskCard);
+    expect(await screen.findByText("TASK DAG NODE")).toBeInTheDocument();
+    expect(screen.getByText(/0 busy errors across 500 concurrent transactions/)).toBeInTheDocument();
+
+    // P0: Real drag (>= 6px) lazily acquires setPointerCapture, updates node coordinates, suppresses ghost click, and enables Auto reset
+    const origLeft = peerCard.style.left;
+    fireEvent.pointerDown(peerCard, {
+      button: 0,
+      pointerId: 3,
+      clientX: 300,
+      clientY: 240,
+    });
+    fireEvent.pointerMove(canvas, {
+      pointerId: 3,
+      clientX: 360,
+      clientY: 280,
+    });
+    expect(captureSpy).toHaveBeenCalledTimes(1);
+    fireEvent.pointerUp(canvas, {
+      pointerId: 3,
+      clientX: 360,
+      clientY: 280,
+    });
+    // Immediate post-drag synthetic click on peerCard MUST be suppressed (drawer stays on TASK DAG NODE)
+    fireEvent.click(peerCard);
+    expect(screen.getByText("TASK DAG NODE")).toBeInTheDocument();
+    expect(peerCard.style.left).not.toBe(origLeft);
+    fireEvent.click(screen.getByTitle("恢复自动拓扑排布"));
+    expect(peerCard.style.left).toBe(origLeft);
+
+    // P1: Fresh pointerdown + click on Edge Protocol Pill (`质询唤醒`) opens EDGE PROTOCOL drawer immediately
+    const edgePill = canvas.querySelector(
+      "[data-topo-edge-pill]",
+    ) as HTMLElement;
+    expect(edgePill).toBeTruthy();
+    fireEvent.pointerDown(edgePill, { button: 0, pointerId: 4, clientX: 340, clientY: 220 });
+    fireEvent.pointerUp(edgePill, { button: 0, pointerId: 4, clientX: 340, clientY: 220 });
+    fireEvent.click(edgePill);
+    expect(await screen.findByText("EDGE PROTOCOL")).toBeInTheDocument();
+
+    // P1: Switch to Temporal Causality Swimlane mode (`多轮唤醒因果泳道`) and click a Turn block
+    fireEvent.click(screen.getByRole("button", { name: /多轮唤醒因果泳道/ }));
+    expect(canvas.getAttribute("data-visual-mode")).toBe("swimlane");
+    expect(await screen.findByText("TEAM LEAD")).toBeInTheDocument();
+    const turnBlock = canvas.querySelector(
+      '[data-topo-node="turn:run_root1:1"]',
+    ) as HTMLElement;
+    expect(turnBlock).toBeTruthy();
+    fireEvent.click(turnBlock);
+    expect(await screen.findByText("TURN #1")).toBeInTheDocument();
+
+    // Escape closes the drawer cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("topology-inspector-drawer"),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("P2/P3: covers Kanban card click-to-open, workspace teammate row click, Composer NovaSelect/Verify/IME guards, shortcuts, and empty/error states", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    // 1. P2: Workspace teammate row click -> switches to child -> "返回主控任务" returns to root -> RightInspector "无限拓扑图" opens canvas
+    const mateRowBtn = screen
+      .getAllByText("advocate-single-conn")
+      .find((el) => el.closest("section"))!;
+    fireEvent.click(mateRowBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_child1");
+    const backBtn = await screen.findByRole("button", {
+      name: /返回主控任务/,
+    });
+    fireEvent.click(backBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_root1");
+
+    fireEvent.click(screen.getByRole("button", { name: /无限拓扑图/ }));
+    expect(useEnsembleStore.getState().viewMode).toBe("topology");
+
+    // 2. P3: Topology "实时运行" shows active run_pend1; when all runs are terminal, shows empty state & fallback button
+    fireEvent.click(screen.getByRole("button", { name: /实时运行/ }));
+    await waitFor(() => {
+      const liveCanvas = screen.getByTestId("topology-canvas");
+      expect(
+        liveCanvas.querySelector('[data-topo-node="run_pend1"]'),
+      ).toBeTruthy();
+    });
+
+    const curOv = useEnsembleStore.getState().overview;
+    useEnsembleStore.setState({
+      overview: {
+        ...curOv,
+        runs: curOv.runs.map((r) =>
+          r.id === "run_pend1" ? { ...r, status: "done" } : r,
+        ),
+      },
+    });
+    const fallbackAllBtn = await screen.findByRole("button", {
+      name: /查看全局 .* 组团队拓扑/,
+    });
+    fireEvent.click(fallbackAllBtn);
+    expect(await screen.findByText("QUIESCENCE & GUARD")).toBeInTheDocument();
+
+    // Double-clicking an agent node on Topology Canvas jumps straight into Workspace view for that run
+    const topoCanvas = screen.getByTestId("topology-canvas");
+    const childTopoNode = topoCanvas.querySelector(
+      '[data-topo-node="run_child1"]',
+    ) as HTMLElement;
+    fireEvent.doubleClick(childTopoNode);
+    expect(useEnsembleStore.getState().viewMode).toBe("workspace");
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_child1");
+
+    // Restore pending status for Kanban check
+    useEnsembleStore.setState({ overview: curOv });
+
+    // 3. P3: Global keyboard shortcuts Cmd+2 -> Cmd+3 (Kanban Board) -> Cmd+I (Inspector toggle) -> click Kanban card -> opens run in Workspace!
+    fireEvent.keyDown(window, { key: "2", metaKey: true });
+    expect(useEnsembleStore.getState().viewMode).toBe("topology");
+    fireEvent.keyDown(window, { key: "3", metaKey: true });
+    expect(useEnsembleStore.getState().viewMode).toBe("board");
+    const initialInspOpen = useEnsembleStore.getState().inspectorOpen;
+    fireEvent.keyDown(window, { key: "i", metaKey: true });
+    expect(useEnsembleStore.getState().inspectorOpen).toBe(!initialInspOpen);
+    fireEvent.keyDown(window, { key: "i", metaKey: true });
+
+    const queuedCards = await screen.findAllByText("queued-audit");
+    const kanbanCard = queuedCards.find((el) => !el.closest("aside"))!;
+    fireEvent.click(kanbanCard);
+    expect(useEnsembleStore.getState().viewMode).toBe("workspace");
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_pend1");
+
+    // Verify TopBar inspector toggle button reliably unmounts & remounts RightInspector across view transitions
+    expect(screen.getByText("当前任务拓扑")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "切换右侧检查器" }));
+    expect(screen.queryByText("当前任务拓扑")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "切换右侧检查器" }));
+    expect(await screen.findByText("当前任务拓扑")).toBeInTheDocument();
+
+    // 4. P2/P3: Cmd+N starts New Goal -> Verify gate drawer -> NovaSelect popover -> Shift+Enter & IME isComposing do NOT submit -> HTTP 500 surfaces toast without crashing
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(useEnsembleStore.getState().selectedRunId).toBeNull();
+
+    fireEvent.click(screen.getByTitle("设置自动验收测试命令"));
+    const verifyInput = await screen.findByPlaceholderText(/完成前必过验证命令/);
+    fireEvent.change(verifyInput, { target: { value: "go test -race ./..." } });
+
+    fireEvent.click(screen.getByTitle("推理模型"));
+    const sonnetOption = await screen.findByText("Sonnet 4.6");
+    fireEvent.click(sonnetOption);
+    expect(useEnsembleStore.getState().model).toBe("claude-sonnet-4-6");
+
+    const goalArea = screen.getByPlaceholderText(/输入任务目标/);
+    fireEvent.change(goalArea, { target: { value: "Run P3 matrix verification" } });
+    // Shift+Enter must NOT submit
+    fireEvent.keyDown(goalArea, { key: "Enter", shiftKey: true });
+    // IME composition Enter must NOT submit
+    fireEvent.keyDown(goalArea, { key: "Enter", isComposing: true });
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      "/api/runs",
+      expect.objectContaining({ method: "POST" }),
+    );
+
+    // P3: Simulate HTTP 500 backend error on POST /api/runs -> surfaces non-crashing error toast
+    fetchMock.mockImplementationOnce(async () => ({
+      ok: false,
+      status: 500,
+      text: async () => "simulated sqlite busy timeout",
+    }));
+    fireEvent.keyDown(goalArea, { key: "Enter" });
+    expect(
+      await screen.findByText(/simulated sqlite busy timeout/),
+    ).toBeInTheDocument();
+  });
+
+  it("renders live motion indicators, tool sheen bar, and elapsed clock on actively running cards across Topology & Kanban", async () => {
+    const tenSecAgo = new Date(Date.now() - 10_000).toISOString();
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: base.runs.map((r) =>
+              r.id === "run_root1"
+                ? {
+                    ...r,
+                    status: "running",
+                    duration_ms: 60_000,
+                    updated_at: tenSecAgo,
+                    turns: [
+                      {
+                        seq: 1,
+                        prompt: r.goal,
+                        created_by: "human",
+                        created_at: tenSecAgo,
+                      },
+                    ],
+                  }
+                : r,
+            ),
+            tasks: base.tasks.map((t) => ({ ...t, status: "in_progress" })),
+          }),
+        };
+      }
+      if (url.includes("/api/runs/run_root1/live")) {
+        return {
+          ok: true,
+          json: async () => ({
+            log: "[tool: Bash — Re-snapshot outdated packages]",
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(<App />);
+    await screen.findByText("Agent Ensemble");
+
+    // Topology view: selected running Lead card retains .is-running alongside .is-selected + live tool strip + radar ping + wave bars
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+    const leadCard = canvas.querySelector(
+      '[data-topo-node="run_root1"]',
+    ) as HTMLElement;
+    expect(leadCard).toHaveClass("is-running");
+    expect(leadCard).toHaveClass("is-selected");
+    expect(leadCard.querySelector(".nova-radar-ring")).toBeTruthy();
+    expect(leadCard.querySelector(".nova-wave-bar")).toBeTruthy();
+
+    const strip = await screen.findByTestId("live-tool-strip-run_root1");
+    expect(strip).toHaveClass("nova-live-tool-bar");
+    await waitFor(() => {
+      expect(strip.textContent).toContain("Bash — Re-snapshot outdated packages");
+    });
+    // Base 60s + ~10s live turn elapsed => >= 1m 10s
+    expect(leadCard.textContent).toMatch(/1m 1\ds/);
+
+    // In-progress Task DAG card also gets .is-running + radar ping
+    const taskCard = canvas.querySelector(
+      '[data-topo-node="task:task_1"]',
+    ) as HTMLElement;
+    expect(taskCard).toHaveClass("is-running");
+    expect(taskCard.querySelector(".nova-radar-ring")).toBeTruthy();
+
+    // Kanban view: running card gets .nova-running-card + wave equalizer
+    fireEvent.click(screen.getByRole("button", { name: "看板" }));
+    await screen.findByText("自治讨论 / 执行中");
+    expect(document.querySelector(".nova-running-card")).toBeTruthy();
   });
 });

@@ -1,5 +1,11 @@
 export type RunMode = "team" | "solo";
-export type SandboxMode = "worktree" | "readonly" | "orbstack" | "none" | "";
+export type SandboxMode =
+  | "worktree"
+  | "isolated"
+  | "readonly"
+  | "orbstack"
+  | "none"
+  | "";
 
 export type RunStatus =
   | "pending"
@@ -53,7 +59,6 @@ export interface Run {
   parent_run_id?: string;
   depth: number;
   mode?: RunMode;
-  auto_steered?: number;
   label?: string;
   goal: string;
   turns?: RunTurn[];
@@ -88,6 +93,10 @@ export type PostKind =
   | "hypothesis"
   | "critique"
   | "rebuttal"
+  | "question"
+  | "blocker"
+  | "ack"
+  | "fyi"
   | "decision";
 
 export interface Post {
@@ -101,6 +110,7 @@ export interface Post {
   tag?: string;
   ref?: string;
   body: string;
+  no_wake?: boolean;
   delivered_to?: string[];
   created_at: string;
 }
@@ -113,6 +123,7 @@ export interface TeamTask {
   body?: string;
   status: TaskStatus;
   priority: number;
+  assignee?: string;
   owner_run_id?: string;
   blocked_by?: string[];
   result?: string;

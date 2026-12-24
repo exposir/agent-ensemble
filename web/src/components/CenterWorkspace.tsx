@@ -20,11 +20,13 @@ import {
 
 import { api } from "../lib/api";
 import {
+  collectTeamRuns,
   fmtDur,
   fmtTok,
   isManagedWorktree,
   isTerminalStatus,
   relTime,
+  resolveRootRun,
   runRootGoal,
   statusLabel,
   statusTone,
@@ -161,30 +163,41 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     [curRun, overview.runs],
   );
 
-  const childRuns = useMemo(
-    () =>
-      curRun
-        ? overview.runs.filter((r) => r.parent_run_id === curRun.id)
-        : [],
+  const rootRun = useMemo(
+    () => resolveRootRun(overview.runs, curRun),
     [curRun, overview.runs],
   );
 
-  const rootRunId = curRun?.parent_run_id || curRun?.id || "";
+  const teamMembers = useMemo(
+    () => collectTeamRuns(overview.runs, curRun),
+    [curRun, overview.runs],
+  );
+
+  const childRuns = useMemo(
+    () =>
+      !curRun
+        ? []
+        : curRun.id === rootRun?.id
+          ? teamMembers.filter((r) => r.id !== rootRun.id)
+          : overview.runs.filter((r) => r.parent_run_id === curRun.id),
+    [curRun, overview.runs, rootRun?.id, teamMembers],
+  );
+
+  const rootRunId = rootRun?.id || "";
 
   const teamPosts = useMemo(() => {
     if (!rootRunId) return [];
-    const childIds = new Set(childRuns.map((c) => c.id));
+    const memberIds = new Set(teamMembers.map((m) => m.id));
     return overview.posts
       .filter(
         (p) =>
           p.root_run_id === rootRunId ||
           p.channel === `team:${rootRunId}` ||
-          p.from_run === curRun?.id ||
-          childIds.has(p.from_run),
+          memberIds.has(p.from_run),
       )
       .slice()
       .reverse();
-  }, [childRuns, curRun?.id, overview.posts, rootRunId]);
+  }, [overview.posts, rootRunId, teamMembers]);
 
   const decisionPosts = useMemo(
     () => teamPosts.filter((p) => p.kind === "decision"),
@@ -539,11 +552,15 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                               {childRuns.map((c) => (
                                 <div
                                   key={c.id}
-                                  className="group flex items-center gap-2 px-3.5 py-2 hover:bg-[var(--surface-hover)]"
+                                  onClick={() => selectRun(c.id)}
+                                  className="group flex cursor-pointer items-center gap-2 px-3.5 py-2 hover:bg-[var(--surface-hover)]"
                                 >
                                   <button
                                     type="button"
-                                    onClick={() => selectRun(c.id)}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      selectRun(c.id);
+                                    }}
                                     className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left text-[12px]"
                                   >
                                     <StatusDot status={c.status} />
@@ -564,7 +581,10 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                                     <Button
                                       variant="ghost"
                                       size="xs"
-                                      onClick={() => setMailTarget(c)}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setMailTarget(c);
+                                      }}
                                       title={`直接发邮件给 ${c.label || c.id}`}
                                       className="opacity-0 transition-opacity group-hover:opacity-100"
                                     >

@@ -9,16 +9,20 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
+
+var wtCreateMu sync.Mutex
 
 type Lease struct {
 	Mode          store.SandboxMode
 	WorkDir       string
 	BranchName    string
 	RepoRoot      string
+	BaseSHA       string
 	ManagedWT     bool
 	ProtectedRefs map[string]string
 }
@@ -114,12 +118,23 @@ func shortSHA(s string) string {
 // On real Git repositories, SandboxNone is automatically upgraded to SandboxWorktree
 // so autonomous agents never mutate the main working tree directly.
 func Prepare(ctx context.Context, homeDir, projectPath, runID string, mode store.SandboxMode) (*Lease, error) {
+	return PrepareWithBase(ctx, homeDir, projectPath, runID, "HEAD", mode)
+}
+
+// PrepareWithBase creates or attaches to a managed git worktree keyed by sandboxID,
+// branching from baseRef (falling back to HEAD if baseRef does not exist yet).
+// Serialized via wtCreateMu so concurrent teammates sharing a team-scoped sandboxID
+// attach cleanly without racing on `git worktree add`.
+func PrepareWithBase(ctx context.Context, homeDir, projectPath, sandboxID, baseRef string, mode store.SandboxMode) (*Lease, error) {
 	abs, err := filepath.Abs(projectPath)
 	if err != nil {
 		return nil, err
 	}
 	gitRepo := isGitRepo(ctx, abs)
 	if mode == "" || (mode == store.SandboxNone && gitRepo) {
+		mode = store.SandboxWorktree
+	}
+	if mode == store.SandboxIsolated {
 		mode = store.SandboxWorktree
 	}
 	snaps := snapshotProtectedRefs(ctx, abs)
@@ -130,41 +145,63 @@ func Prepare(ctx context.Context, homeDir, projectPath, runID string, mode store
 		return &Lease{Mode: mode, WorkDir: abs, RepoRoot: abs}, nil
 	}
 
+	wtCreateMu.Lock()
+	defer wtCreateMu.Unlock()
+
 	wtRoot := filepath.Join(homeDir, "worktrees")
 	if err := os.MkdirAll(wtRoot, 0o755); err != nil {
 		return nil, err
 	}
-	wtPath := filepath.Join(wtRoot, runID)
-	branch := "ensemble/" + runID
+	wtPath := filepath.Join(wtRoot, sandboxID)
+	branch := "ensemble/" + sandboxID
 
+	baseSHA, _ := gitOut(ctx, abs, "rev-parse", "--verify", "-q", "HEAD")
 	if st, err := os.Stat(wtPath); err == nil && st.IsDir() {
 		return &Lease{
 			Mode:          mode,
 			WorkDir:       wtPath,
 			BranchName:    branch,
 			RepoRoot:      abs,
+			BaseSHA:       baseSHA,
 			ManagedWT:     true,
 			ProtectedRefs: snaps,
 		}, nil
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "-b", branch, wtPath, "HEAD")
+	startPoint := strings.TrimSpace(baseRef)
+	if startPoint == "" {
+		startPoint = "HEAD"
+	} else if startPoint != "HEAD" {
+		if _, verr := gitOut(ctx, abs, "rev-parse", "--verify", "-q", startPoint); verr != nil {
+			startPoint = "HEAD"
+		}
+	}
+	if spSHA, serr := gitOut(ctx, abs, "rev-parse", "--verify", "-q", startPoint); serr == nil && spSHA != "" {
+		baseSHA = spSHA
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "-b", branch, wtPath, startPoint)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		cmd2 := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "--detach", wtPath, "HEAD")
-		stderr.Reset()
-		cmd2.Stderr = &stderr
-		if err2 := cmd2.Run(); err2 != nil {
-			return nil, fmt.Errorf("git worktree add failed: %w: %s", err2, strings.TrimSpace(stderr.String()))
+		// Branch ensemble/<sandboxID> may already exist from a prior cleaned worktree; try attaching it before detaching.
+		cmdExisting := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", wtPath, branch)
+		if errEx := cmdExisting.Run(); errEx != nil {
+			cmd2 := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "--detach", wtPath, startPoint)
+			stderr.Reset()
+			cmd2.Stderr = &stderr
+			if err2 := cmd2.Run(); err2 != nil {
+				return nil, fmt.Errorf("git worktree add failed: %w: %s", err2, strings.TrimSpace(stderr.String()))
+			}
+			branch = ""
 		}
-		branch = ""
 	}
 	return &Lease{
 		Mode:          mode,
 		WorkDir:       wtPath,
 		BranchName:    branch,
 		RepoRoot:      abs,
+		BaseSHA:       baseSHA,
 		ManagedWT:     true,
 		ProtectedRefs: snaps,
 	}, nil
@@ -182,12 +219,24 @@ func (l *Lease) ChangedFiles(ctx context.Context) ([]string, error) {
 	if l == nil || !isGitRepo(ctx, l.WorkDir) {
 		return nil, nil
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", l.WorkDir, "status", "--porcelain")
+	seen := make(map[string]struct{})
+	var files []string
+	addFile := func(raw string) {
+		f := strings.TrimSpace(raw)
+		if f == "" {
+			return
+		}
+		if _, ok := seen[f]; !ok {
+			seen[f] = struct{}{}
+			files = append(files, f)
+		}
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "-C", l.WorkDir, "status", "--porcelain", "-uall")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
-	var files []string
 	for _, line := range strings.Split(string(out), "\n") {
 		if len(line) < 4 {
 			continue
@@ -196,8 +245,14 @@ func (l *Lease) ChangedFiles(ctx context.Context) ([]string, error) {
 		if idx := strings.Index(f, " -> "); idx >= 0 {
 			f = f[idx+4:]
 		}
-		if f != "" {
-			files = append(files, f)
+		addFile(f)
+	}
+
+	if l.ManagedWT && l.BaseSHA != "" {
+		if diffOut, derr := gitOut(ctx, l.WorkDir, "diff", "--name-only", l.BaseSHA+"...HEAD"); derr == nil && diffOut != "" {
+			for _, line := range strings.Split(diffOut, "\n") {
+				addFile(line)
+			}
 		}
 	}
 	return files, nil

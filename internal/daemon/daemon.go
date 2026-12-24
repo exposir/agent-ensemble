@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -357,7 +359,41 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	if run.WorktreePath != "" && (mode == store.SandboxReadonly || mode == store.SandboxNone) {
 		basePath = run.WorktreePath
 	}
-	lease, err := sandbox.Prepare(ctx, d.store.HomeDir(), basePath, run.ID, mode)
+
+	// Team-Scoped Shared Worktree Topology:
+	// Teammates in an active Team share the Team Root's isolated worktree (`ensemble/<root_id>`)
+	// by default so multi-agent code edits, reviews, Diff, and Land operate on one unified tree.
+	// Explicit `--isolated` (`SandboxIsolated`) branches a sub-worktree off the team branch instead.
+	sandboxID := run.ID
+	baseRef := "HEAD"
+	if run.Depth > 0 {
+		rootID := d.store.ResolveRootRunID(ctx, run.ID)
+		if root, rerr := d.store.GetRun(ctx, rootID); rerr == nil && root.ProjectID == run.ProjectID && root.Mode == store.RunModeTeam {
+			switch mode {
+			case "", store.SandboxWorktree, store.SandboxNone:
+				sandboxID = root.ID
+			case store.SandboxIsolated:
+				sandboxID = run.ID
+				if root.BranchName != "" {
+					baseRef = root.BranchName
+				} else {
+					baseRef = "ensemble/" + root.ID
+				}
+			case store.SandboxReadonly:
+				if basePath == proj.Path {
+					if root.WorktreePath != "" {
+						basePath = root.WorktreePath
+					} else {
+						cand := filepath.Join(d.store.HomeDir(), "worktrees", root.ID)
+						if st, serr := os.Stat(cand); serr == nil && st.IsDir() {
+							basePath = cand
+						}
+					}
+				}
+			}
+		}
+	}
+	lease, err := sandbox.PrepareWithBase(ctx, d.store.HomeDir(), basePath, sandboxID, baseRef, mode)
 	if err != nil {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", "sandbox prepare failed: "+err.Error(), 0, 0)
 		return
@@ -385,11 +421,12 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 
 	meter, _ := d.store.GetMeter(ctx, proj.ID, run.ID)
 	resp, runErr := d.runner.Run(runCtx, runner.Request{
-		HomeDir: d.store.HomeDir(),
-		Project: proj,
-		Run:     run,
-		WorkDir: lease.WorkDir,
-		Meter:   meter,
+		HomeDir:   d.store.HomeDir(),
+		Project:   proj,
+		Run:       run,
+		RootRunID: d.store.ResolveRootRunID(ctx, run.ID),
+		WorkDir:   lease.WorkDir,
+		Meter:     meter,
 	})
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
 

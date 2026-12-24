@@ -249,7 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private func openDashboardURL() {
         guard let url = URL(string: daemonOrigin) else { return }
         loadedDashboard = true
-        webView.load(URLRequest(url: url))
+        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        webView.load(req)
     }
 
     private func pollStatus() {
@@ -365,7 +366,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let wsItem = NSMenuItem(title: "工作台视图", action: #selector(switchWorkspaceView), keyEquivalent: "1")
         wsItem.target = self
         viewMenu.addItem(wsItem)
-        let boardItem = NSMenuItem(title: "看板视图", action: #selector(switchBoardView), keyEquivalent: "2")
+        let topoItem = NSMenuItem(title: "无限拓扑图画布", action: #selector(switchTopologyView), keyEquivalent: "2")
+        topoItem.target = self
+        viewMenu.addItem(topoItem)
+        let boardItem = NSMenuItem(title: "队列看板视图", action: #selector(switchBoardView), keyEquivalent: "3")
         boardItem.target = self
         viewMenu.addItem(boardItem)
         let inspItem = NSMenuItem(title: "切换右侧检查器", action: #selector(toggleInspectorView), keyEquivalent: "i")
@@ -410,7 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     @objc private func reloadPage() {
         if loadedDashboard {
-            webView.reload()
+            webView.reloadFromOrigin()
         } else {
             ensureDaemonAndLoad()
         }
@@ -454,10 +458,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         )
     }
 
-    @objc private func switchBoardView() {
+    @objc private func switchTopologyView() {
         showMainWindow()
         webView.evaluateJavaScript(
             "window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true }));",
+            completionHandler: nil
+        )
+    }
+
+    @objc private func switchBoardView() {
+        showMainWindow()
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', metaKey: true }));",
             completionHandler: nil
         )
     }

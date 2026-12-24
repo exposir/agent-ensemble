@@ -19,6 +19,7 @@ type SandboxMode string
 
 const (
 	SandboxWorktree SandboxMode = "worktree"
+	SandboxIsolated SandboxMode = "isolated"
 	SandboxReadonly SandboxMode = "readonly"
 	SandboxOrbStack SandboxMode = "orbstack"
 	SandboxNone     SandboxMode = "none"
@@ -108,7 +109,6 @@ type Run struct {
 	ParentRunID  string      `json:"parent_run_id,omitempty"`
 	Depth        int         `json:"depth"`
 	Mode         RunMode     `json:"mode,omitempty"`
-	AutoSteered  int         `json:"auto_steered,omitempty"`
 	Label        string      `json:"label,omitempty"`
 	Goal         string      `json:"goal"`
 	Turns        []RunTurn   `json:"turns,omitempty"`
@@ -149,11 +149,12 @@ type Post struct {
 	Tag         string    `json:"tag,omitempty"`
 	Ref         string    `json:"ref,omitempty"`
 	Body        string    `json:"body"`
+	NoWake      bool      `json:"no_wake,omitempty"`
 	DeliveredTo []string  `json:"delivered_to,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// TeamTask is a shared work item on a team's self-claim task board with optional dependencies.
+// TeamTask is a shared work item on a team's self-claim task board with optional dependencies and role/peer affinity.
 type TeamTask struct {
 	ID         string     `json:"id"`
 	RootRunID  string     `json:"root_run_id"`
@@ -162,6 +163,7 @@ type TeamTask struct {
 	Body       string     `json:"body,omitempty"`
 	Status     TaskStatus `json:"status"`
 	Priority   int        `json:"priority"`
+	Assignee   string     `json:"assignee,omitempty"`
 	OwnerRunID string     `json:"owner_run_id,omitempty"`
 	BlockedBy  []string   `json:"blocked_by,omitempty"`
 	Result     string     `json:"result,omitempty"`

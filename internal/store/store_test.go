@@ -231,8 +231,8 @@ func TestSteerRunPreservesWorktreeAndBumpsPriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if steered.Status != RunPending || steered.Priority != 90 || steered.Goal != "follow-up fix" || steered.WorktreePath != "/tmp/wt/run_x" {
-		t.Fatalf("unexpected steered run: %+v", steered)
+	if steered.Status != RunPending || steered.Priority != 90 || steered.Goal != "initial goal" || steered.WorktreePath != "/tmp/wt/run_x" {
+		t.Fatalf("unexpected steered run (expected immutable goal): %+v", steered)
 	}
 	if len(steered.Turns) != 2 || steered.Turns[0].Prompt != "initial goal" || steered.Turns[0].Output != "turn1 output" || steered.Turns[1].Prompt != "follow-up fix" {
 		t.Fatalf("expected 2 preserved turns, got %+v", steered.Turns)
@@ -296,5 +296,90 @@ func TestLegacyDatabaseSeamlessMigration(t *testing.T) {
 	defer st2.Close()
 	if _, err := st2.PostMessage(context.Background(), Post{RootRunID: "run_1", Kind: "decision", Body: "migrated ok"}); err != nil {
 		t.Fatalf("post after migration failed: %v", err)
+	}
+}
+
+func TestIdleDependencyFailedPropagationStarvationAndAssigneeAffinity(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	proj, err := st.UpsertProject(ctx, Project{
+		Name:        "sched",
+		Path:        t.TempDir(),
+		MaxParallel: 4,
+		MaxDepth:    3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 40 high-priority blocked runs must NOT starve a runnable priority-50 run (no LIMIT 32 starvation).
+	blocker, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "long-running", Status: RunRunning})
+	for i := 0; i < 40; i++ {
+		_, _ = st.CreateRun(ctx, Run{
+			ProjectID: proj.ID,
+			Goal:      "blocked-high-prio",
+			Priority:  99,
+			DependsOn: []string{blocker.ID},
+		})
+	}
+	runnable, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "runnable-50", Priority: 50})
+	claimed, err := st.ClaimNextRun(ctx, "slot-starve-check")
+	if err != nil || claimed == nil || claimed.ID != runnable.ID {
+		t.Fatalf("expected runnable run %s not starved by 40 blocked runs, got %+v err=%v", runnable.ID, claimed, err)
+	}
+	_ = st.UpdateRunStatus(ctx, runnable.ID, RunDone, "", "", "ok", "", 0, 1)
+
+	// 2. Persistent teammate entering 'idle' satisfies DependsOn (eliminating verifier deadlock).
+	collector, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Depth: 1, Label: "cli-runtimes", Goal: "collect", Status: RunIdle})
+	verifierRun, _ := st.CreateRun(ctx, Run{
+		ProjectID: proj.ID,
+		Depth:     1,
+		Label:     "verifier",
+		Goal:      "verify",
+		Priority:  80,
+		DependsOn: []string{collector.ID},
+	})
+
+	// 3. Failed dependency immediately fails downstream pending run instead of hanging in pending forever.
+	failedUpstream, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Goal: "boom", Status: RunFailed, LastError: "upstream crash"})
+	doomedDownstream, _ := st.CreateRun(ctx, Run{
+		ProjectID: proj.ID,
+		Goal:      "depends-on-failed",
+		Priority:  95,
+		DependsOn: []string{failedUpstream.ID},
+	})
+
+	gotVerifier, err := st.ClaimNextRun(ctx, "slot-verifier")
+	if err != nil || gotVerifier == nil || gotVerifier.ID != verifierRun.ID {
+		t.Fatalf("expected idle dependency to unblock verifier %s, got %+v err=%v", verifierRun.ID, gotVerifier, err)
+	}
+	gotDoomed, _ := st.GetRun(ctx, doomedDownstream.ID)
+	if gotDoomed.Status != RunFailed || !strings.Contains(gotDoomed.LastError, "blocked by dependency") {
+		t.Fatalf("expected doomed downstream run immediately marked failed, got status=%s err=%q", gotDoomed.Status, gotDoomed.LastError)
+	}
+
+	// 4. TeamTask Assignee affinity: collector cannot steal verifier's task.
+	vTask, err := st.CreateTeamTask(ctx, TeamTask{
+		RootRunID: "run_team1",
+		ProjectID: proj.ID,
+		Title:     "Adversarial cross-verification",
+		Assignee:  "verifier",
+		CreatedBy: "run_team1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wildcard claim by collector returns nil (skips verifier's task).
+	if stolen, err := st.ClaimTeamTask(ctx, "run_team1", collector.ID, ""); err != nil || stolen != nil {
+		t.Fatalf("collector must not steal verifier-assigned task via wildcard claim, got %+v err=%v", stolen, err)
+	}
+	// Explicit claim by collector returns clear assignment error.
+	if _, err := st.ClaimTeamTask(ctx, "run_team1", collector.ID, vTask.ID); err == nil {
+		t.Fatal("expected error when collector explicitly claims verifier-assigned task")
+	}
+	// Verifier claims its assigned task cleanly.
+	if owned, err := st.ClaimTeamTask(ctx, "run_team1", verifierRun.ID, ""); err != nil || owned == nil || owned.ID != vTask.ID {
+		t.Fatalf("expected verifier to claim assigned task %s, got %+v err=%v", vTask.ID, owned, err)
 	}
 }

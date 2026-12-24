@@ -32,24 +32,27 @@ func (s *Store) CreateTeamTask(ctx context.Context, t TeamTask) (TeamTask, error
 		t.CreatedBy = "human"
 	}
 	now := time.Now().UTC()
+	t.Assignee = strings.TrimSpace(t.Assignee)
 	t.CreatedAt = now
 	t.UpdatedAt = now
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO team_tasks(id, root_run_id, project_id, title, body, status, priority, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO team_tasks(id, root_run_id, project_id, title, body, status, priority, assignee, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		t.ID, t.RootRunID, t.ProjectID, t.Title, t.Body, string(t.Status), t.Priority,
-		t.OwnerRunID, marshalJSON(t.BlockedBy), t.Result, t.CreatedBy,
+		t.Assignee, t.OwnerRunID, marshalJSON(t.BlockedBy), t.Result, t.CreatedBy,
 		formatTime(t.CreatedAt), formatTime(t.UpdatedAt),
 	)
 	return t, err
 }
+
+const teamTaskSelectCols = `id, root_run_id, project_id, title, body, status, priority, assignee, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at`
 
 func scanTeamTask(row interface{ Scan(...any) error }) (TeamTask, error) {
 	var t TeamTask
 	var status, blockedJSON, cr, up string
 	if err := row.Scan(
 		&t.ID, &t.RootRunID, &t.ProjectID, &t.Title, &t.Body, &status, &t.Priority,
-		&t.OwnerRunID, &blockedJSON, &t.Result, &t.CreatedBy, &cr, &up,
+		&t.Assignee, &t.OwnerRunID, &blockedJSON, &t.Result, &t.CreatedBy, &cr, &up,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return TeamTask{}, ErrNotFound
@@ -65,7 +68,7 @@ func scanTeamTask(row interface{ Scan(...any) error }) (TeamTask, error) {
 
 func (s *Store) GetTeamTask(ctx context.Context, id string) (TeamTask, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, root_run_id, project_id, title, body, status, priority, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at
+		SELECT `+teamTaskSelectCols+`
 		FROM team_tasks WHERE id=?`, id)
 	return scanTeamTask(row)
 }
@@ -77,11 +80,11 @@ func (s *Store) ListTeamTasks(ctx context.Context, rootRunID string) ([]TeamTask
 	)
 	if rootRunID != "" {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, root_run_id, project_id, title, body, status, priority, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at
+			SELECT `+teamTaskSelectCols+`
 			FROM team_tasks WHERE root_run_id=? ORDER BY priority DESC, created_at ASC`, rootRunID)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
-			SELECT id, root_run_id, project_id, title, body, status, priority, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at
+			SELECT `+teamTaskSelectCols+`
 			FROM team_tasks ORDER BY created_at DESC LIMIT 200`)
 	}
 	if err != nil {
@@ -187,8 +190,26 @@ func (s *Store) ListUnblockedOpenTasks(ctx context.Context, rootRunID string) ([
 	return out, nil
 }
 
+// MatchTaskAssignee returns true if assignee is empty (open pool) or matches peer by ID, label, or "lead".
+func MatchTaskAssignee(assignee string, peer Run) bool {
+	assignee = strings.TrimSpace(assignee)
+	if assignee == "" {
+		return true
+	}
+	if strings.EqualFold(assignee, peer.ID) {
+		return true
+	}
+	if peer.Label != "" && strings.EqualFold(assignee, peer.Label) {
+		return true
+	}
+	if peer.Depth == 0 && (strings.EqualFold(assignee, "lead") || strings.EqualFold(assignee, "root")) {
+		return true
+	}
+	return false
+}
+
 // ClaimTeamTask atomically claims either a specific open unblocked task or the highest-priority
-// open unblocked task in rootRunID. Returns (nil, nil) if no unblocked open task is available.
+// open unblocked task in rootRunID eligible for ownerRunID. Returns (nil, nil) if none is available.
 func (s *Store) ClaimTeamTask(ctx context.Context, rootRunID, ownerRunID, taskID string) (*TeamTask, error) {
 	if rootRunID == "" || ownerRunID == "" {
 		return nil, errors.New("root_run_id and owner_run_id are required")
@@ -199,8 +220,19 @@ func (s *Store) ClaimTeamTask(ctx context.Context, rootRunID, ownerRunID, taskID
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	var (
+		ownerRun Run
+		hasOwner bool
+	)
+	if ownerRunID != "human" {
+		if or, oerr := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, ownerRunID)); oerr == nil {
+			ownerRun = or
+			hasOwner = true
+		}
+	}
+
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, root_run_id, project_id, title, body, status, priority, owner_run_id, blocked_by_json, result, created_by, created_at, updated_at
+		SELECT `+teamTaskSelectCols+`
 		FROM team_tasks WHERE root_run_id=? ORDER BY priority DESC, created_at ASC`, rootRunID)
 	if err != nil {
 		return nil, err
@@ -238,6 +270,16 @@ func (s *Store) ClaimTeamTask(ctx context.Context, rootRunID, ownerRunID, taskID
 		if !isTaskUnblocked(*t, doneSet) {
 			if taskID != "" {
 				return nil, fmt.Errorf("task %s is still blocked by incomplete dependencies: %v", t.ID, t.BlockedBy)
+			}
+			continue
+		}
+		if hasOwner && t.Assignee != "" && !MatchTaskAssignee(t.Assignee, ownerRun) {
+			if taskID != "" {
+				who := ownerRun.ID
+				if ownerRun.Label != "" {
+					who = ownerRun.Label
+				}
+				return nil, fmt.Errorf("task %s is assigned to %q (cannot be claimed by %q)", t.ID, t.Assignee, who)
 			}
 			continue
 		}
@@ -424,7 +466,7 @@ func (s *Store) PopUndeliveredMail(ctx context.Context, rootRunID, recipientRunI
 
 func queryUnreadMailTx(ctx context.Context, tx *sql.Tx, rootRunID, recipientRunID string) ([]Post, error) {
 	rows, err := tx.QueryContext(ctx, `
-		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at
+		SELECT `+postSelectCols+`
 		FROM posts
 		WHERE root_run_id=? AND (to_run=? OR to_run='*') AND from_run<>?
 		ORDER BY seq ASC`, rootRunID, recipientRunID, recipientRunID)
@@ -446,14 +488,34 @@ func queryUnreadMailTx(ctx context.Context, tx *sql.Tx, rootRunID, recipientRunI
 	return unread, rows.Err()
 }
 
+func hasWakeTrigger(unread []Post) bool {
+	for _, m := range unread {
+		if !m.NoWake {
+			return true
+		}
+	}
+	return false
+}
+
 // WakeIdleRunWithMail atomically verifies recipientRunID is still idle (and below maxTurns),
-// pops its unread mailbox messages, builds the wake prompt, marks those messages delivered,
-// and transitions recipientRunID idle -> pending inside a single BEGIN IMMEDIATE transaction.
-// If the run is no longer idle or has no unread mail, zero state is mutated (zero lost mail!).
+// pops its unread mailbox messages (provided at least one is not NoWake), builds the wake prompt,
+// marks those messages delivered, and transitions recipientRunID idle -> pending in a single TX.
 func (s *Store) WakeIdleRunWithMail(
 	ctx context.Context,
 	rootRunID, recipientRunID string,
 	maxTurns, priority int,
+	buildPrompt func(unread []Post) string,
+) (int, error) {
+	return s.WakeIdleRunWithMailFilter(ctx, rootRunID, recipientRunID, maxTurns, priority, nil, buildPrompt)
+}
+
+// WakeIdleRunWithMailFilter extends WakeIdleRunWithMail with an optional shouldWake predicate
+// (used to batch/defer non-urgent Lead findings until active teammates settle, preventing O(N^2) wake storms).
+func (s *Store) WakeIdleRunWithMailFilter(
+	ctx context.Context,
+	rootRunID, recipientRunID string,
+	maxTurns, priority int,
+	shouldWake func(unread []Post) bool,
 	buildPrompt func(unread []Post) string,
 ) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -472,8 +534,11 @@ func (s *Store) WakeIdleRunWithMail(
 	}
 
 	unread, err := queryUnreadMailTx(ctx, tx, rootRunID, recipientRunID)
-	if err != nil || len(unread) == 0 {
+	if err != nil || len(unread) == 0 || !hasWakeTrigger(unread) {
 		return 0, err
+	}
+	if shouldWake != nil && !shouldWake(unread) {
+		return 0, nil
 	}
 
 	prompt := buildPrompt(unread)
@@ -488,9 +553,9 @@ func (s *Store) WakeIdleRunWithMail(
 		priority = 95
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET goal=?, turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
 		WHERE id=? AND status='idle'`,
-		prompt, marshalJSON(r.Turns), priority, formatTime(now), recipientRunID)
+		marshalJSON(r.Turns), priority, formatTime(now), recipientRunID)
 	if err != nil {
 		return 0, err
 	}
@@ -509,14 +574,88 @@ func (s *Store) WakeIdleRunWithMail(
 	return len(unread), nil
 }
 
-// HasUndeliveredTeamMail checks if any non-terminal peer below maxTurns still has unread mail.
+// WakeLeadQuiesced atomically pops all remaining unread Lead mail and wakes Lead into its single
+// post-quiescence synthesis turn (`CreatedBy: "team-quiesced"`) inside one transaction.
+func (s *Store) WakeLeadQuiesced(
+	ctx context.Context,
+	rootRunID string,
+	priority int,
+	buildPrompt func(unread []Post) string,
+) (Run, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Run{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, rootRunID)
+	r, err := scanRun(row)
+	if err != nil {
+		return Run{}, err
+	}
+	if r.Status != RunIdle {
+		return Run{}, fmt.Errorf("lead %s is %s, not idle", rootRunID, r.Status)
+	}
+
+	unread, err := queryUnreadMailTx(ctx, tx, rootRunID, rootRunID)
+	if err != nil {
+		return Run{}, err
+	}
+	prompt := buildPrompt(unread)
+	now := time.Now().UTC()
+	r.Turns = append(r.Turns, RunTurn{
+		Seq:       len(r.Turns) + 1,
+		Prompt:    prompt,
+		CreatedBy: "team-quiesced",
+		CreatedAt: now,
+	})
+	if priority <= 0 {
+		priority = 90
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		WHERE id=? AND status='idle'`,
+		marshalJSON(r.Turns), priority, formatTime(now), rootRunID)
+	if err != nil {
+		return Run{}, err
+	}
+	if aff, _ := res.RowsAffected(); aff == 0 {
+		return Run{}, fmt.Errorf("lead %s woke concurrently", rootRunID)
+	}
+	for i := range unread {
+		updated := append(append([]string(nil), unread[i].DeliveredTo...), rootRunID)
+		if _, err := tx.ExecContext(ctx, `UPDATE posts SET delivered_to_json=? WHERE seq=?`, marshalJSON(updated), unread[i].Seq); err != nil {
+			return Run{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return Run{}, err
+	}
+	r.Status = RunPending
+	r.Priority = priority
+	r.ClaimedBy = ""
+	r.LastError = ""
+	r.UpdatedAt = now
+	return r, nil
+}
+
+// HasUndeliveredTeamMail checks if any non-terminal peer below maxTurns still has wake-worthy unread mail.
 func (s *Store) HasUndeliveredTeamMail(ctx context.Context, rootRunID string, maxTurns int) bool {
+	return s.HasUndeliveredWakeableMail(ctx, rootRunID, maxTurns, false)
+}
+
+// HasUndeliveredWakeableMail checks if non-terminal peers (optionally excluding Lead so buffered
+// Lead findings can be consumed atomically by WakeLeadQuiesced) have unread wake-worthy mail.
+func (s *Store) HasUndeliveredWakeableMail(ctx context.Context, rootRunID string, maxTurns int, excludeLead bool) bool {
 	peers, err := s.ListTeamPeers(ctx, rootRunID)
 	if err != nil {
 		return false
 	}
 	activeIDs := make([]string, 0, len(peers))
 	for _, p := range peers {
+		if excludeLead && p.ID == rootRunID {
+			continue
+		}
 		if p.Status.IsTerminal() {
 			continue
 		}
@@ -529,7 +668,7 @@ func (s *Store) HasUndeliveredTeamMail(ctx context.Context, rootRunID string, ma
 		return false
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at
+		SELECT `+postSelectCols+`
 		FROM posts
 		WHERE root_run_id=? AND to_run<>''`, rootRunID)
 	if err != nil {
@@ -538,7 +677,7 @@ func (s *Store) HasUndeliveredTeamMail(ctx context.Context, rootRunID string, ma
 	defer rows.Close()
 	for rows.Next() {
 		p, err := scanPost(rows)
-		if err != nil {
+		if err != nil || p.NoWake {
 			continue
 		}
 		if p.ToRun == "*" {
@@ -560,7 +699,7 @@ func (s *Store) PeekUndeliveredMail(ctx context.Context, rootRunID, recipientRun
 		return nil, nil
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, delivered_to_json, created_at
+		SELECT `+postSelectCols+`
 		FROM posts
 		WHERE root_run_id=? AND (to_run=? OR to_run='*') AND from_run<>?
 		ORDER BY seq ASC`, rootRunID, recipientRunID, recipientRunID)
@@ -608,9 +747,9 @@ func (s *Store) WakeIdleRun(ctx context.Context, id, actor, prompt string, prior
 		priority = 90
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET goal=?, turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
 		WHERE id=? AND status='idle'`,
-		prompt, marshalJSON(r.Turns), priority, formatTime(now), id)
+		marshalJSON(r.Turns), priority, formatTime(now), id)
 	if err != nil {
 		return Run{}, err
 	}
@@ -620,7 +759,6 @@ func (s *Store) WakeIdleRun(ctx context.Context, id, actor, prompt string, prior
 	if err := tx.Commit(); err != nil {
 		return Run{}, err
 	}
-	r.Goal = prompt
 	r.Status = RunPending
 	r.Priority = priority
 	r.ClaimedBy = ""

@@ -3,7 +3,6 @@ import {
   Panel,
   PanelGroup,
   PanelResizeHandle,
-  type ImperativePanelHandle,
 } from "react-resizable-panels";
 
 import { api } from "./lib/api";
@@ -15,6 +14,7 @@ import { RightInspector } from "./components/RightInspector";
 import { ShortcutsDialog } from "./components/ShortcutsDialog";
 import { ToastViewport } from "./components/ToastViewport";
 import { TopBar } from "./components/TopBar";
+import { TopologyCanvasView } from "./components/TopologyCanvasView";
 import { useEnsembleStore } from "./store/use-ensemble-store";
 
 declare global {
@@ -39,7 +39,6 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
-  const rightPanelRef = useRef<ImperativePanelHandle | null>(null);
   const refreshTimerRef = useRef<number | null>(null);
   const notifyRef = useRef(notifyEnabled);
   notifyRef.current = notifyEnabled;
@@ -144,42 +143,8 @@ export function App() {
   }, [refreshOverview, scheduleRefresh, setSseConnected]);
 
   const toggleInspector = useCallback(() => {
-    const panel = rightPanelRef.current;
-    if (!panel) {
-      setInspectorOpen(!inspectorOpen);
-      return;
-    }
-    try {
-      if (panel.isCollapsed()) {
-        panel.expand();
-        setInspectorOpen(true);
-      } else {
-        panel.collapse();
-        setInspectorOpen(false);
-      }
-    } catch {
-      setInspectorOpen(!inspectorOpen);
-    }
+    setInspectorOpen(!inspectorOpen);
   }, [inspectorOpen, setInspectorOpen]);
-
-  // Sync imperative panel state when inspectorOpen changes after mount
-  const prevInspectorRef = useRef(inspectorOpen);
-  useEffect(() => {
-    if (prevInspectorRef.current === inspectorOpen) return;
-    prevInspectorRef.current = inspectorOpen;
-    if (viewMode !== "workspace") return;
-    const panel = rightPanelRef.current;
-    if (!panel) return;
-    try {
-      if (inspectorOpen && panel.isCollapsed()) {
-        panel.expand();
-      } else if (!inspectorOpen && !panel.isCollapsed()) {
-        panel.collapse();
-      }
-    } catch {
-      // panel layout not yet committed
-    }
-  }, [inspectorOpen, viewMode]);
 
   // Global keyboard shortcuts & macOS menu commands
   useEffect(() => {
@@ -199,6 +164,9 @@ export function App() {
         e.preventDefault();
         setViewMode("workspace");
       } else if (e.key === "2") {
+        e.preventDefault();
+        setViewMode("topology");
+      } else if (e.key === "3") {
         e.preventDefault();
         setViewMode("board");
       } else if (k === "i" && !e.shiftKey) {
@@ -222,7 +190,17 @@ export function App() {
       />
 
       <div className="min-h-0 flex-1">
-        {viewMode === "board" ? (
+        {viewMode === "topology" ? (
+          <PanelGroup direction="horizontal" autoSaveId="ensemble-topo-split">
+            <Panel id="topo-sidebar" order={1} defaultSize={19} minSize={14} maxSize={30}>
+              <LeftSidebar onRefresh={refreshOverview} />
+            </Panel>
+            <PanelResizeHandle className="resize-handle" />
+            <Panel id="topo-main" order={2} defaultSize={81} minSize={50}>
+              <TopologyCanvasView onRefresh={refreshOverview} />
+            </Panel>
+          </PanelGroup>
+        ) : viewMode === "board" ? (
           <PanelGroup direction="horizontal" autoSaveId="ensemble-board-split">
             <Panel id="board-sidebar" order={1} defaultSize={20} minSize={15} maxSize={32}>
               <LeftSidebar onRefresh={refreshOverview} />
@@ -234,31 +212,40 @@ export function App() {
           </PanelGroup>
         ) : (
           <PanelGroup
+            key={inspectorOpen ? "ws-3col" : "ws-2col"}
             direction="horizontal"
-            autoSaveId="ensemble-workspace-split"
+            autoSaveId={
+              inspectorOpen
+                ? "ensemble-workspace-3col"
+                : "ensemble-workspace-2col"
+            }
           >
             <Panel id="ws-sidebar" order={1} defaultSize={20} minSize={15} maxSize={32}>
               <LeftSidebar onRefresh={refreshOverview} />
             </Panel>
             <PanelResizeHandle className="resize-handle" />
-            <Panel id="ws-center" order={2} defaultSize={54} minSize={34}>
+            <Panel
+              id="ws-center"
+              order={2}
+              defaultSize={inspectorOpen ? 54 : 80}
+              minSize={34}
+            >
               <CenterWorkspace onRefresh={refreshOverview} />
             </Panel>
-            <PanelResizeHandle className="resize-handle" />
-            <Panel
-              id="ws-inspector"
-              order={3}
-              ref={rightPanelRef}
-              collapsible
-              collapsedSize={0}
-              defaultSize={inspectorOpen ? 26 : 0}
-              minSize={19}
-              maxSize={42}
-              onCollapse={() => setInspectorOpen(false)}
-              onExpand={() => setInspectorOpen(true)}
-            >
-              <RightInspector onRefresh={refreshOverview} />
-            </Panel>
+            {inspectorOpen && (
+              <>
+                <PanelResizeHandle className="resize-handle" />
+                <Panel
+                  id="ws-inspector"
+                  order={3}
+                  defaultSize={26}
+                  minSize={19}
+                  maxSize={42}
+                >
+                  <RightInspector onRefresh={refreshOverview} />
+                </Panel>
+              </>
+            )}
           </PanelGroup>
         )}
       </div>

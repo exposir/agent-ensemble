@@ -287,7 +287,8 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	goal := fs.String("goal", "", "objective for the run")
 	label := fs.String("label", "", "optional free-form label (e.g. blind-review, skeptic-auditor)")
 	modeFlag := fs.String("mode", "", "execution mode (team|solo; root defaults to team, child defaults to solo)")
-	sb := fs.String("sandbox", "", "sandbox override (worktree|readonly|orbstack|none)")
+	sb := fs.String("sandbox", "", "sandbox override (worktree|isolated|readonly|orbstack|none)")
+	isolated := fs.Bool("isolated", false, "create a dedicated sub-worktree off the team branch instead of sharing the team worktree")
 	cwdFlag := fs.String("cwd", "", "explicit working directory for readonly/none child runs (defaults to parent worktree when spawning readonly in same project)")
 	agent := fs.String("agent", "", "agent CLI override")
 	model := fs.String("model", "", "model override")
@@ -364,6 +365,9 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 		runMode = store.RunModeTeam
 	}
 
+	if *isolated && *sb == "" {
+		*sb = string(store.SandboxIsolated)
+	}
 	r, err := st.CreateRun(ctx, store.Run{
 		ProjectID:    proj.ID,
 		ParentRunID:  parentRunID,
@@ -404,14 +408,13 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	fmt.Println(final.Output)
 }
 
-// cmdAskPeer sends a cross-examination challenge/question to a teammate run, wakes its warm
-// session with recent team debate context, records both critique and rebuttal on the team stream,
-// and prints the teammate's rebuttal.
+// cmdAskPeer is a thin compatibility wrapper around canonical team mailbox + warm steer
+// (preserving canonical run IDs in posts.from_run/to_run instead of display strings).
 func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
 	if len(args) < 1 {
-		fatal("usage: ensemble ask-peer <teammate_run_id> [--kind critique|question] [--wait=true] \"<message>\"")
+		fatal("usage: ensemble ask-peer <teammate_name_or_id> [--kind critique|question] [--wait=true] \"<message>\"")
 	}
-	targetID := args[0]
+	targetRef := args[0]
 	fs := flag.NewFlagSet("ask-peer", flag.ExitOnError)
 	kind := fs.String("kind", "critique", "message kind (critique|question)")
 	ref := fs.String("ref", "", "optional file:line evidence reference")
@@ -424,12 +427,26 @@ func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
 		fatal("ask-peer message is required")
 	}
 
-	target, err := st.GetRun(ctx, targetID)
-	if err != nil {
-		fatal("target run %s: %v", targetID, err)
+	rootID := resolveActiveRootID(ctx, st, "")
+	if rootID == "" && strings.HasPrefix(targetRef, "run_") {
+		rootID = st.ResolveRootRunID(ctx, targetRef)
 	}
-	// If target is still finishing its previous turn, wait for it before waking it.
-	if !target.Status.IsTerminal() {
+	var (
+		target store.Run
+		err    error
+	)
+	if rootID != "" {
+		target, err = st.ResolveTeamPeer(ctx, rootID, targetRef)
+	} else {
+		target, err = st.GetRun(ctx, targetRef)
+		if err == nil {
+			rootID = st.ResolveRootRunID(ctx, target.ID)
+		}
+	}
+	if err != nil {
+		fatal("target peer %s: %v", targetRef, err)
+	}
+	if !target.Status.IsTerminal() && target.Status != store.RunIdle {
 		waited, werr := waitForRuns(ctx, st, []string{target.ID}, *timeout)
 		if werr != nil {
 			fatal("%v", werr)
@@ -438,63 +455,28 @@ func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
 	}
 
 	callerID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
-	callerName := callerID
-	if callerID != "" {
-		if cr, err := st.GetRun(ctx, callerID); err == nil && cr.Label != "" {
-			callerName = fmt.Sprintf("%s(%s)", cr.Label, cr.ID)
-		}
-	} else {
-		callerName = "team-lead"
+	if callerID == "" {
+		callerID = rootID
 	}
-	targetName := target.ID
-	if target.Label != "" {
-		targetName = fmt.Sprintf("%s(%s)", target.Label, target.ID)
-	}
-	rootID := st.ResolveRootRunID(ctx, target.ID)
-	channel := "team:" + rootID
-
-	// 1. Record outgoing peer critique/challenge on the team debate stream.
 	_, _ = st.PostMessage(ctx, store.Post{
 		ProjectID: target.ProjectID,
 		RootRunID: rootID,
-		Channel:   channel,
-		FromRun:   callerName,
-		ToRun:     targetName,
+		Channel:   "team:" + rootID,
+		FromRun:   callerID,
+		ToRun:     target.ID,
 		Kind:      *kind,
 		Tag:       *kind,
 		Ref:       *ref,
 		Body:      msg,
+		NoWake:    true, // woken directly below via SteerRunByActor
 	})
-
-	// 2. Include recent team debate context so the woken teammate sees sibling evidence.
-	recent, _ := st.ListTeamPosts(ctx, rootID)
-	var promptBuf strings.Builder
-	if len(recent) > 0 {
-		promptBuf.WriteString("### Recent Team Discussion Context\n")
-		startIdx := 0
-		if len(recent) > 8 {
-			startIdx = len(recent) - 8
-		}
-		for _, p := range recent[startIdx:] {
-			toStr := ""
-			if p.ToRun != "" {
-				toStr = " -> " + p.ToRun
-			}
-			fmt.Fprintf(&promptBuf, "- [%s] %s%s: %s\n", p.Kind, p.FromRun, toStr, trimLine(p.Body, 280))
-		}
-		promptBuf.WriteString("\n")
-	}
-	promptBuf.WriteString("### Direct Challenge / Question\n")
-	promptBuf.WriteString(msg)
-
-	if _, err := st.SteerRunByActor(ctx, target.ID, "peer:"+callerName, promptBuf.String(), false); err != nil {
+	if _, err := st.SteerRunByActor(ctx, target.ID, "peer:"+callerID, msg); err != nil {
 		fatal("%v", err)
 	}
 	if !*waitFlag {
 		fmt.Printf("Challenged %s\n", target.ID)
 		return
 	}
-
 	res, err := waitForRuns(ctx, st, []string{target.ID}, *timeout)
 	if err != nil {
 		fatal("%v", err)
@@ -505,15 +487,16 @@ func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
 		_, _ = st.PostMessage(ctx, store.Post{
 			ProjectID: target.ProjectID,
 			RootRunID: rootID,
-			Channel:   channel,
-			FromRun:   targetName,
-			ToRun:     callerName,
+			Channel:   "team:" + rootID,
+			FromRun:   target.ID,
+			ToRun:     callerID,
 			Kind:      "rebuttal",
 			Tag:       "rebuttal",
 			Body:      rebuttal,
+			NoWake:    true,
 		})
 	}
-	if final.Status != store.RunDone {
+	if final.Status != store.RunDone && final.Status != store.RunIdle {
 		fmt.Fprintf(os.Stderr, "peer %s ended with status=%s error=%s\n", final.ID, final.Status, final.LastError)
 		if rebuttal != "" {
 			fmt.Println(rebuttal)

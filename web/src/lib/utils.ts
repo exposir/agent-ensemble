@@ -11,12 +11,88 @@ export function isTerminalStatus(status: RunStatus): boolean {
   return status === "done" || status === "failed" || status === "cancelled";
 }
 
+export function isActivelyRunningStatus(status?: RunStatus): boolean {
+  return (
+    status === "running" || status === "claimed" || status === "verifying"
+  );
+}
+
+export function liveElapsedMs(
+  run: Run | null | undefined,
+  nowMs = Date.now(),
+): number {
+  if (!run) return 0;
+  const base = run.duration_ms || 0;
+  if (!isActivelyRunningStatus(run.status)) return base;
+  const lastTurn =
+    Array.isArray(run.turns) && run.turns.length > 0
+      ? run.turns[run.turns.length - 1]
+      : null;
+  if (lastTurn && lastTurn.finished_at) return base;
+  const anchorIso =
+    run.updated_at ||
+    lastTurn?.created_at ||
+    run.started_at ||
+    run.created_at;
+  if (!anchorIso) return base;
+  const anchorMs = new Date(anchorIso).getTime();
+  if (!Number.isFinite(anchorMs)) return base;
+  return base + Math.max(0, nowMs - anchorMs);
+}
+
 export function runRootGoal(run: Run | null | undefined): string {
   if (!run) return "";
+  if (run.goal && !run.goal.startsWith("### Team Roster")) {
+    return run.goal;
+  }
   if (Array.isArray(run.turns) && run.turns.length > 0 && run.turns[0].prompt) {
     return run.turns[0].prompt;
   }
   return run.goal || "";
+}
+
+export function resolveRootRun(
+  runs: Run[],
+  curRun: Run | null | undefined,
+): Run | null {
+  if (!curRun) return null;
+  const byId = new Map<string, Run>();
+  for (const r of runs) byId.set(r.id, r);
+  let cur: Run = curRun;
+  for (let hop = 0; hop < 8 && cur.parent_run_id; hop++) {
+    const parent = byId.get(cur.parent_run_id);
+    if (!parent) break;
+    cur = parent;
+  }
+  return cur;
+}
+
+export function collectTeamRuns(
+  runs: Run[],
+  curRun: Run | null | undefined,
+): Run[] {
+  const root = resolveRootRun(runs, curRun);
+  if (!root) return [];
+  const childrenByParent = new Map<string, Run[]>();
+  for (const r of runs) {
+    if (!r.parent_run_id) continue;
+    const arr = childrenByParent.get(r.parent_run_id);
+    if (arr) arr.push(r);
+    else childrenByParent.set(r.parent_run_id, [r]);
+  }
+  const out: Run[] = [root];
+  const seen = new Set<string>([root.id]);
+  for (let i = 0; i < out.length; i++) {
+    const kids = childrenByParent.get(out[i].id);
+    if (!kids) continue;
+    for (const k of kids) {
+      if (!seen.has(k.id)) {
+        seen.add(k.id);
+        out.push(k);
+      }
+    }
+  }
+  return out;
 }
 
 export function isManagedWorktree(run: Run | null | undefined): boolean {

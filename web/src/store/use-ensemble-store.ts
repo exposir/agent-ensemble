@@ -43,7 +43,7 @@ import type {
   SandboxMode,
 } from "../types";
 
-export type ViewMode = "workspace" | "board";
+export type ViewMode = "workspace" | "topology" | "board";
 export type InspectorTab = "progress" | "board" | "state";
 export type ThemeMode = "dark" | "light";
 
@@ -216,12 +216,13 @@ export const useEnsembleStore = create<EnsembleState>()(
           set({ selectedRunId: null, composerMode: "goal" });
           return;
         }
+        const curView = get().viewMode;
         const run = get().overview.runs.find((r) => r.id === runId);
         set({
           selectedRunId: runId,
           selectedProjId: run ? run.project_id : get().selectedProjId,
           composerMode: "steer",
-          viewMode: "workspace",
+          viewMode: curView === "topology" ? "topology" : "workspace",
         });
       },
       selectProject: (projId) =>

@@ -221,6 +221,67 @@ export function MicroLabel({
   );
 }
 
+export function LivePingDot({
+  tone = "green",
+  className,
+}: {
+  tone?: "green" | "blue" | "amber";
+  className?: string;
+}) {
+  const fill =
+    tone === "blue"
+      ? "bg-[var(--blue)]"
+      : tone === "amber"
+        ? "bg-[var(--amber)]"
+        : "bg-[var(--green)]";
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "relative inline-flex h-2 w-2 shrink-0 items-center justify-center",
+        className,
+      )}
+    >
+      <span
+        className={cn(
+          "nova-radar-ring absolute inset-0 rounded-full opacity-75",
+          fill,
+        )}
+      />
+      <span className={cn("relative inline-block h-1.5 w-1.5 rounded-full", fill)} />
+    </span>
+  );
+}
+
+export function LiveWaveBars({
+  tone = "green",
+  className,
+}: {
+  tone?: "green" | "blue";
+  className?: string;
+}) {
+  const fill = tone === "blue" ? "bg-[var(--blue)]" : "bg-[var(--green)]";
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "inline-flex h-2.5 shrink-0 items-end gap-[1.5px]",
+        className,
+      )}
+    >
+      <span className={cn("nova-wave-bar h-full w-[1.5px] rounded-full", fill)} />
+      <span
+        style={{ animationDelay: "0.18s" }}
+        className={cn("nova-wave-bar h-full w-[1.5px] rounded-full", fill)}
+      />
+      <span
+        style={{ animationDelay: "0.36s" }}
+        className={cn("nova-wave-bar h-full w-[1.5px] rounded-full", fill)}
+      />
+    </span>
+  );
+}
+
 export function StatusDot({
   status,
   className,
@@ -228,18 +289,24 @@ export function StatusDot({
   status: string;
   className?: string;
 }) {
+  if (status === "running" || status === "claimed" || status === "verifying") {
+    return (
+      <LivePingDot
+        tone={status === "verifying" ? "amber" : "green"}
+        className={className}
+      />
+    );
+  }
   const color =
-    status === "running" || status === "claimed" || status === "verifying"
-      ? "bg-[var(--blue)] nova-dot-pulse"
-      : status === "idle"
-        ? "bg-[var(--purple)] shadow-[0_0_0_3px_var(--purple-bg)]"
-        : status === "waiting_approval"
-          ? "bg-[var(--amber)] shadow-[0_0_0_3px_var(--amber-bg)]"
-          : status === "done"
-            ? "bg-[var(--green)]"
-            : status === "failed" || status === "cancelled"
-              ? "bg-[var(--red)]"
-              : "bg-[var(--subtle-foreground)]";
+    status === "idle"
+      ? "bg-[var(--purple)] shadow-[0_0_0_3px_var(--purple-bg)]"
+      : status === "waiting_approval"
+        ? "bg-[var(--amber)] shadow-[0_0_0_3px_var(--amber-bg)]"
+        : status === "done"
+          ? "bg-[var(--green)]"
+          : status === "failed" || status === "cancelled"
+            ? "bg-[var(--red)]"
+            : "bg-[var(--subtle-foreground)]";
   return (
     <span
       className={cn("inline-block h-1.5 w-1.5 shrink-0 rounded-full", color, className)}

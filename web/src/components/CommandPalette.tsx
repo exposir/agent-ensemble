@@ -8,6 +8,7 @@ import {
   Keyboard,
   MessageSquareText,
   Moon,
+  Network,
   PanelRight,
   Plus,
   Search,
@@ -86,21 +87,30 @@ export function CommandPalette({
         run: () => startNewGoal(),
       },
       {
+        id: "act-view-topo",
+        group: "快捷操作",
+        title: "切换到多智能体无限拓扑图画布",
+        subtitle: "查看 Lead 派生关系、队友点对点质询通信弧与共享任务池汇聚图",
+        shortcut: "⌘2",
+        icon: <Network className="h-3.5 w-3.5 text-[var(--blue)]" />,
+        run: () => setViewMode("topology"),
+      },
+      {
         id: "act-view",
         group: "快捷操作",
         title:
-          viewMode === "workspace"
-            ? "切换到四列看板视图"
-            : "切换到三栏工作台视图",
-        shortcut: viewMode === "workspace" ? "⌘2" : "⌘1",
+          viewMode === "board"
+            ? "切换到三栏对话工作台视图"
+            : "切换到四列看板视图",
+        shortcut: viewMode === "board" ? "⌘1" : "⌘3",
         icon:
-          viewMode === "workspace" ? (
-            <Kanban className="h-3.5 w-3.5" />
-          ) : (
+          viewMode === "board" ? (
             <MessageSquareText className="h-3.5 w-3.5" />
+          ) : (
+            <Kanban className="h-3.5 w-3.5" />
           ),
         run: () =>
-          setViewMode(viewMode === "workspace" ? "board" : "workspace"),
+          setViewMode(viewMode === "board" ? "workspace" : "board"),
       },
       {
         id: "act-approval",

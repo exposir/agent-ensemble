@@ -125,6 +125,22 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	runs, _ := s.store.ListRuns(ctx, "", "", 120)
 	if runs == nil {
 		runs = []store.Run{}
+	} else {
+		// Bound historical turn payload size in /api/overview so multi-turn debate streams
+		// stay snappy; full unabridged turns are always available via GET /api/runs/<id>.
+		for i := range runs {
+			if len(runs[i].Turns) <= 1 {
+				continue
+			}
+			for j := 0; j < len(runs[i].Turns)-1; j++ {
+				if len(runs[i].Turns[j].Output) > 12000 {
+					runs[i].Turns[j].Output = runs[i].Turns[j].Output[:12000] + "\n\n...(早期轮次长文已在概览折叠)"
+				}
+				if len(runs[i].Turns[j].Prompt) > 8000 {
+					runs[i].Turns[j].Prompt = runs[i].Turns[j].Prompt[:8000] + "\n...(省略)"
+				}
+			}
+		}
 	}
 	approvals, _ := s.store.ListApprovals(ctx, "", 50)
 	if approvals == nil {
@@ -217,8 +233,21 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
-	trimmed := strings.TrimPrefix(r.URL.Path, "/api/runs/")
+	trimmed := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/runs/"), "/")
+	if trimmed == "" {
+		http.NotFound(w, r)
+		return
+	}
 	parts := strings.Split(trimmed, "/")
+	if len(parts) == 1 && r.Method == http.MethodGet {
+		run, err := s.store.GetRun(r.Context(), parts[0])
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, run)
+		return
+	}
 	if len(parts) != 2 {
 		http.NotFound(w, r)
 		return

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/runner"
+	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
@@ -349,7 +350,7 @@ func TestDecentralizedPeerMailboxTaskBoardAndNaturalQuiescence(t *testing.T) {
 				return runner.Response{Output: "seeded tasks and spawned peer-a & peer-b"}, nil
 			}
 			// Turn 2: woken automatically by team-quiesced after peers finished all tasks & direct debate!
-			if strings.Contains(req.Run.Goal, "All teammates are now idle") {
+			if strings.Contains(runner.ActiveTurnPrompt(req.Run), "All teammates are now idle") {
 				leadGotQuiescence = true
 			}
 			return runner.Response{Output: "verified peer findings and closing cleanly"}, nil
@@ -370,7 +371,7 @@ func TestDecentralizedPeerMailboxTaskBoardAndNaturalQuiescence(t *testing.T) {
 				return runner.Response{Output: "completed task1 and messaged peer-b directly"}, nil
 			}
 			// Turn 2: automatically woken from idle by peer-b's direct rebuttal!
-			if strings.Contains(req.Run.Goal, "WAL concurrent reads are unaffected") {
+			if strings.Contains(runner.ActiveTurnPrompt(req.Run), "WAL concurrent reads are unaffected") {
 				peerAGotReplyFromB = true
 			}
 			return runner.Response{Output: "acknowledged peer-b benchmark proof; consensus reached"}, nil
@@ -440,6 +441,13 @@ func TestDecentralizedPeerMailboxTaskBoardAndNaturalQuiescence(t *testing.T) {
 	}
 	if !leadGotQuiescence {
 		t.Fatal("expected Lead to be woken automatically on natural team quiescence")
+	}
+	finalRoot, _ := st.GetRun(ctx, root.ID)
+	if finalRoot.Goal != "Investigate & fix SQLite contention" {
+		t.Fatalf("expected original root.Goal to stay immutable, got %q", finalRoot.Goal)
+	}
+	if len(finalRoot.Turns) != 2 {
+		t.Fatalf("expected Lead to run exactly 2 turns (delegate + single-pass synthesis), got %d", len(finalRoot.Turns))
 	}
 	pa, _ := st.GetRun(ctx, peerAID)
 	pb, _ := st.GetRun(ctx, peerBID)
@@ -638,5 +646,222 @@ func TestEmptyWorktreeAutoCleanedOnNoOpRun(t *testing.T) {
 		if _, err := os.Stat(seenWT); !os.IsNotExist(err) {
 			t.Fatalf("expected empty worktree directory %q auto-removed", seenWT)
 		}
+	}
+}
+
+func TestTeamSharedWorktreeLeadWakeCoalescingAndNoWakeAck(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repo := initGitRepo(t)
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "teamcode",
+		Path:        repo,
+		SandboxMode: store.SandboxWorktree,
+		MaxParallel: 4,
+		MaxDepth:    3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var leadTurns, backendTurns, frontendTurns, verifierTurns int
+	var leadReceivedBufferedFindings bool
+
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		switch req.Run.Label {
+		case "code-lead":
+			leadTurns++
+			if len(req.Run.Turns) == 1 {
+				t1, _ := st.CreateTeamTask(rctx, store.TeamTask{
+					RootRunID: req.Run.ID, ProjectID: proj.ID, Title: "Write api.go", Assignee: "backend-dev", CreatedBy: req.Run.ID,
+				})
+				t2, _ := st.CreateTeamTask(rctx, store.TeamTask{
+					RootRunID: req.Run.ID, ProjectID: proj.ID, Title: "Write ui.ts", Assignee: "frontend-dev", CreatedBy: req.Run.ID,
+				})
+				_, _ = st.CreateTeamTask(rctx, store.TeamTask{
+					RootRunID: req.Run.ID, ProjectID: proj.ID, Title: "Cross-verify both files in shared branch",
+					Assignee: "verifier", BlockedBy: []string{t1.ID, t2.ID}, CreatedBy: req.Run.ID,
+				})
+
+				_, _ = st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "backend-dev", Goal: "implement api.go"})
+				_, _ = st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "frontend-dev", Goal: "implement ui.ts"})
+				_, _ = st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "verifier", SandboxMode: store.SandboxReadonly, Goal: "verify unified diff"})
+				return runner.Response{Output: "delegated tasks and teammates"}, nil
+			}
+			prompt := runner.ActiveTurnPrompt(req.Run)
+			if strings.Contains(prompt, "BACKEND_REPORT") && strings.Contains(prompt, "FRONTEND_REPORT") && strings.Contains(prompt, "VERIFIER_REPORT") {
+				leadReceivedBufferedFindings = true
+			}
+			return runner.Response{Output: "all 3 reports verified in single synthesis turn"}, nil
+
+		case "backend-dev":
+			backendTurns++
+			if claimed, _ := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, ""); claimed != nil {
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "api.go"), []byte("package app\n"), 0o644); err != nil {
+					return runner.Response{}, err
+				}
+				_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "wrote api.go")
+				// Send non-urgent finding to Lead while other teammates are still working -> must NOT wake Lead prematurely!
+				_, _ = st.PostMessage(rctx, store.Post{
+					ProjectID: proj.ID, RootRunID: req.RootRunID, Channel: "team:" + req.RootRunID,
+					FromRun: req.Run.ID, ToRun: req.RootRunID, Kind: "finding", Body: "BACKEND_REPORT: api.go ready",
+				})
+			}
+			return runner.Response{Output: "backend done"}, nil
+
+		case "frontend-dev":
+			frontendTurns++
+			if claimed, _ := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, ""); claimed != nil {
+				if err := os.WriteFile(filepath.Join(req.WorkDir, "ui.ts"), []byte("export const ok = true;\n"), 0o644); err != nil {
+					return runner.Response{}, err
+				}
+				_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "wrote ui.ts")
+				_, _ = st.PostMessage(rctx, store.Post{
+					ProjectID: proj.ID, RootRunID: req.RootRunID, Channel: "team:" + req.RootRunID,
+					FromRun: req.Run.ID, ToRun: req.RootRunID, Kind: "finding", Body: "FRONTEND_REPORT: ui.ts ready",
+				})
+			}
+			return runner.Response{Output: "frontend done"}, nil
+
+		case "verifier":
+			verifierTurns++
+			if claimed, _ := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, ""); claimed != nil {
+				// Both teammates' edits MUST exist inside the team's shared isolated worktree!
+				if _, err := os.Stat(filepath.Join(req.WorkDir, "api.go")); err != nil {
+					return runner.Response{}, err
+				}
+				if _, err := os.Stat(filepath.Join(req.WorkDir, "ui.ts")); err != nil {
+					return runner.Response{}, err
+				}
+				_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "verified api.go + ui.ts together")
+				// Send passive --kind ack to backend-dev & frontend-dev -> must NOT wake them for courtesy ping-pong!
+				peers, _ := st.ListTeamPeers(rctx, req.RootRunID)
+				for _, p := range peers {
+					if p.Label == "backend-dev" || p.Label == "frontend-dev" {
+						_, _ = st.PostMessage(rctx, store.Post{
+							ProjectID: proj.ID, RootRunID: req.RootRunID, Channel: "team:" + req.RootRunID,
+							FromRun: req.Run.ID, ToRun: p.ID, Kind: "ack", Body: "LGTM, verified your file",
+						})
+					}
+				}
+				_, _ = st.PostMessage(rctx, store.Post{
+					ProjectID: proj.ID, RootRunID: req.RootRunID, Channel: "team:" + req.RootRunID,
+					FromRun: req.Run.ID, ToRun: req.RootRunID, Kind: "finding", Body: "VERIFIER_REPORT: unified worktree clean",
+				})
+			}
+			return runner.Response{Output: "verifier done"}, nil
+		}
+		return runner.Response{Output: "ok"}, nil
+	}}
+
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d := New(st, r, Config{PollInterval: 20 * time.Millisecond, MaxGlobal: 4}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(pctx) }()
+
+	root, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "code-lead", Goal: "Build api.go and ui.ts"})
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		cur, _ := st.GetRun(ctx, root.ID)
+		if cur.Status == store.RunDone {
+			break
+		}
+		if cur.Status == store.RunFailed {
+			t.Fatalf("code-lead failed: %s", cur.LastError)
+		}
+		if time.Now().After(deadline) {
+			peers, _ := st.ListTeamPeers(ctx, root.ID)
+			tasks, _ := st.ListTeamTasks(ctx, root.ID)
+			t.Fatalf("timed out waiting for teamcode quiescence; peers=%+v tasks=%+v", peers, tasks)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// 1. Lead ran ONLY 2 turns (Turn 1 delegate + Turn 2 single-pass synthesis with all 3 buffered findings).
+	if leadTurns != 2 || !leadReceivedBufferedFindings {
+		t.Fatalf("expected Lead to run exactly 2 turns and receive all 3 buffered reports, got turns=%d buffered=%v", leadTurns, leadReceivedBufferedFindings)
+	}
+	// 2. Passive `ack` mail did NOT wake backend-dev or frontend-dev into useless Turn 2 ping-pong!
+	if backendTurns != 1 || frontendTurns != 1 {
+		t.Fatalf("expected backend=1 and frontend=1 turns (no ack ping-pong), got backend=%d frontend=%d (verifier=%d)", backendTurns, frontendTurns, verifierTurns)
+	}
+	// 3. Main repository working tree stayed 100% untouched, while team root worktree holds BOTH files and lands cleanly!
+	if _, err := os.Stat(filepath.Join(repo, "api.go")); !os.IsNotExist(err) {
+		t.Fatal("api.go leaked into main repo before explicit Land!")
+	}
+	gotRoot, _ := st.GetRun(ctx, root.ID)
+	diffRep, err := sandbox.InspectDiff(ctx, repo, gotRoot.WorktreePath, gotRoot.BranchName, true)
+	if err != nil || !diffRep.HasChanges || len(diffRep.ChangedFiles) != 2 {
+		t.Fatalf("expected team root worktree diff to contain both api.go and ui.ts, got %+v err=%v", diffRep, err)
+	}
+	landRes, err := sandbox.LandWorktree(ctx, homeDir, repo, gotRoot.WorktreePath, gotRoot.BranchName, "feat: land unified team changes", true)
+	if err != nil || landRes.CommitSHA == "" {
+		t.Fatalf("expected unified team LandWorktree to succeed, got %+v err=%v", landRes, err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "api.go")); err != nil {
+		t.Fatal("expected api.go landed in repo after LandWorktree")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "ui.ts")); err != nil {
+		t.Fatal("expected ui.ts landed in repo after LandWorktree")
+	}
+}
+
+func TestUrgentBlockerQuestionWakesLeadImmediatelyWhilePeersActive(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "urgentwake",
+		Path:        t.TempDir(),
+		SandboxMode: store.SandboxNone,
+		MaxParallel: 4,
+		MaxDepth:    2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lead is idle while slowPeer is still running; fastPeer sends an urgent `blocker` question to Lead.
+	// Lead MUST wake immediately (not wait for slowPeer to finish!) so blocking questions never stall.
+	lead, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "lead", Goal: "coord", Status: store.RunIdle})
+	_, _ = st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: lead.ID, Depth: 1, Label: "slow-peer", Goal: "working", Status: store.RunRunning})
+	fastPeer, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: lead.ID, Depth: 1, Label: "fast-peer", Goal: "blocked", Status: store.RunIdle})
+
+	// 1. Non-urgent `finding` does NOT wake Lead while slow-peer is running.
+	_, _ = st.PostMessage(ctx, store.Post{
+		ProjectID: proj.ID, RootRunID: lead.ID, Channel: "team:" + lead.ID,
+		FromRun: fastPeer.ID, ToRun: lead.ID, Kind: "finding", Body: "partial finding",
+	})
+	d := New(st, runner.NewShellRunner(), Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	d.processTeamEvents(ctx)
+
+	afterFinding, _ := st.GetRun(ctx, lead.ID)
+	if afterFinding.Status != store.RunIdle {
+		t.Fatalf("expected non-urgent finding buffered while slow-peer is running, got lead=%s", afterFinding.Status)
+	}
+
+	// 2. Urgent `blocker` message DOES wake Lead immediately even while slow-peer is running!
+	_, _ = st.PostMessage(ctx, store.Post{
+		ProjectID: proj.ID, RootRunID: lead.ID, Channel: "team:" + lead.ID,
+		FromRun: fastPeer.ID, ToRun: lead.ID, Kind: "blocker", Body: "Need schema clarification on users table",
+	})
+	d.processTeamEvents(ctx)
+
+	afterBlocker, _ := st.GetRun(ctx, lead.ID)
+	if afterBlocker.Status != store.RunPending || len(afterBlocker.Turns) != 2 {
+		t.Fatalf("expected urgent blocker to wake Lead immediately to pending (turn 2), got status=%s turns=%d", afterBlocker.Status, len(afterBlocker.Turns))
+	}
+	if !strings.Contains(afterBlocker.Turns[1].Prompt, "partial finding") || !strings.Contains(afterBlocker.Turns[1].Prompt, "Need schema clarification") {
+		t.Fatalf("expected woken Lead to receive both buffered finding and urgent blocker, got:\n%s", afterBlocker.Turns[1].Prompt)
 	}
 }

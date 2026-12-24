@@ -7,6 +7,7 @@ import {
   Layers,
   MessageSquareText,
   Moon,
+  Network,
   PanelRight,
   Plus,
   Search,
@@ -19,9 +20,11 @@ import {
 
 import { api } from "../lib/api";
 import {
+  collectTeamRuns,
   fmtDur,
   fmtTok,
   isTerminalStatus,
+  resolveRootRun,
   statusLabel,
   statusTone,
 } from "../lib/utils";
@@ -62,12 +65,13 @@ export function TopBar({
     (p) => p.id === (curRun ? curRun.project_id : selectedProjId),
   );
 
+  const rootRun = useMemo(
+    () => resolveRootRun(overview.runs, curRun),
+    [curRun, overview.runs],
+  );
+
   const teamPeers = useMemo(() => {
-    if (!curRun) return [];
-    const rootId = curRun.parent_run_id || curRun.id;
-    const members = overview.runs.filter(
-      (r) => r.id === rootId || r.parent_run_id === rootId,
-    );
+    const members = collectTeamRuns(overview.runs, curRun);
     return members.length > 1 ? members : [];
   }, [curRun, overview.runs]);
 
@@ -114,7 +118,7 @@ export function TopBar({
   const handleCloseTeam = async () => {
     if (!curRun) return;
     try {
-      const res = await api.closeTeam(curRun.parent_run_id || curRun.id);
+      const res = await api.closeTeam(rootRun?.id || curRun.id);
       pushToast(`已收口团队并归档 (${res.closed} 个节点)`, "green");
       onRefresh();
     } catch (err) {
@@ -136,6 +140,7 @@ export function TopBar({
   const views: { id: ViewMode; label: string; icon: typeof MessageSquareText }[] =
     [
       { id: "workspace", label: "工作台", icon: MessageSquareText },
+      { id: "topology", label: "拓扑图", icon: Network },
       { id: "board", label: "看板", icon: Kanban },
     ];
 
