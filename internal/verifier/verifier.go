@@ -27,6 +27,14 @@ type Result struct {
 func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyCmd string) Result {
 	res := Result{Passed: true}
 
+	// Hard outer wall A: verify protected branches (main/master/host HEAD) were not moved or deleted.
+	if branchViolations := lease.VerifyAndRestoreProtectedBranches(ctx); len(branchViolations) > 0 {
+		res.Passed = false
+		res.ProtectedViolation = branchViolations
+		res.Output = fmt.Sprintf("protected branch violation: %s", strings.Join(branchViolations, "; "))
+		return res
+	}
+
 	if changed, err := lease.ChangedFiles(ctx); err == nil {
 		res.ChangedFiles = changed
 		if violations := policy.CheckChangedFiles(changed); len(violations) > 0 {

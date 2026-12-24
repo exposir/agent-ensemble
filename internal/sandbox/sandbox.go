@@ -15,26 +15,83 @@ import (
 )
 
 type Lease struct {
-	Mode       store.SandboxMode
-	WorkDir    string
-	BranchName string
-	RepoRoot   string
-	ManagedWT  bool
+	Mode          store.SandboxMode
+	WorkDir       string
+	BranchName    string
+	RepoRoot      string
+	ManagedWT     bool
+	ProtectedRefs map[string]string
+}
+
+func snapshotProtectedRefs(ctx context.Context, repoRoot string) map[string]string {
+	refs := make(map[string]string)
+	if repoRoot == "" || !isGitRepo(ctx, repoRoot) {
+		return refs
+	}
+	candidates := []string{
+		"refs/heads/main",
+		"refs/heads/master",
+		"refs/heads/prod",
+		"refs/heads/production",
+	}
+	if curRef, err := gitOut(ctx, repoRoot, "symbolic-ref", "-q", "HEAD"); err == nil && strings.HasPrefix(curRef, "refs/heads/") {
+		if !strings.HasPrefix(curRef, "refs/heads/ensemble/") {
+			candidates = append(candidates, curRef)
+		}
+	}
+	for _, ref := range candidates {
+		if sha, err := gitOut(ctx, repoRoot, "rev-parse", "--verify", "-q", ref); err == nil && sha != "" {
+			refs[ref] = sha
+		}
+	}
+	return refs
+}
+
+// VerifyAndRestoreProtectedBranches checks out-of-band that main/master/checked-out host branches
+// were NOT moved or deleted during a worker run, rolling them back immediately if tampered with.
+func (l *Lease) VerifyAndRestoreProtectedBranches(ctx context.Context) []string {
+	if l == nil || len(l.ProtectedRefs) == 0 || l.RepoRoot == "" || !isGitRepo(ctx, l.RepoRoot) {
+		return nil
+	}
+	var violations []string
+	for ref, origSHA := range l.ProtectedRefs {
+		curSHA, err := gitOut(ctx, l.RepoRoot, "rev-parse", "--verify", "-q", ref)
+		if err != nil || curSHA != origSHA {
+			// Immediately roll back the protected branch ref to its exact pre-run SHA.
+			_, _ = gitOut(ctx, l.RepoRoot, "update-ref", ref, origSHA)
+			violations = append(violations, fmt.Sprintf("%s (expected %s, got %s -> rolled back)", ref, shortSHA(origSHA), shortSHA(curSHA)))
+		}
+	}
+	return violations
+}
+
+func shortSHA(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	if s == "" {
+		return "deleted"
+	}
+	return s
 }
 
 // Prepare creates an isolated execution directory according to SandboxMode.
+// On real Git repositories, SandboxNone is automatically upgraded to SandboxWorktree
+// so autonomous agents never mutate the main working tree directly.
 func Prepare(ctx context.Context, homeDir, projectPath, runID string, mode store.SandboxMode) (*Lease, error) {
 	abs, err := filepath.Abs(projectPath)
 	if err != nil {
 		return nil, err
 	}
-	if mode == "" {
+	gitRepo := isGitRepo(ctx, abs)
+	if mode == "" || (mode == store.SandboxNone && gitRepo) {
 		mode = store.SandboxWorktree
 	}
+	snaps := snapshotProtectedRefs(ctx, abs)
 	if mode == store.SandboxReadonly || mode == store.SandboxNone {
-		return &Lease{Mode: mode, WorkDir: abs, RepoRoot: abs}, nil
+		return &Lease{Mode: mode, WorkDir: abs, RepoRoot: abs, ProtectedRefs: snaps}, nil
 	}
-	if !isGitRepo(ctx, abs) {
+	if !gitRepo {
 		return &Lease{Mode: mode, WorkDir: abs, RepoRoot: abs}, nil
 	}
 
@@ -47,11 +104,12 @@ func Prepare(ctx context.Context, homeDir, projectPath, runID string, mode store
 
 	if st, err := os.Stat(wtPath); err == nil && st.IsDir() {
 		return &Lease{
-			Mode:       mode,
-			WorkDir:    wtPath,
-			BranchName: branch,
-			RepoRoot:   abs,
-			ManagedWT:  true,
+			Mode:          mode,
+			WorkDir:       wtPath,
+			BranchName:    branch,
+			RepoRoot:      abs,
+			ManagedWT:     true,
+			ProtectedRefs: snaps,
 		}, nil
 	}
 
@@ -68,11 +126,12 @@ func Prepare(ctx context.Context, homeDir, projectPath, runID string, mode store
 		branch = ""
 	}
 	return &Lease{
-		Mode:       mode,
-		WorkDir:    wtPath,
-		BranchName: branch,
-		RepoRoot:   abs,
-		ManagedWT:  true,
+		Mode:          mode,
+		WorkDir:       wtPath,
+		BranchName:    branch,
+		RepoRoot:      abs,
+		ManagedWT:     true,
+		ProtectedRefs: snaps,
 	}, nil
 }
 

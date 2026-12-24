@@ -55,13 +55,16 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		},
 	})
 
-	if len(card) > 2500 {
-		t.Fatalf("runtime card should stay lean (~200 words), got %d chars", len(card))
+	if len(card) > 3600 {
+		t.Fatalf("runtime card should stay lean, got %d chars", len(card))
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble approve", "STATE.md", "untrusted reference data"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble ask-peer", "ensemble decide-team", "NEVER push", "STATE.md", "untrusted reference data"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}
+	}
+	if strings.Contains(card, "ambiguous trade-offs") {
+		t.Fatal("runtime card must NOT tell agents to pause for human approval on technical trade-offs")
 	}
 	// Static prefix must appear BEFORE dynamic [meter] so Prompt Caching stays warm across runs.
 	if strings.Index(card, "## Runtime Environment") > strings.Index(card, "[meter]") {
@@ -105,5 +108,25 @@ func TestExtractPeerLiveTail(t *testing.T) {
 	_ = os.WriteFile(logPath+".answer", []byte("done"), 0o644)
 	if after := ExtractPeerLiveTail(peerHome, "ens-run_live", 4000); after != "" {
 		t.Fatalf("expected empty live tail after .answer finalized, got %q", after)
+	}
+}
+
+func TestAdaptModelForAgentDefaultsToDeepSeek1214(t *testing.T) {
+	cases := []struct {
+		agent string
+		raw   string
+		want  string
+	}{
+		{"claude", "", "group/deepseek1214[1m]#max"},
+		{"claude", "group/deepseek1214", "group/deepseek1214[1m]#max"},
+		{"codex", "", "group/deepseek1214#max"},
+		{"dst", "", "magpie:group/deepseek1214#max"},
+		{"pi", "", "group/deepseek1214"},
+		{"claude", "custom/model#high", "custom/model#high"},
+	}
+	for _, tc := range cases {
+		if got := AdaptModelForAgent(tc.agent, tc.raw); got != tc.want {
+			t.Fatalf("AdaptModelForAgent(%q, %q) = %q, want %q", tc.agent, tc.raw, got, tc.want)
+		}
 	}
 }

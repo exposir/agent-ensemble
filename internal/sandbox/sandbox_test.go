@@ -122,4 +122,35 @@ func TestWorktreeDiffLandCleanAndConflictSafety(t *testing.T) {
 	if err := CleanWorktree(ctx, homeDir, repo, lease2.WorkDir, lease2.BranchName, true); err != nil {
 		t.Fatalf("force clean after conflict failed: %v", err)
 	}
+
+	// Verify SandboxNone on a git repository automatically upgrades to isolated worktree,
+	// and protected branch tampering is detected + rolled back automatically.
+	lease3, err := Prepare(ctx, homeDir, repo, "run_tamper", store.SandboxNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lease3.ManagedWT || lease3.WorkDir == repo {
+		t.Fatalf("expected SandboxNone on git repo upgraded to managed worktree, got %+v", lease3)
+	}
+	origMainSHA := lease3.ProtectedRefs["refs/heads/main"]
+	if origMainSHA == "" {
+		t.Fatal("expected refs/heads/main snapshotted")
+	}
+
+	// Create a rogue commit in worktree and directly overwrite refs/heads/main via raw update-ref.
+	_ = os.WriteFile(filepath.Join(lease3.WorkDir, "rogue.txt"), []byte("tamper\n"), 0o644)
+	_, _ = gitOut(ctx, lease3.WorkDir, "add", "rogue.txt")
+	_, _ = gitOut(ctx, lease3.WorkDir, "commit", "-m", "rogue")
+	rogueSHA, _ := gitOut(ctx, lease3.WorkDir, "rev-parse", "HEAD")
+	_, _ = gitOut(ctx, repo, "update-ref", "refs/heads/main", rogueSHA)
+
+	violations := lease3.VerifyAndRestoreProtectedBranches(ctx)
+	if len(violations) == 0 {
+		t.Fatal("expected tampering on refs/heads/main to be caught")
+	}
+	restoredSHA, _ := gitOut(ctx, repo, "rev-parse", "refs/heads/main")
+	if restoredSHA != origMainSHA {
+		t.Fatalf("expected refs/heads/main rolled back to %s, got %s", origMainSHA, restoredSHA)
+	}
+	_ = CleanWorktree(ctx, homeDir, repo, lease3.WorkDir, lease3.BranchName, true)
 }

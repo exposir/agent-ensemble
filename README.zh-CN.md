@@ -4,16 +4,16 @@
 
 用纯 Go（零 CGO）写的本地多智能体调度程序：单二进制可执行文件，内置 Web 控制台，状态存在本地 SQLite WAL 数据库里。
 
-宿主只负责沙盒隔离、预算上限、受保护路径检查和人工审批；具体怎么查代码、拆任务、要不要起子会话，全部交给模型自己决定。不预设 `Coordinator / Researcher / Engineer / Reviewer` 这类固定角色流水线，也不要求模型在输出末尾填固定格式的 JSON。
+宿主在进程外锁死硬底线：强制独立分支隔离、禁止 `git push` / 禁止触碰主分支 / 禁止发布部署、控制预算与深度上限；模型团队在边界内并行调查、多轮交叉质证辩论、自主拍板技术决策，并把验证通过的代码留在独立分支（`ensemble/<run_id>`）上，全程无需人工盯盘干预。
 
 ### 宿主侧负责什么
-1. **目录隔离与凭据剥离**：每次运行都在独立的 `git worktree`（L1）或无网络、去特权的 `OrbStack/Docker` 容器（L2）里执行，不直接改主工作目录。子进程环境里自动去掉 `GITHUB_TOKEN`、`GH_TOKEN`、`AWS_*` 等外部写操作凭据。
-2. **人工审批与宿主代执行（`ensemble approve --exec ... --wait`）**：遇到 `git push`、部署、改线上数据这类发到外部或不好撤销的操作，运行会暂停并进入审批队列。你确认后，由宿主机在沙盒外执行 `--exec` 指定的命令，并把结果直接返回给等待中的会话。
-3. **硬边界与自动验证**：在进程外强制检查 `max_depth`（最大派生深度）、`max_budget_usd`（项目预算上限）、`max_parallel`（并发数）、`ProtectedPaths`（通过 `git status` 检查受保护文件有没有被改），以及可选的 `verify_cmd` 测试命令。
-4. **资源计量（`ensemble meter`）**：汇总并展示当前项目的真实花费和 Token 用量（直接读取 `peer` / `claude` 的用量记录）、当前派生深度、活跃并发数、已运行时间和待审批条数，只报数字，不做策略干预。
+1. **主分支与发布硬防线**：所有写任务强制在独立 `git worktree` 分支 `ensemble/<run_id>`（L1）或无网络去特权 `OrbStack/Docker` 容器（L2）中运行。自动剥离 `SSH_AUTH_SOCK` 与各类 Token，通过 `guard-bin` 垫片与 `libgit` 原生配置双重封死 `git push`、`main`/`master` 分支切换或强改、`gh/glab merge` 与 `npm/vercel` 发布；退出时在进程外校验主分支 SHA 快照（被篡改即自动回滚）；`ensemble land` 与 `ensemble decide` 拒绝任何来自 Agent 子进程内部的调用。
+2. **人工审批与宿主代执行（`ensemble approve --exec ... --wait`）**：仅用于沙盒外的不可逆动作；技术路线与架构分歧禁止停下问人。
+3. **硬边界、防死锁并发与崩溃自愈**：强制检查 `max_depth`、`max_budget_usd`、仅统计叶子节点的防死锁 `max_parallel`、`ProtectedPaths` 与 `verify_cmd`；守护进程重启时自动恢复中断任务。
+4. **资源计量（`ensemble meter`）**：默认走 `peer` + `group/deepseek1214`（DeepSeek-V4.1-Flash-1214），汇总真实花费、Token 用量、派生深度与运行耗时。
 
 ### 模型侧负责什么
-1. **默认单会话直接做完**：启动时只提供约 200 字的环境说明（静态说明放最前面，方便命中 Prompt Cache；动态资源指标和任务目标放末尾），不限定工作流，也不要求特定的输出格式。
+1. **多智能体讨论与自主决策（默认 `--mode team`）**：顶层任务默认启用 Team 模式——针对问题拆出多个对立假设或审查视角并发拉起队友（`ensemble spawn`），通过 `ensemble ask-peer <队友ID> "..."` 热唤醒队友展开多轮交叉质询与反驳，最终由模型团队自主收敛并通过 `ensemble decide-team` 落锤记录结论（宿主侧带收敛检查门禁，防止模型偷懒跳过讨论）；简单小事可切 `--mode solo` 单会话直跑。
 2. **按需并发与独立复核（`ensemble spawn --wait` / `ensemble wait`）**：需要并行调研或找一个干净上下文做代码审查时，模型直接在自己的 shell 里调用 `ensemble spawn` 拉起子会话并等待结果。同项目下使用 `--sandbox readonly` 时，子会话会自动进入父会话当前的 worktree，直接查看未提交改动。
 3. **在原会话里继续追问（`ensemble steer`）**：可以给已结束的任务追加补充要求，以更高优先级（`90`）在同一个 worktree 和同一个持久会话里接着跑，不用重新冷启动；每一轮提问与回复都完整保存在 `run.turns` 中，耗时、费用与 Token 按轮累加。
 4. **实时日志、Diff 查看、合入主仓与沙盒清理**：运行中可通过 `ensemble logs [-f] <run_id>` 或 Web 控制台实时查看输出流（含 `peer` 增量输出）并随时取消子进程；跑完后用 `ensemble diff <run_id>` 查看完整改动（含未提交与未跟踪新文件），确认无误后用 `ensemble land <run_id>` 自动提交并合入主仓库，或用 `ensemble clean` / `ensemble gc` 回收旧沙盒。

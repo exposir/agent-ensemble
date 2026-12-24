@@ -2,6 +2,19 @@ package store
 
 import "time"
 
+const (
+	DefaultRunner = "peer"
+	DefaultAgent  = "claude"
+	DefaultModel  = "group/deepseek1214"
+)
+
+type RunMode string
+
+const (
+	RunModeTeam RunMode = "team"
+	RunModeSolo RunMode = "solo"
+)
+
 type SandboxMode string
 
 const (
@@ -77,6 +90,8 @@ type Run struct {
 	ProjectID    string      `json:"project_id"`
 	ParentRunID  string      `json:"parent_run_id,omitempty"`
 	Depth        int         `json:"depth"`
+	Mode         RunMode     `json:"mode,omitempty"`
+	AutoSteered  int         `json:"auto_steered,omitempty"`
 	Label        string      `json:"label,omitempty"`
 	Goal         string      `json:"goal"`
 	Turns        []RunTurn   `json:"turns,omitempty"`
@@ -103,13 +118,17 @@ type Run struct {
 	UpdatedAt    time.Time   `json:"updated_at"`
 }
 
-// Post is a lightweight, searchable entry on the cross-project shared blackboard.
-// Agents pull what they need via `ensemble board` and publish findings via `ensemble post`.
+// Post is a lightweight, searchable entry on the shared blackboard and team discussion stream.
+// Kind distinguishes general notes ("post") from structured multi-agent debate turns
+// ("hypothesis", "critique", "rebuttal", "decision").
 type Post struct {
 	Seq       int64     `json:"seq"`
 	ProjectID string    `json:"project_id,omitempty"`
+	RootRunID string    `json:"root_run_id,omitempty"`
 	Channel   string    `json:"channel"`
 	FromRun   string    `json:"from_run"`
+	ToRun     string    `json:"to_run,omitempty"`
+	Kind      string    `json:"kind,omitempty"`
 	Tag       string    `json:"tag,omitempty"`
 	Ref       string    `json:"ref,omitempty"`
 	Body      string    `json:"body"`

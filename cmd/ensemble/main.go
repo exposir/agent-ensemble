@@ -58,10 +58,14 @@ func runMain(args []string) {
 		fmt.Printf("Initialized agent-ensemble home at %s\nDB: %s\n", st.HomeDir(), st.DBPath())
 	case "project":
 		cmdProject(ctx, st, rest)
-	case "goal", "spawn":
+	case "goal", "spawn", "team":
 		cmdSpawn(ctx, st, cmd, rest)
 	case "steer":
 		cmdSteer(ctx, st, rest)
+	case "ask-peer":
+		cmdAskPeer(ctx, st, rest)
+	case "decide-team":
+		cmdDecideTeam(ctx, st, rest)
 	case "wait":
 		cmdWait(ctx, st, rest)
 	case "runs", "run":
@@ -115,25 +119,28 @@ Usage:
 
 Workspace & Host:
   init                                        Initialize ~/.ensemble SQLite WAL store
-  project add --name N --path DIR [flags]     Register/update workspace & outer boundaries
+  project add --name N --path DIR [flags]     Register/update workspace (defaults: peer + claude + group/deepseek1214)
+  project sync [--root DIR]                   Auto-discover & register git repositories under DIR
   project list                                List registered workspaces
   daemon [--addr 127.0.0.1:7337] [flags]      Start thin host loop + embedded Web UI
   service <install|uninstall|status|plist>    Manage macOS launchd background daemon
   status [--json]                             Show global overview
 
 Live Runtime Levers (usable by both humans and live agents in shell):
-  goal|spawn [--project P] [--wait] "<goal>"  Queue a run (enforces max_depth & budget; --wait blocks and prints output)
+  team|goal|spawn [--project P] "<goal>"      Queue an autonomous run (root runs default to --mode team; children default to solo)
+  ask-peer <teammate_id> "<challenge>"        Wake a teammate in its warm session for cross-examination & return its rebuttal
+  decide-team --chosen "..." --rejected "..." Record the team's converged autonomous decision (and append to STATE.md)
   steer <run_id> [--wait] "<follow-up>"       Continue a finished run in its same worktree & warm session (priority 90)
   wait [--timeout 30m] <run_id...>            Wait for parallel runs to reach terminal state
-  runs [list|show|cancel] ...                 Inspect or cancel runs (kills active subprocess on next tick/API call)
+  runs [list|show|cancel] ...                 Inspect or cancel runs (kills active subprocess group)
   logs <run_id> [-f]                          Read or follow live stdout/stderr & peer stream of a run
   diff <run_id> [--stat] [--json]             Inspect committed + uncommitted + untracked changes in run worktree
-  land <run_id> [--message M] [--keep]        Commit & merge run worktree cleanly into target repo (cleans worktree by default)
-  clean <run_id> [--force]                    Remove a finished run's managed worktree
-  gc [--project P] [--force]                  Garbage-collect clean/merged terminal worktrees
+  land <run_id> [--message M] [--keep]        [Human-only] Merge run worktree locally into target repo (never pushes)
+  clean <run_id> [--force]                    [Human-only] Remove a finished run's managed worktree
+  gc [--project P] [--force]                  [Human-only] Garbage-collect clean/merged terminal worktrees
   meter [--project P] [--run R] [--json]      Print objective one-line resource meter
-  post [--project P] [--tag T] "<body...>"    Publish finding/note to shared blackboard
-  board [--project P] [--grep Q] [--tail N]   Pull posts from shared blackboard on demand
+  post [--kind K] [--tag T] "<body...>"       Publish hypothesis/critique/rebuttal/note to shared blackboard
+  board [--root RUN] [--grep Q] [--tail N]    Pull posts from shared blackboard or team debate room
   approve --title "..." [--exec CMD] [--wait] Request human approval (host executes --exec out-of-band on approval)
   inbox [--all]                               List pending human approvals
   decide <apr_id> --approve|--reject [flags]  Resolve approval (executes --exec on host if approved)
@@ -147,17 +154,24 @@ func fatal(format string, a ...any) {
 	os.Exit(1)
 }
 
+func requireHumanOperator(cmdName string) {
+	if caller := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID")); caller != "" {
+		fmt.Fprintf(os.Stderr, "[ensemble-guard] BLOCKED: 'ensemble %s' is restricted to human operators outside agent sandboxes (caller=%s).\n", cmdName, caller)
+		os.Exit(126)
+	}
+}
+
 func cmdProject(ctx context.Context, st *store.Store, args []string) {
 	if len(args) == 0 {
-		fatal("usage: ensemble project <add|list>")
+		fatal("usage: ensemble project <add|sync|list>")
 	}
 	switch args[0] {
 	case "add":
 		fs := flag.NewFlagSet("project add", flag.ExitOnError)
 		name := fs.String("name", "", "project name")
 		path := fs.String("path", ".", "workspace directory")
-		agent := fs.String("agent", "claude", "default agent CLI")
-		model := fs.String("model", "", "default model override")
+		agent := fs.String("agent", store.DefaultAgent, "default peer agent CLI (claude|codex|pi|opencode|qoder|dst)")
+		model := fs.String("model", store.DefaultModel, "default model (default: group/deepseek1214)")
 		sb := fs.String("sandbox", "worktree", "sandbox mode (worktree|readonly|orbstack|none)")
 		maxPar := fs.Int("max-parallel", 4, "max concurrent runs")
 		maxDepth := fs.Int("max-depth", 2, "max recursive spawn depth")
@@ -188,16 +202,64 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
-		fmt.Printf("Registered %s (%s) -> %s [sandbox=%s, parallel=%d, depth=%d, budget=$%.2f, state=%s]\n",
-			p.Name, p.ID, p.Path, p.SandboxMode, p.MaxParallel, p.MaxDepth, p.MaxBudgetUSD, st.StateFilePath(p.Name))
+		fmt.Printf("Registered %s (%s) -> %s [agent=%s, model=%s, sandbox=%s, parallel=%d, depth=%d, budget=$%.2f]\n",
+			p.Name, p.ID, p.Path, p.DefaultAgent, p.DefaultModel, p.SandboxMode, p.MaxParallel, p.MaxDepth, p.MaxBudgetUSD)
+	case "sync":
+		fs := flag.NewFlagSet("project sync", flag.ExitOnError)
+		root := fs.String("root", ".", "parent directory containing git repositories")
+		agent := fs.String("agent", store.DefaultAgent, "default peer agent CLI for newly discovered repos")
+		model := fs.String("model", store.DefaultModel, "default model for newly discovered repos")
+		sb := fs.String("sandbox", "worktree", "default sandbox mode")
+		maxBudget := fs.Float64("max-budget", 20.0, "default max USD budget")
+		_ = fs.Parse(args[1:])
+		absRoot, err := filepath.Abs(*root)
+		if err != nil {
+			fatal("%v", err)
+		}
+		entries, err := os.ReadDir(absRoot)
+		if err != nil {
+			fatal("read root %s: %v", absRoot, err)
+		}
+		added, existed := 0, 0
+		registerIfGit := func(dirPath string) {
+			if _, err := os.Stat(filepath.Join(dirPath, ".git")); err != nil {
+				return
+			}
+			repoName := filepath.Base(dirPath)
+			if _, err := st.GetProjectByName(ctx, repoName); err == nil {
+				existed++
+				return
+			}
+			if _, err := st.UpsertProject(ctx, store.Project{
+				Name:         repoName,
+				Path:         dirPath,
+				DefaultAgent: *agent,
+				DefaultModel: *model,
+				SandboxMode:  store.SandboxMode(*sb),
+				MaxParallel:  4,
+				MaxDepth:     2,
+				MaxBudgetUSD: *maxBudget,
+			}); err == nil {
+				added++
+				fmt.Printf("+ %-22s -> %s (%s / %s)\n", repoName, dirPath, *agent, *model)
+			}
+		}
+		registerIfGit(absRoot)
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+				continue
+			}
+			registerIfGit(filepath.Join(absRoot, e.Name()))
+		}
+		fmt.Printf("Sync complete: added=%d existing=%d\n", added, existed)
 	case "list":
 		list, err := st.ListProjects(ctx)
 		if err != nil {
 			fatal("%v", err)
 		}
 		for _, p := range list {
-			fmt.Printf("%-18s %-14s sandbox=%-9s parallel=%d depth=%d spend=$%.2f/$%.2f  %s\n",
-				p.Name, p.ID, p.SandboxMode, p.MaxParallel, p.MaxDepth, p.BudgetUsedUSD, p.MaxBudgetUSD, p.Path)
+			fmt.Printf("%-20s %-13s agent=%-7s model=%-20s sandbox=%-9s spend=$%.2f/$%.2f  %s\n",
+				p.Name, p.ID, p.DefaultAgent, p.DefaultModel, p.SandboxMode, p.BudgetUsedUSD, p.MaxBudgetUSD, p.Path)
 		}
 	default:
 		fatal("unknown project subcommand: %s", args[0])
@@ -208,7 +270,8 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
 	goal := fs.String("goal", "", "objective for the run")
-	label := fs.String("label", "", "optional free-form label (e.g. blind-review, explore-db)")
+	label := fs.String("label", "", "optional free-form label (e.g. blind-review, skeptic-auditor)")
+	modeFlag := fs.String("mode", "", "execution mode (team|solo; root defaults to team, child defaults to solo)")
 	sb := fs.String("sandbox", "", "sandbox override (worktree|readonly|orbstack|none)")
 	cwdFlag := fs.String("cwd", "", "explicit working directory for readonly/none child runs (defaults to parent worktree when spawning readonly in same project)")
 	agent := fs.String("agent", "", "agent CLI override")
@@ -281,10 +344,16 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 		}
 	}
 
+	runMode := store.RunMode(*modeFlag)
+	if cmd == "team" && runMode == "" {
+		runMode = store.RunModeTeam
+	}
+
 	r, err := st.CreateRun(ctx, store.Run{
 		ProjectID:    proj.ID,
 		ParentRunID:  parentRunID,
 		Depth:        depth,
+		Mode:         runMode,
 		Label:        *label,
 		Goal:         *goal,
 		SandboxMode:  store.SandboxMode(*sb),
@@ -318,6 +387,222 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 		os.Exit(2)
 	}
 	fmt.Println(final.Output)
+}
+
+// cmdAskPeer sends a cross-examination challenge/question to a teammate run, wakes its warm
+// session with recent team debate context, records both critique and rebuttal on the team stream,
+// and prints the teammate's rebuttal.
+func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
+	if len(args) < 1 {
+		fatal("usage: ensemble ask-peer <teammate_run_id> [--kind critique|question] [--wait=true] \"<message>\"")
+	}
+	targetID := args[0]
+	fs := flag.NewFlagSet("ask-peer", flag.ExitOnError)
+	kind := fs.String("kind", "critique", "message kind (critique|question)")
+	ref := fs.String("ref", "", "optional file:line evidence reference")
+	waitFlag := fs.Bool("wait", true, "wait for teammate's rebuttal turn to complete")
+	timeout := fs.Duration("timeout", 20*time.Minute, "wait timeout")
+	_ = fs.Parse(args[1:])
+
+	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if msg == "" {
+		fatal("ask-peer message is required")
+	}
+
+	target, err := st.GetRun(ctx, targetID)
+	if err != nil {
+		fatal("target run %s: %v", targetID, err)
+	}
+	// If target is still finishing its previous turn, wait for it before waking it.
+	if !target.Status.IsTerminal() {
+		waited, werr := waitForRuns(ctx, st, []string{target.ID}, *timeout)
+		if werr != nil {
+			fatal("%v", werr)
+		}
+		target = waited[0]
+	}
+
+	callerID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	callerName := callerID
+	if callerID != "" {
+		if cr, err := st.GetRun(ctx, callerID); err == nil && cr.Label != "" {
+			callerName = fmt.Sprintf("%s(%s)", cr.Label, cr.ID)
+		}
+	} else {
+		callerName = "team-lead"
+	}
+	targetName := target.ID
+	if target.Label != "" {
+		targetName = fmt.Sprintf("%s(%s)", target.Label, target.ID)
+	}
+	rootID := st.ResolveRootRunID(ctx, target.ID)
+	channel := "team:" + rootID
+
+	// 1. Record outgoing peer critique/challenge on the team debate stream.
+	_, _ = st.PostMessage(ctx, store.Post{
+		ProjectID: target.ProjectID,
+		RootRunID: rootID,
+		Channel:   channel,
+		FromRun:   callerName,
+		ToRun:     targetName,
+		Kind:      *kind,
+		Tag:       *kind,
+		Ref:       *ref,
+		Body:      msg,
+	})
+
+	// 2. Include recent team debate context so the woken teammate sees sibling evidence.
+	recent, _ := st.ListTeamPosts(ctx, rootID)
+	var promptBuf strings.Builder
+	if len(recent) > 0 {
+		promptBuf.WriteString("### Recent Team Discussion Context\n")
+		startIdx := 0
+		if len(recent) > 8 {
+			startIdx = len(recent) - 8
+		}
+		for _, p := range recent[startIdx:] {
+			toStr := ""
+			if p.ToRun != "" {
+				toStr = " -> " + p.ToRun
+			}
+			fmt.Fprintf(&promptBuf, "- [%s] %s%s: %s\n", p.Kind, p.FromRun, toStr, trimLine(p.Body, 280))
+		}
+		promptBuf.WriteString("\n")
+	}
+	promptBuf.WriteString("### Direct Challenge / Question\n")
+	promptBuf.WriteString(msg)
+
+	if _, err := st.SteerRunByActor(ctx, target.ID, "peer:"+callerName, promptBuf.String(), false); err != nil {
+		fatal("%v", err)
+	}
+	if !*waitFlag {
+		fmt.Printf("Challenged %s\n", target.ID)
+		return
+	}
+
+	res, err := waitForRuns(ctx, st, []string{target.ID}, *timeout)
+	if err != nil {
+		fatal("%v", err)
+	}
+	final := res[0]
+	rebuttal := strings.TrimSpace(final.Output)
+	if rebuttal != "" {
+		_, _ = st.PostMessage(ctx, store.Post{
+			ProjectID: target.ProjectID,
+			RootRunID: rootID,
+			Channel:   channel,
+			FromRun:   targetName,
+			ToRun:     callerName,
+			Kind:      "rebuttal",
+			Tag:       "rebuttal",
+			Body:      rebuttal,
+		})
+	}
+	if final.Status != store.RunDone {
+		fmt.Fprintf(os.Stderr, "peer %s ended with status=%s error=%s\n", final.ID, final.Status, final.LastError)
+		if rebuttal != "" {
+			fmt.Println(rebuttal)
+		}
+		os.Exit(2)
+	}
+	fmt.Println(rebuttal)
+}
+
+// cmdDecideTeam records the team's converged autonomous decision on the blackboard & STATE.md
+// without interrupting or waiting on a human.
+func cmdDecideTeam(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("decide-team", flag.ExitOnError)
+	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
+	rootFlag := fs.String("root", os.Getenv("ENSEMBLE_ROOT_RUN_ID"), "root run ID")
+	title := fs.String("title", "", "short decision title")
+	chosen := fs.String("chosen", "", "winning decision / plan")
+	rejected := fs.String("rejected", "", "falsified alternatives and why they were rejected")
+	ref := fs.String("ref", "", "supporting file:line, benchmark, or test reference")
+	_ = fs.Parse(args)
+
+	if *chosen == "" && fs.NArg() > 0 {
+		*chosen = strings.Join(fs.Args(), " ")
+	}
+	if strings.TrimSpace(*chosen) == "" {
+		fatal("usage: ensemble decide-team --chosen \"<winning plan>\" [--rejected \"<falsified options>\"] [--ref \"file:line\"]")
+	}
+
+	callerID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	rootID := strings.TrimSpace(*rootFlag)
+	if rootID == "" && callerID != "" {
+		rootID = st.ResolveRootRunID(ctx, callerID)
+	}
+	var pid string
+	var proj store.Project
+	if *projName != "" {
+		if p, err := st.GetProject(ctx, *projName); err == nil {
+			proj = p
+			pid = p.ID
+		}
+	} else if rootID != "" {
+		if rr, err := st.GetRun(ctx, rootID); err == nil {
+			if p, err := st.GetProject(ctx, rr.ProjectID); err == nil {
+				proj = p
+				pid = p.ID
+			}
+		}
+	}
+
+	var body strings.Builder
+	if strings.TrimSpace(*title) != "" {
+		fmt.Fprintf(&body, "结论标题：%s\n", strings.TrimSpace(*title))
+	}
+	fmt.Fprintf(&body, "最终决策：%s", strings.TrimSpace(*chosen))
+	if strings.TrimSpace(*rejected) != "" {
+		fmt.Fprintf(&body, "\n排除方案与依据：%s", strings.TrimSpace(*rejected))
+	}
+
+	channel := "decisions"
+	if rootID != "" {
+		channel = "team:" + rootID
+	}
+	from := callerID
+	if from == "" {
+		from = "team-lead"
+	}
+	post, err := st.PostMessage(ctx, store.Post{
+		ProjectID: pid,
+		RootRunID: rootID,
+		Channel:   channel,
+		FromRun:   from,
+		Kind:      "decision",
+		Tag:       "decision",
+		Ref:       strings.TrimSpace(*ref),
+		Body:      body.String(),
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+
+	// Also append durable decision summary to project STATE.md if project is resolved.
+	if proj.Name != "" {
+		if statePath, err := st.EnsureStateFile(proj); err == nil {
+			entry := fmt.Sprintf("\n- [%s] (%s) %s", time.Now().Format("2006-01-02 15:04"), from, strings.TrimSpace(*chosen))
+			if strings.TrimSpace(*ref) != "" {
+				entry += fmt.Sprintf(" (`%s`)", strings.TrimSpace(*ref))
+			}
+			entry += "\n"
+			if f, err := os.OpenFile(statePath, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				_, _ = f.WriteString(entry)
+				_ = f.Close()
+			}
+		}
+	}
+
+	fmt.Printf("Recorded autonomous decision #%d\n", post.Seq)
+}
+
+func trimLine(s string, maxLen int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	if len(s) > maxLen {
+		return s[:maxLen] + "..."
+	}
+	return s
 }
 
 func cmdSteer(ctx context.Context, st *store.Store, args []string) {
@@ -562,6 +847,7 @@ func cmdDiff(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdLand(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("land")
 	fs := flag.NewFlagSet("land", flag.ExitOnError)
 	msg := fs.String("message", "", "commit message if uncommitted edits exist or merge commit needed")
 	keep := fs.Bool("keep", false, "keep worktree after landing instead of cleaning it up")
@@ -609,6 +895,7 @@ func cmdLand(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdClean(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("clean")
 	fs := flag.NewFlagSet("clean", flag.ExitOnError)
 	force := fs.Bool("force", false, "discard unmerged/uncommitted worktree changes")
 	_ = fs.Parse(args)
@@ -634,6 +921,7 @@ func cmdClean(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdGC(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("gc")
 	fs := flag.NewFlagSet("gc", flag.ExitOnError)
 	projName := fs.String("project", "", "optional project filter")
 	force := fs.Bool("force", false, "remove terminal worktrees even if unmerged")
@@ -673,6 +961,7 @@ func cmdGC(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdService(st *store.Store, args []string) {
+	requireHumanOperator("service")
 	sub := "status"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -747,7 +1036,10 @@ func cmdMeter(ctx context.Context, st *store.Store, args []string) {
 func cmdPost(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("post", flag.ExitOnError)
 	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
-	channel := fs.String("channel", "global", "channel name")
+	rootID := fs.String("root", os.Getenv("ENSEMBLE_ROOT_RUN_ID"), "optional root run ID")
+	channel := fs.String("channel", "", "channel name (defaults to team:<root> or global)")
+	toRun := fs.String("to", "", "optional target teammate run/label")
+	kind := fs.String("kind", "post", "entry kind (post|hypothesis|critique|rebuttal|decision)")
 	tag := fs.String("tag", "", "optional free-form tag (e.g. finding, decision, blocker)")
 	ref := fs.String("ref", "", "optional evidence ref (file:line, commit, URL)")
 	body := fs.String("body", "", "message body")
@@ -764,11 +1056,24 @@ func cmdPost(ctx context.Context, st *store.Store, args []string) {
 	from := os.Getenv("ENSEMBLE_RUN_ID")
 	if from == "" {
 		from = "human"
+	} else if r, err := st.GetRun(ctx, from); err == nil && r.Label != "" {
+		from = fmt.Sprintf("%s(%s)", r.Label, r.ID)
+	}
+	ch := *channel
+	if ch == "" {
+		if *rootID != "" {
+			ch = "team:" + *rootID
+		} else {
+			ch = "global"
+		}
 	}
 	p, err := st.PostMessage(ctx, store.Post{
 		ProjectID: pid,
-		Channel:   *channel,
+		RootRunID: *rootID,
+		Channel:   ch,
 		FromRun:   from,
+		ToRun:     *toRun,
+		Kind:      *kind,
 		Tag:       *tag,
 		Ref:       *ref,
 		Body:      *body,
@@ -782,6 +1087,7 @@ func cmdPost(ctx context.Context, st *store.Store, args []string) {
 func cmdBoard(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("board", flag.ExitOnError)
 	projName := fs.String("project", "", "project filter")
+	rootID := fs.String("root", "", "filter to a specific root run's team debate stream")
 	channel := fs.String("channel", "", "channel filter")
 	tag := fs.String("tag", "", "tag filter")
 	grep := fs.String("grep", "", "substring search across body/ref/tag")
@@ -789,13 +1095,21 @@ func cmdBoard(ctx context.Context, st *store.Store, args []string) {
 	tail := fs.Int("tail", 30, "limit")
 	asJSON := fs.Bool("json", false, "output JSON")
 	_ = fs.Parse(args)
-	var pid string
-	if *projName != "" {
-		if p, err := st.GetProject(ctx, *projName); err == nil {
-			pid = p.ID
+	var (
+		posts []store.Post
+		err   error
+	)
+	if *rootID != "" {
+		posts, err = st.ListTeamPosts(ctx, *rootID)
+	} else {
+		var pid string
+		if *projName != "" {
+			if p, gerr := st.GetProject(ctx, *projName); gerr == nil {
+				pid = p.ID
+			}
 		}
+		posts, err = st.ListPosts(ctx, pid, *channel, *tag, *grep, *since, *tail)
 	}
-	posts, err := st.ListPosts(ctx, pid, *channel, *tag, *grep, *since, *tail)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -806,10 +1120,14 @@ func cmdBoard(ctx context.Context, st *store.Store, args []string) {
 	}
 	for _, p := range posts {
 		tagStr := ""
-		if p.Tag != "" {
+		if p.Tag != "" && p.Tag != p.Kind {
 			tagStr = "#" + p.Tag + " "
 		}
-		fmt.Printf("#%-4d [%-10s] %-13s %s%s", p.Seq, p.Channel, p.FromRun, tagStr, p.Body)
+		arrow := ""
+		if p.ToRun != "" {
+			arrow = " -> " + p.ToRun
+		}
+		fmt.Printf("#%-4d [%-10s] %s%s %s%s", p.Seq, p.Kind, p.FromRun, arrow, tagStr, p.Body)
 		if p.Ref != "" {
 			fmt.Printf("  (ref: %s)", p.Ref)
 		}
@@ -919,6 +1237,7 @@ func cmdInbox(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdDecide(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("decide")
 	if len(args) < 1 {
 		fatal("usage: ensemble decide <apr_id> --approve|--reject [--choice X] [--note ...]")
 	}

@@ -62,8 +62,9 @@ func (b *Broker) Publish(ev Event) {
 }
 
 type Config struct {
-	PollInterval time.Duration
-	MaxGlobal    int
+	PollInterval    time.Duration
+	MaxGlobal       int
+	EnforceTeamGate bool
 }
 
 // Daemon is the thin outer host loop:
@@ -89,7 +90,7 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 		cfg.PollInterval = 1 * time.Second
 	}
 	if cfg.MaxGlobal <= 0 {
-		cfg.MaxGlobal = 8
+		cfg.MaxGlobal = 24
 	}
 	if logger == nil {
 		logger = log.Default()
@@ -165,6 +166,9 @@ func (d *Daemon) syncExternalCancels(ctx context.Context) {
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
+	if recovered, err := d.store.RecoverInterruptedRuns(ctx); err == nil && recovered > 0 {
+		d.logger.Printf("[ensemble-daemon] self-healed %d interrupted run(s) back to pending", recovered)
+	}
 	d.logger.Printf("[ensemble-daemon] started (runner=%s, max_global=%d, poll=%s)", d.runner.Name(), d.cfg.MaxGlobal, d.cfg.PollInterval)
 	d.broker.Publish(Event{Type: "daemon.started", Message: "Host loop started"})
 
@@ -364,6 +368,26 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		return
 	}
 
+	// Team convergence gate: ensure autonomous TEAM runs actually spawn >=2 teammates
+	// and record an explicit autonomous decision (`decide-team`) before closing.
+	if d.shouldEnforceTeamGate(run) {
+		children := d.store.CountChildRuns(ctx, run.ID)
+		hasDecision := d.store.HasDecisionPost(ctx, run.ID)
+		if children < 2 || !hasDecision {
+			gateMsg := fmt.Sprintf("[team-gate] This run is in autonomous TEAM mode (spawned_teammates=%d, decision_recorded=%v). Before finishing: (1) ensure at least 2 distinct teammates have investigated/challenged competing angles via `ensemble spawn` and `ensemble ask-peer`, and (2) record the final autonomous decision via `ensemble decide-team --chosen \"...\" --rejected \"...\" --ref \"...\"` without asking the human.", children, hasDecision)
+			_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, resp.Duration.Milliseconds())
+			if _, err := d.store.SteerRunByActor(ctx, run.ID, "team-gate", gateMsg, true); err == nil {
+				d.broker.Publish(Event{
+					Type:      "run.created",
+					ProjectID: proj.ID,
+					RefID:     run.ID,
+					Message:   "Team convergence gate triggered warm follow-up on " + run.ID,
+				})
+				return
+			}
+		}
+	}
+
 	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, resp.Duration.Milliseconds())
 	d.broker.Publish(Event{
 		Type:      "run.done",
@@ -371,6 +395,17 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		RefID:     run.ID,
 		Message:   fmt.Sprintf("Completed %s in %s", run.ID, resp.Duration.Round(time.Millisecond)),
 	})
+}
+
+func (d *Daemon) shouldEnforceTeamGate(run store.Run) bool {
+	if run.Depth != 0 || run.Mode != store.RunModeTeam || run.AutoSteered >= 1 {
+		return false
+	}
+	if d.cfg.EnforceTeamGate {
+		return true
+	}
+	name := d.runner.Name()
+	return name == "peer" || name == "claude"
 }
 
 func MarshalEventSSE(ev Event) string {

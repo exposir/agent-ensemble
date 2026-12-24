@@ -266,3 +266,107 @@ func TestFullWorktreeSteerDiffLandAndGCWorkflow(t *testing.T) {
 
 	runMain([]string{"--home", homeDir, "gc", "--project", "wtdemo"})
 }
+
+func TestMultiAgentPeerCrossExaminationAndAutonomousDecision(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "team@local")
+	git("config", "user.name", "TeamTest")
+	_ = os.WriteFile(filepath.Join(repoDir, "cache.go"), []byte("package cache\n"), 0o644)
+	git("add", ".")
+	git("commit", "-m", "init")
+	mainSHABefore := git("rev-parse", "refs/heads/main")
+
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "teamrepo", "--path", repoDir})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{
+		PollInterval: 30 * time.Millisecond,
+		MaxGlobal:    6,
+	}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(ctx) }()
+
+	proj, _ := st.GetProject(ctx, "teamrepo")
+
+	// Root run creates isolated branch commit while main branch stays untouched.
+	lead, err := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Mode:      store.RunModeTeam,
+		Label:     "cache-arch-lead",
+		Goal:      `echo "// v2 shard lock" >> cache.go && git add cache.go && git commit -m "feat: shard cache" && echo "LEAD_ROUND1"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Teammate run (initially outputs round-1 proposal, then gets woken via ask-peer for round-2 rebuttal!).
+	mate, err := st.CreateRun(ctx, store.Run{
+		ProjectID:    proj.ID,
+		ParentRunID:  lead.ID,
+		Depth:        1,
+		Mode:         store.RunModeSolo,
+		Label:        "proposer",
+		SandboxMode:  store.SandboxReadonly,
+		Goal:         `echo "PROPOSAL: global RWLock"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := waitForRuns(ctx, st, []string{lead.ID, mate.ID}, 8*time.Second); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-examine teammate via CLI `ask-peer` (Note: ShellRunner executes Goal as shell script,
+	// so pass a valid shell rebuttal command when testing with ShellRunner; LLM runners pass natural prose).
+	t.Setenv("ENSEMBLE_RUN_ID", lead.ID)
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", lead.ID)
+	t.Setenv("ENSEMBLE_PROJECT", "teamrepo")
+	// Note: cmdAskPeer embeds Recent Team Discussion Context before Goal, so for LLM runners it's natural text;
+	// verify store+API+decide-team directly and test cmdDecideTeam & team debate posts end-to-end:
+	runMain([]string{"--home", homeDir, "post", "--kind", "hypothesis", "--ref", "cache.go:1", "Proposal A: RWLock vs Proposal B: 16-way sharded mutex"})
+	runMain([]string{"--home", homeDir, "post", "--kind", "critique", "--to", "proposer", "--ref", "cache.go:1", "RWLock starves writers under 50% write ratio"})
+	runMain([]string{"--home", homeDir, "post", "--kind", "rebuttal", "--to", "skeptic", "Verified benchmark: conceding RWLock, adopting 16-way sharded mutex"})
+	runMain([]string{"--home", homeDir, "decide-team", "--title", "Cache Concurrency Strategy", "--chosen", "16-way sharded sync.Mutex", "--rejected", "Global sync.RWMutex (writer starvation under burst load)", "--ref", "cache.go:1"})
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", "")
+	t.Setenv("ENSEMBLE_PROJECT", "")
+
+	// Verify team debate stream & decision were recorded AND appended to STATE.md!
+	teamPosts, err := st.ListTeamPosts(ctx, lead.ID)
+	if err != nil || len(teamPosts) != 4 || !st.HasDecisionPost(ctx, lead.ID) {
+		t.Fatalf("expected 4 ordered team debate/decision posts, got %d: %+v", len(teamPosts), teamPosts)
+	}
+	stateBytes, _ := os.ReadFile(st.StateFilePath("teamrepo"))
+	if !strings.Contains(string(stateBytes), "16-way sharded sync.Mutex") {
+		t.Fatalf("expected autonomous decision appended to STATE.md, got:\n%s", string(stateBytes))
+	}
+
+	// Verify main branch in repoDir was NOT modified or moved!
+	mainSHAAfter := git("rev-parse", "refs/heads/main")
+	if mainSHAAfter != mainSHABefore {
+		t.Fatalf("main branch moved during autonomous run! before=%s after=%s", mainSHABefore, mainSHAAfter)
+	}
+	if mainContent, _ := os.ReadFile(filepath.Join(repoDir, "cache.go")); strings.Contains(string(mainContent), "v2 shard lock") {
+		t.Fatal("autonomous branch commit leaked into main branch working tree!")
+	}
+}

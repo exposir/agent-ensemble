@@ -95,9 +95,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	projects, _ := s.store.ListProjects(ctx)
-	runs, _ := s.store.ListRuns(ctx, "", "", 100)
+	runs, _ := s.store.ListRuns(ctx, "", "", 120)
 	approvals, _ := s.store.ListApprovals(ctx, "", 50)
-	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 80)
+	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 160)
 	schedules, _ := s.store.ListSchedules(ctx)
 
 	writeJSON(w, http.StatusOK, map[string]any{

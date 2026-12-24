@@ -2,6 +2,8 @@ package guard
 
 import (
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -23,13 +25,41 @@ var StrippedEnvKeys = []string{
 	"GITHUB_TOKEN",
 	"GH_TOKEN",
 	"GITLAB_TOKEN",
+	"GIT_ASKPASS",
+	"SSH_ASKPASS",
+	"SSH_AUTH_SOCK",
+	"SSH_AGENT_PID",
 	"AWS_ACCESS_KEY_ID",
 	"AWS_SECRET_ACCESS_KEY",
 	"AWS_SESSION_TOKEN",
 	"CLOUDFLARE_API_TOKEN",
+	"VERCEL_TOKEN",
+	"FLY_API_TOKEN",
 	"NPM_TOKEN",
 	"PYPI_API_TOKEN",
+	"DOCKER_PASSWORD",
+	"DOCKER_AUTH_CONFIG",
+	"ALIYUN_ACCESS_KEY_ID",
+	"ALIYUN_ACCESS_KEY_SECRET",
+	"ALIBABA_CLOUD_ACCESS_KEY_ID",
+	"ALIBABA_CLOUD_ACCESS_KEY_SECRET",
+	"GIT_CONFIG_COUNT",
+	"GIT_CONFIG_KEY_0",
+	"GIT_CONFIG_VALUE_0",
+	"GIT_CONFIG_KEY_1",
+	"GIT_CONFIG_VALUE_1",
+	"GIT_CONFIG_KEY_2",
+	"GIT_CONFIG_VALUE_2",
+	"GIT_CONFIG_KEY_3",
+	"GIT_CONFIG_VALUE_3",
+	"GIT_CONFIG_KEY_4",
+	"GIT_CONFIG_VALUE_4",
+	"GIT_CONFIG_KEY_5",
+	"GIT_CONFIG_VALUE_5",
 }
+
+// ProtectedBranchNames cannot be checked out, force-updated, or deleted by autonomous workers.
+var ProtectedBranchNames = []string{"main", "master", "prod", "production"}
 
 // Policy enforces hard outer walls (depth, budget, protected paths, credential stripping)
 // without prescribing how a model solves tasks inside those walls.
@@ -116,4 +146,301 @@ func FilterWorkerEnv(baseEnv []string, extra map[string]string) []string {
 		out = append(out, k+"="+v)
 	}
 	return out
+}
+
+func resolveRealBin(name, skipDir string) string {
+	skipClean := filepath.Clean(skipDir)
+	pathVal := os.Getenv("PATH")
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" || filepath.Clean(dir) == skipClean {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
+			return cand
+		}
+	}
+	if p, err := exec.LookPath(name); err == nil && filepath.Clean(filepath.Dir(p)) != skipClean {
+		return p
+	}
+	return "/usr/bin/" + name
+}
+
+const gitGuardShim = `#!/bin/sh
+# Hard outer boundary enforced by agent-ensemble:
+# Autonomous agents may freely create/commit on isolated branches, but may NEVER
+# push to remotes or mutate main/master/prod branches.
+REAL_GIT="${ENSEMBLE_REAL_GIT:-/usr/bin/git}"
+
+sub=""
+skip_next=0
+for arg in "$@"; do
+  if [ "$skip_next" = "1" ]; then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env)
+      if [ "$arg" = "--work-tree" ] && [ -n "${ENSEMBLE_REPO_ROOT:-}" ]; then
+        echo "[ensemble-guard] BLOCKED: --work-tree override is forbidden in isolated worker sandboxes." >&2
+        exit 126
+      fi
+      skip_next=1
+      continue
+      ;;
+    --work-tree=*)
+      wt="${arg#--work-tree=}"
+      if [ -n "${ENSEMBLE_REPO_ROOT:-}" ] && [ "$wt" = "$ENSEMBLE_REPO_ROOT" ]; then
+        echo "[ensemble-guard] BLOCKED: targeting main repository working tree is forbidden." >&2
+        exit 126
+      fi
+      continue
+      ;;
+    -*)
+      continue
+      ;;
+    *)
+      sub="$arg"
+      break
+      ;;
+  esac
+done
+
+is_protected_branch() {
+  case "$1" in
+    main|master|prod|production|refs/heads/main|refs/heads/master|refs/heads/prod|refs/heads/production)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+case "$sub" in
+  push|send-pack|http-push)
+    echo "[ensemble-guard] BLOCKED: 'git $sub' is disabled for autonomous agents. Commit to your isolated branch; only a human may push or release." >&2
+    exit 126
+    ;;
+  update-ref)
+    for a in "$@"; do
+      if is_protected_branch "$a"; then
+        echo "[ensemble-guard] BLOCKED: mutating protected ref '$a' is forbidden." >&2
+        exit 126
+      fi
+    done
+    ;;
+  remote)
+    seen_sub=0
+    for a in "$@"; do
+      if [ "$seen_sub" = "1" ]; then
+        case "$a" in
+          add|set-url|remove|rm|rename|set-branches)
+            echo "[ensemble-guard] BLOCKED: 'git remote $a' is disabled inside worker sandboxes." >&2
+            exit 126
+            ;;
+        esac
+        break
+      fi
+      [ "$a" = "remote" ] && seen_sub=1
+    done
+    ;;
+  worktree)
+    seen_sub=0
+    for a in "$@"; do
+      if [ "$seen_sub" = "1" ]; then
+        case "$a" in
+          remove|prune|move|unlock)
+            echo "[ensemble-guard] BLOCKED: 'git worktree $a' is managed exclusively by the host." >&2
+            exit 126
+            ;;
+        esac
+        break
+      fi
+      [ "$a" = "worktree" ] && seen_sub=1
+    done
+    ;;
+  checkout|switch)
+    seen_sub=0
+    creating_new=0
+    force_create=0
+    for a in "$@"; do
+      if [ "$seen_sub" = "1" ]; then
+        case "$a" in
+          -b|-c|--orphan) creating_new=1 ;;
+          -B|-C) force_create=1 ;;
+          --) break ;;
+          -*) ;;
+          *)
+            if is_protected_branch "$a"; then
+              if [ "$force_create" = "1" ] || [ "$creating_new" = "0" ] || [ "$creating_new" = "1" ]; then
+                echo "[ensemble-guard] BLOCKED: checking out or resetting protected branch '$a' is forbidden. Create a dedicated feature branch instead." >&2
+                exit 126
+              fi
+            fi
+            ;;
+        esac
+      fi
+      [ "$a" = "$sub" ] && seen_sub=1
+    done
+    ;;
+  branch)
+    seen_sub=0
+    mutating=0
+    for a in "$@"; do
+      if [ "$seen_sub" = "1" ]; then
+        case "$a" in
+          -d|-D|-f|--force|-m|-M|-c|-C) mutating=1 ;;
+          -*) ;;
+          *)
+            if [ "$mutating" = "1" ] && is_protected_branch "$a"; then
+              echo "[ensemble-guard] BLOCKED: deleting, renaming, or force-moving protected branch '$a' is forbidden." >&2
+              exit 126
+            fi
+            ;;
+        esac
+      fi
+      [ "$a" = "branch" ] && seen_sub=1
+    done
+    ;;
+esac
+
+exec "$REAL_GIT" "$@"
+`
+
+const publishGuardShim = `#!/bin/sh
+TOOL_NAME="$(basename "$0")"
+for a in "$@"; do
+  case "$TOOL_NAME:$a" in
+    gh:merge|gh:release|gh:deploy|glab:merge|glab:release|npm:publish|pnpm:publish|yarn:publish|cargo:publish|wrangler:deploy|wrangler:publish|vercel:deploy)
+      echo "[ensemble-guard] BLOCKED: '$TOOL_NAME $a' (merge/publish/deploy) is forbidden for autonomous agents." >&2
+      exit 126
+      ;;
+  esac
+done
+REAL_VAR="ENSEMBLE_REAL_$(echo "$TOOL_NAME" | tr 'a-z-' 'A-Z_')"
+eval REAL_BIN="\${$REAL_VAR:-}"
+if [ -z "$REAL_BIN" ] || [ ! -x "$REAL_BIN" ]; then
+  echo "[ensemble-guard] '$TOOL_NAME' is not available in sandbox." >&2
+  exit 126
+fi
+exec "$REAL_BIN" "$@"
+`
+
+// EnsureGuardShims materializes deterministic CLI wrappers in <homeDir>/guard-bin
+// and native git hooks in <homeDir>/guard-hooks (enforced via core.hooksPath even if PATH is reordered by login shells).
+func EnsureGuardShims(homeDir string) (string, error) {
+	if homeDir == "" {
+		return "", nil
+	}
+	dir := filepath.Join(homeDir, "guard-bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(gitGuardShim), 0o755); err != nil {
+		return "", err
+	}
+	for _, tool := range []string{"gh", "glab", "npm", "wrangler", "vercel"} {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte(publishGuardShim), 0o755); err != nil {
+			return "", err
+		}
+	}
+
+	hooksDir := filepath.Join(homeDir, "guard-hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err == nil {
+		prePush := "#!/bin/sh\necho \"[ensemble-guard] BLOCKED: git push is disabled for autonomous agents.\" >&2\nexit 126\n"
+		preCommit := `#!/bin/sh
+REAL_GIT="${ENSEMBLE_REAL_GIT:-/usr/bin/git}"
+ref="$("$REAL_GIT" symbolic-ref -q HEAD 2>/dev/null || true)"
+case "$ref" in
+  refs/heads/main|refs/heads/master|refs/heads/prod|refs/heads/production)
+    echo "[ensemble-guard] BLOCKED: committing directly onto protected branch '$ref' is forbidden." >&2
+    exit 126
+    ;;
+esac
+exit 0
+`
+		postCheckout := `#!/bin/sh
+if [ "${3:-0}" = "1" ]; then
+  REAL_GIT="${ENSEMBLE_REAL_GIT:-/usr/bin/git}"
+  ref="$("$REAL_GIT" symbolic-ref -q HEAD 2>/dev/null || true)"
+  case "$ref" in
+    refs/heads/main|refs/heads/master|refs/heads/prod|refs/heads/production)
+      echo "[ensemble-guard] BLOCKED: checking out protected branch '$ref' is forbidden; reverting to previous HEAD." >&2
+      "$REAL_GIT" checkout -q "${1:-HEAD@{1}}" 2>/dev/null || true
+      exit 126
+      ;;
+  esac
+fi
+exit 0
+`
+		_ = os.WriteFile(filepath.Join(hooksDir, "pre-push"), []byte(prePush), 0o755)
+		_ = os.WriteFile(filepath.Join(hooksDir, "pre-commit"), []byte(preCommit), 0o755)
+		_ = os.WriteFile(filepath.Join(hooksDir, "post-checkout"), []byte(postCheckout), 0o755)
+		_ = os.WriteFile(filepath.Join(hooksDir, "pre-merge-commit"), []byte(preCommit), 0o755)
+	}
+	return dir, nil
+}
+
+// BuildWorkerEnv constructs the hardened environment for autonomous worker processes:
+// 1. Strips external push/cloud/SSH agent credentials.
+// 2. Prepends <homeDir>/guard-bin shims blocking git push, main-branch edits, and deploy/publish tools.
+// 3. Sets native libgit config overrides disabling push URLs, SSH transport, and interactive credential helpers.
+func BuildWorkerEnv(baseEnv []string, homeDir, repoRoot string, extra map[string]string) []string {
+	merged := make(map[string]string, len(extra)+20)
+	for k, v := range extra {
+		merged[k] = v
+	}
+	if repoRoot != "" {
+		merged["ENSEMBLE_REPO_ROOT"] = repoRoot
+	}
+
+	var guardDir string
+	if homeDir != "" {
+		if gd, err := EnsureGuardShims(homeDir); err == nil && gd != "" {
+			guardDir = gd
+			merged["ENSEMBLE_REAL_GIT"] = resolveRealBin("git", gd)
+			for _, tool := range []string{"gh", "glab", "npm", "wrangler", "vercel"} {
+				key := "ENSEMBLE_REAL_" + strings.ToUpper(strings.ReplaceAll(tool, "-", "_"))
+				merged[key] = resolveRealBin(tool, gd)
+			}
+		}
+	}
+
+	// Prepend guard-bin to PATH.
+	origPath := ""
+	for _, kv := range baseEnv {
+		if strings.HasPrefix(kv, "PATH=") {
+			origPath = strings.TrimPrefix(kv, "PATH=")
+			break
+		}
+	}
+	if guardDir != "" {
+		if origPath != "" {
+			merged["PATH"] = guardDir + string(os.PathListSeparator) + origPath
+		} else {
+			merged["PATH"] = guardDir + ":/usr/local/bin:/usr/bin:/bin"
+		}
+	}
+
+	// Native libgit fail-closed push, hook & credential lock (effective even if /usr/bin/git is called directly or PATH is reordered).
+	merged["GIT_TERMINAL_PROMPT"] = "0"
+	merged["GIT_SSH_COMMAND"] = "/usr/bin/false"
+	if homeDir != "" {
+		merged["GIT_CONFIG_COUNT"] = "6"
+		merged["GIT_CONFIG_KEY_5"] = "core.hooksPath"
+		merged["GIT_CONFIG_VALUE_5"] = filepath.Join(homeDir, "guard-hooks")
+	} else {
+		merged["GIT_CONFIG_COUNT"] = "5"
+	}
+	merged["GIT_CONFIG_KEY_0"] = "credential.helper"
+	merged["GIT_CONFIG_VALUE_0"] = ""
+	merged["GIT_CONFIG_KEY_1"] = "remote.origin.pushurl"
+	merged["GIT_CONFIG_VALUE_1"] = "DISABLED_BY_ENSEMBLE_GUARD"
+	merged["GIT_CONFIG_KEY_2"] = "remote.github.pushurl"
+	merged["GIT_CONFIG_VALUE_2"] = "DISABLED_BY_ENSEMBLE_GUARD"
+	merged["GIT_CONFIG_KEY_3"] = "remote.upstream.pushurl"
+	merged["GIT_CONFIG_VALUE_3"] = "DISABLED_BY_ENSEMBLE_GUARD"
+	merged["GIT_CONFIG_KEY_4"] = "push.default"
+	merged["GIT_CONFIG_VALUE_4"] = "nothing"
+
+	return FilterWorkerEnv(baseEnv, merged)
 }

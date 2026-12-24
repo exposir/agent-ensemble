@@ -261,3 +261,40 @@ func TestSteerRunPreservesWorktreeAndBumpsPriority(t *testing.T) {
 		t.Fatalf("expected cancelled status preserved, got status=%s err=%q", gotCancel.Status, gotCancel.LastError)
 	}
 }
+
+func TestLegacyDatabaseSeamlessMigration(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := dir + "/ensemble.db"
+	st1, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an older schema table without root_run_id/to_run/kind or mode/turns_json by dropping & recreating minimal tables.
+	_, err = st1.db.Exec(`
+		DROP TABLE posts;
+		CREATE TABLE posts (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			project_id TEXT NOT NULL DEFAULT '',
+			channel TEXT NOT NULL DEFAULT 'global',
+			from_run TEXT NOT NULL DEFAULT 'human',
+			tag TEXT NOT NULL DEFAULT '',
+			ref TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL,
+			created_at TEXT NOT NULL
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st1.Close()
+
+	// Re-opening existing DB must migrate columns cleanly before creating indexes on new columns.
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("upgrade migration failed on %s: %v", dbPath, err)
+	}
+	defer st2.Close()
+	if _, err := st2.PostMessage(context.Background(), Post{RootRunID: "run_1", Kind: "decision", Body: "migrated ok"}); err != nil {
+		t.Fatalf("post after migration failed: %v", err)
+	}
+}

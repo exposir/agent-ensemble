@@ -64,6 +64,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .ws-group{margin-bottom:4px}
 .ws-head{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;cursor:pointer;color:var(--ink-2);font-size:13px;font-weight:500;user-select:none;min-width:0}
 .ws-head:hover{background:var(--bg-hover);color:var(--ink)}
+.ws-head.is-selected{background:var(--bg-hover);color:var(--ink)}
 .ws-badge{width:18px;height:18px;border-radius:5px;display:grid;place-items:center;font-size:11px;font-weight:700;color:#fff;flex:none}
 .ws-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ws-chev{margin-left:auto;color:var(--mute);font-size:11px;flex:none}
@@ -98,7 +99,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .pill.running,.pill.claimed,.pill.verifying{background:rgba(88,148,245,.12);border-color:rgba(88,148,245,.35);color:var(--blue)}
 
 .stream{flex:1;overflow-y:auto;padding:26px 24px 24px;display:flex;flex-direction:column}
-.stream-inner{width:100%;max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:18px;flex:1}
+.stream-inner{width:100%;max-width:784px;margin:0 auto;display:flex;flex-direction:column;gap:18px;flex:1}
 
 /* Message & Execution Blocks */
 .user-bubble{align-self:flex-end;max-width:84%;background:var(--bg-bubble);border:1px solid var(--line);border-radius:12px;padding:11px 15px;font-size:14px;line-height:1.6}
@@ -135,6 +136,19 @@ button,input,select,textarea{font:inherit;color:inherit}
 .diff-line-hdr{color:var(--ink);font-weight:600}
 .icon-btn.is-on{color:var(--green);background:var(--green-bg)}
 
+/* Team Autonomous Decision & Peer Cross-Examination Cards */
+.decision-card{background:rgba(52,168,110,.09);border:1px solid var(--green-line);border-radius:11px;padding:13px 15px}
+.decision-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px;font-size:12px;color:var(--green);font-weight:600}
+.decision-body{font-size:13.5px;line-height:1.68;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.debate-item{padding:10px 0;border-bottom:1px solid var(--line)}
+.debate-item:last-child{border-bottom:none;padding-bottom:0}
+.debate-meta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--mute);font-family:var(--mono);margin-bottom:4px}
+.debate-body{font-size:13px;line-height:1.6;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.pill.critique{background:var(--amber-bg);border-color:var(--amber-line);color:var(--amber)}
+.pill.rebuttal{background:rgba(88,148,245,.12);border-color:rgba(88,148,245,.35);color:var(--blue)}
+.pill.decision{background:var(--green-bg);border-color:var(--green-line);color:var(--green)}
+.pill.hypothesis{background:rgba(155,122,247,.13);border-color:rgba(155,122,247,.35);color:#b79ef9}
+
 /* Inline Approval Card */
 .apr-card{background:var(--bg-elev);border:1px solid var(--amber-line);border-radius:11px;padding:14px 16px}
 .apr-card.approved{border-color:var(--green-line)}
@@ -157,16 +171,16 @@ button,input,select,textarea{font:inherit;color:inherit}
 
 /* Bottom Floating Composer */
 .composer-area{padding:8px 24px 18px;flex:none}
-.composer{max-width:760px;margin:0 auto;background:var(--bg-elev);border:1px solid var(--line-strong);border-radius:14px;padding:12px 14px 10px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
+.composer{max-width:784px;margin:0 auto;background:var(--bg-elev);border:1px solid var(--line-strong);border-radius:14px;padding:12px 14px 10px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
 .composer:focus-within{border-color:#4b505d}
 .composer textarea{width:100%;background:transparent;border:none;outline:none;resize:none;color:var(--ink);font-size:14px;line-height:1.55;min-height:46px;max-height:180px}
 .composer textarea::placeholder{color:var(--mute)}
 .verify-row{display:none;margin:6px 0 4px}
 .verify-row.show{display:block}
 .verify-row input{width:100%;background:var(--bg-main);border:1px solid var(--line);border-radius:7px;padding:6px 10px;font-family:var(--mono);font-size:12px;outline:none}
-.composer-bar{display:flex;align-items:center;gap:6px;margin-top:8px;flex-wrap:wrap}
-.chip-select,.chip-btn{display:inline-flex;align-items:center;height:28px;padding:0 9px;border-radius:7px;border:1px solid var(--line);background:var(--bg-main);font-size:12px;line-height:1;color:var(--ink-2);cursor:pointer;outline:none;white-space:nowrap;flex:none;transition:background .12s,border-color .12s,color .12s}
-.chip-select{max-width:168px}
+.composer-bar{display:flex;align-items:center;gap:5px;margin-top:8px;flex-wrap:wrap}
+.chip-select,.chip-btn{display:inline-flex;align-items:center;height:28px;padding:0 7px;border-radius:7px;border:1px solid var(--line);background:var(--bg-main);font-size:11.5px;line-height:1;color:var(--ink-2);cursor:pointer;outline:none;white-space:nowrap;flex:none;transition:background .12s,border-color .12s,color .12s}
+.chip-select{max-width:118px}
 .chip-select:hover,.chip-btn:hover{background:var(--bg-hover);border-color:var(--line-strong);color:var(--ink)}
 .chip-btn.on{background:var(--bg-active);color:var(--ink);border-color:var(--line-strong)}
 .send-btn{margin-left:auto;width:30px;height:30px;border-radius:50%;border:none;background:var(--green);color:#0b1710;font-weight:700;font-size:15px;cursor:pointer;display:grid;place-items:center;flex:none}
@@ -297,9 +311,24 @@ button,input,select,textarea{font:inherit;color:inherit}
         <div class="composer-bar">
           <button type="button" class="chip-btn on" id="modeBtn" onclick="toggleComposerMode()">新建 Goal</button>
           <select class="chip-select" id="projSelect" onchange="onProjectChange()"></select>
-          <select class="chip-select" id="sandboxSelect">
-            <option value="">默认沙盒</option>
-            <option value="worktree">worktree</option>
+          <select class="chip-select" id="runModeSelect" title="Team 模式：自动拉起多智能体调查、交叉质证辩论并自主决策（无需人工介入）">
+            <option value="team">Team 讨论决策</option>
+            <option value="solo">Solo 单兵</option>
+          </select>
+          <select class="chip-select" id="agentSelect" title="通过 Peer 调用的底层 Agent CLI">
+            <option value="">Peer · claude</option>
+            <option value="codex">Peer · codex</option>
+            <option value="pi">Peer · pi</option>
+            <option value="opencode">Peer · opencode</option>
+            <option value="qoder">Peer · qoder</option>
+            <option value="dst">Peer · dst</option>
+          </select>
+          <select class="chip-select" id="modelSelect" title="group/deepseek1214 (DeepSeek-V4.1-Flash-1214)">
+            <option value="group/deepseek1214">DeepSeek 1214</option>
+            <option value="">跟随工作区</option>
+          </select>
+          <select class="chip-select" id="sandboxSelect" title="隔离分支沙盒（硬底线：禁改主分支、禁 Push/发布）">
+            <option value="">worktree</option>
             <option value="readonly">readonly</option>
             <option value="orbstack">orbstack</option>
           </select>
@@ -513,12 +542,15 @@ function syncComposerUI(){
   $('modeBtn').textContent = isSteer ? 'Steer 当前会话' : '新建 Goal';
   $('modeBtn').classList.toggle('on', true);
   $('projSelect').style.display = isSteer ? 'none' : '';
+  $('runModeSelect').style.display = isSteer ? 'none' : '';
+  $('agentSelect').style.display = isSteer ? 'none' : '';
+  $('modelSelect').style.display = isSteer ? 'none' : '';
   $('sandboxSelect').style.display = isSteer ? 'none' : '';
   $('verifyToggle').style.display = isSteer ? 'none' : '';
   if(isSteer) $('verifyRow').classList.remove('show');
   $('composerInput').placeholder = isSteer
-    ? (busy ? '当前会话正在运行中，等待本轮结束（或取消）后可追加 Steer...' : '给当前会话追加纠偏或补充要求（保留原 worktree 与热会话上下文）...')
-    : '描述目标，交给主智能体自主推进（按 Enter 发送，Shift+Enter 换行）...';
+    ? (busy ? '当前会话正在自治讨论/执行中，等待本轮结束（或取消）后可追加 Steer...' : '给当前会话追加纠偏或补充要求（保留原隔离分支与热会话上下文）...')
+    : '输入问题或需求：默认 Team 多智能体调查、交叉辩论并自主决策（代码仅落在独立分支，禁改主分支/禁 Push）...';
 }
 
 function startNewGoal(){
@@ -543,6 +575,20 @@ function selectRun(id){
 
 function onProjectChange(){
   S.selectedProjId = $('projSelect').value;
+  renderSidebar();
+  renderCenter();
+  if(S.rightTab === 'state') loadStateForSelected();
+}
+
+function clickWorkspace(projId, hasRuns){
+  S.selectedProjId = projId;
+  if(hasRuns){
+    S.collapsedWs[projId] = !S.collapsedWs[projId];
+  } else {
+    S.selectedRunId = null;
+    S.composerMode = 'goal';
+  }
+  renderAll();
   if(S.rightTab === 'state') loadStateForSelected();
 }
 
@@ -650,6 +696,9 @@ async function toggleRunDiff(id){
 }
 
 async function landWorktree(id){
+  if(!confirm('将该独立分支的改动合入本地主工作区当前分支？（仅本地合并，不会执行 git push 或发布）')){
+    return;
+  }
   try {
     const res = await api(`/api/runs/${encodeURIComponent(id)}/land`, {
       method:'POST', headers:{'Content-Type':'application/json'},
@@ -703,7 +752,10 @@ async function submitComposer(){
         method:'POST', headers:{'Content-Type':'application/json'},
         body: JSON.stringify({
           project_id: pid,
+          mode: $('runModeSelect').value,
           goal: text,
+          agent_cli: $('agentSelect').value,
+          model: $('modelSelect').value,
           sandbox_mode: $('sandboxSelect').value,
           verify_cmd: $('verifyInput').value.trim()
         })
@@ -738,6 +790,25 @@ async function submitBoardPost(e){
   refresh();
 }
 
+async function promptAddProject(){
+  const path = prompt('输入本地 Git 仓库绝对路径（留空名称将自动取目录名，默认使用 Peer + DeepSeek Flash 1214）：');
+  if(!path || !path.trim()) return;
+  const trimmed = path.trim();
+  const parts = trimmed.replace(/\/+$/, '').split('/');
+  const name = parts[parts.length - 1] || 'workspace';
+  try {
+    const created = await api('/api/projects', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({name, path: trimmed})
+    });
+    S.selectedProjId = created.id;
+    toast('已注册工作区 ' + created.name);
+    refresh();
+  } catch(err){
+    toast('注册失败: ' + err.message);
+  }
+}
+
 function renderSidebar(){
   const q = ($('searchInput').value || '').trim().toLowerCase();
   const projs = S.data.projects || [];
@@ -756,10 +827,21 @@ function renderSidebar(){
     });
   }
 
-  html += `<div class="sec-label"><span>工作区</span><span>${projs.length}</span></div>`;
-  projs.forEach((p, idx) => {
+  // Sort projects with runs to the top, then alphabetical
+  const sortedProjs = [...projs].sort((a, b) => {
+    const aHas = runs.some(r => r.project_id === a.id) ? 1 : 0;
+    const bHas = runs.some(r => r.project_id === b.id) ? 1 : 0;
+    if(aHas !== bHas) return bHas - aHas;
+    return (a.name || '').localeCompare(b.name || '');
+  });
+
+  html += `<div class="sec-label"><span>工作区 (${projs.length})</span><span style="cursor:pointer;color:var(--ink-2)" title="注册新工作区" onclick="promptAddProject()">+ 添加</span></div>`;
+  sortedProjs.forEach((p, idx) => {
     const color = badgeColors[idx % badgeColors.length];
-    const pRuns = runs.filter(r => r.project_id === p.id && (!q || runRootGoal(r).toLowerCase().includes(q) || (r.goal||'').toLowerCase().includes(q) || (r.label||'').toLowerCase().includes(q) || p.name.toLowerCase().includes(q)));
+    const nameMatch = !q || p.name.toLowerCase().includes(q);
+    const pRuns = runs.filter(r => r.project_id === p.id && (!q || nameMatch || runRootGoal(r).toLowerCase().includes(q) || (r.goal||'').toLowerCase().includes(q) || (r.label||'').toLowerCase().includes(q)));
+    if(q && !nameMatch && pRuns.length === 0) return;
+
     // Order parents with children grouped right beneath them
     const roots = pRuns.filter(r => !r.parent_run_id);
     const byParent = {};
@@ -773,28 +855,26 @@ function renderSidebar(){
     });
     pRuns.forEach(r => { if(!ordered.includes(r)) ordered.push(r); });
 
+    const hasRuns = ordered.length > 0;
     const collapsed = Boolean(S.collapsedWs[p.id]);
+    const isSel = !S.selectedRunId && S.selectedProjId === p.id;
     html += `<div class="ws-group">
-      <div class="ws-head" onclick="S.collapsedWs['${esc(p.id)}']=!S.collapsedWs['${esc(p.id)}'];renderSidebar()">
+      <div class="ws-head ${isSel?'is-selected':''}" onclick="clickWorkspace('${esc(p.id)}', ${hasRuns})">
         <span class="ws-badge" style="background:${color}">${esc((p.name||'?')[0].toUpperCase())}</span>
-        <span class="ws-name" title="${esc(p.name)}">${esc(p.name)}</span>
-        <span class="ws-chev">${collapsed ? '▸' : '▾'}</span>
+        <span class="ws-name" title="${esc(p.name)} (${esc(p.default_agent||'claude')} · ${esc(p.default_model||'group/deepseek1214')})">${esc(p.name)}</span>
+        ${hasRuns ? `<span class="ws-chev">${collapsed ? '▸' : '▾'}</span>` : ''}
       </div>`;
-    if(!collapsed){
-      if(ordered.length === 0){
-        html += `<div style="padding:4px 14px 6px;font-size:12px;color:var(--mute)">暂无运行</div>`;
-      } else {
-        ordered.forEach(r => {
-          const baseGoal = runRootGoal(r);
-          const turnCnt = Array.isArray(r.turns) && r.turns.length > 1 ? ` (${r.turns.length}轮)` : '';
-          const title = (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
-          html += `<div class="run-row ${r.depth>0?'is-child':''} ${S.selectedRunId===r.id?'is-active':''}" onclick="selectRun('${esc(r.id)}')">
-            <i class="st-dot ${esc(r.status)}"></i>
-            <span class="run-row-title">${esc(title)}</span>
-            <span class="run-row-time">${relTime(r.updated_at || r.created_at)}</span>
-          </div>`;
-        });
-      }
+    if(hasRuns && !collapsed){
+      ordered.forEach(r => {
+        const baseGoal = runRootGoal(r);
+        const turnCnt = Array.isArray(r.turns) && r.turns.length > 1 ? ` (${r.turns.length}轮)` : '';
+        const title = (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
+        html += `<div class="run-row ${r.depth>0?'is-child':''} ${S.selectedRunId===r.id?'is-active':''}" onclick="selectRun('${esc(r.id)}')">
+          <i class="st-dot ${esc(r.status)}"></i>
+          <span class="run-row-title">${esc(title)}</span>
+          <span class="run-row-time">${relTime(r.updated_at || r.created_at)}</span>
+        </div>`;
+      });
     }
     html += `</div>`;
   });
@@ -821,7 +901,11 @@ function renderCenter(){
   const opts = projs.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
   if(sel.innerHTML !== opts) sel.innerHTML = opts || '<option value="">无工作区</option>';
   if(S.selectedProjId && projs.some(p=>p.id===S.selectedProjId)) sel.value = S.selectedProjId;
-  else if(projs[0]) { S.selectedProjId = projs[0].id; sel.value = projs[0].id; }
+  else if(projs.length > 0) {
+    const defP = projs.find(p => p.name === 'ai-home') || projs.find(p => p.name === 'agent-ensemble') || projs[0];
+    S.selectedProjId = defP.id;
+    sel.value = defP.id;
+  }
 
   syncComposerUI();
 
@@ -833,7 +917,7 @@ function renderCenter(){
     $('centerMetric').textContent = '';
     $('streamInner').innerHTML = `<div class="empty-state">
       <h3>Agent Ensemble</h3>
-      <p>从左侧选择一个会话查看进展与审批，或在下方输入框直接下发新目标。</p>
+      <p>默认 <b>Team 讨论决策</b> 模式：多智能体并行调查、多轮交叉质证并自主拍板决策；写代码自动隔离在独立分支（硬底线禁改主分支、禁 Push/发布）。</p>
     </div>`;
     return;
   }
@@ -847,7 +931,8 @@ function renderCenter(){
   const cancelBtn = !isTerminal(run.status)
     ? ` <button class="btn danger sm" style="height:24px;padding:0 8px;font-size:11.5px" onclick="cancelRun('${esc(run.id)}')">取消</button>`
     : '';
-  $('centerStatus').innerHTML = `<span class="pill ${esc(run.status)}">${esc(statusLabel(run.status))}</span>${cancelBtn}`;
+  const modePill = run.mode === 'team' ? `<span class="pill xs hypothesis">Team 讨论决策</span> ` : '';
+  $('centerStatus').innerHTML = `${modePill}<span class="pill ${esc(run.status)}">${esc(statusLabel(run.status))}</span>${cancelBtn}`;
   const parts = [];
   if(Array.isArray(run.turns) && run.turns.length > 1) parts.push(`${run.turns.length} 轮`);
   if(run.duration_ms) parts.push(fmtDur(run.duration_ms));
@@ -879,12 +964,18 @@ function renderCenter(){
       ${isFirst && run.verify_cmd ? `<div style="margin-top:6px;font-family:var(--mono);font-size:11.5px;color:var(--mute)">verify: ${esc(run.verify_cmd)}</div>` : ''}
     </div>`;
 
-    // 2. Spawned child runs inline trace card (anchored right after Turn 1 prompt)
+    // 2. Spawned child runs & Peer Cross-Examination Debate Stream
+    const teamPosts = isFirst
+      ? (S.data.posts || []).filter(p => p.root_run_id === run.id || p.channel === 'team:' + run.id).sort((a, b) => a.seq - b.seq)
+      : [];
+    const decisions = teamPosts.filter(p => p.kind === 'decision');
+    const debateTurns = teamPosts.filter(p => p.kind !== 'decision');
+
     if(isFirst && children.length > 0){
       const doneC = children.filter(c=>c.status==='done').length;
       html += `<div class="trace-card open">
         <div class="trace-head" onclick="this.parentElement.classList.toggle('open')">
-          <span class="trace-label">⑂ 子会话过程 · ${children.length} 个（${doneC} 完成）</span>
+          <span class="trace-label">⑂ 协作成员 (Teammates) · ${children.length} 个（${doneC} 完成）</span>
           <span class="trace-toggle">展开/收起</span>
         </div>
         <div class="trace-body">
@@ -893,12 +984,47 @@ function renderCenter(){
               <i class="st-dot ${esc(c.status)}"></i>
               <span class="child-name" title="${esc(c.label || c.id)}">${esc(c.label || c.id)}</span>
               <span class="pill xs ${esc(c.status)}">${esc(statusLabel(c.status))}</span>
+              ${Array.isArray(c.turns) && c.turns.length > 1 ? `<span class="pill xs rebuttal">${c.turns.length} 轮交锋</span>` : ''}
               <span class="child-metric">${fmtDur(c.duration_ms)}${c.cost_usd ? (c.duration_ms ? ' · ' : '') + '$' + c.cost_usd.toFixed(2) : ''}</span>
             </div>
             <div class="child-out">${formatProse(c.output || c.last_error || runRootGoal(c))}</div>
           </div>`).join('')}
         </div>
       </div>`;
+    }
+
+    if(isFirst && debateTurns.length > 0){
+      const kindLabel = k => ({hypothesis:'假设/提案', critique:'交叉质询', rebuttal:'反驳/回应', post:'证据补充'}[k] || k);
+      html += `<div class="trace-card open">
+        <div class="trace-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="trace-label">⇄ 多智能体讨论与交锋 · ${debateTurns.length} 条记录</span>
+          <span class="trace-toggle">展开/收起</span>
+        </div>
+        <div class="trace-body">
+          ${debateTurns.map(p => `<div class="debate-item">
+            <div class="debate-meta">
+              <span class="pill xs ${esc(p.kind||'post')}">${esc(kindLabel(p.kind||'post'))}</span>
+              <span>${esc(p.from_run)}</span>
+              ${p.to_run ? `<span>→ ${esc(p.to_run)}</span>` : ''}
+              ${p.ref ? `<span>· ${esc(p.ref)}</span>` : ''}
+              <span style="margin-left:auto">${relTime(p.created_at)}</span>
+            </div>
+            <div class="debate-body">${formatProse(p.body)}</div>
+          </div>`).join('')}
+        </div>
+      </div>`;
+    }
+
+    if(isFirst && decisions.length > 0){
+      decisions.forEach(d => {
+        html += `<div class="decision-card">
+          <div class="decision-head">
+            <span>✓ 团队自主决策结论（免人工介入）</span>
+            <span style="font-family:var(--mono);font-weight:400;color:var(--mute)">#${d.seq}${d.ref ? ' · ' + esc(d.ref) : ''}</span>
+          </div>
+          <div class="decision-body">${formatProse(d.body)}</div>
+        </div>`;
+      });
     }
 
     // 3. Turn output or error
@@ -937,12 +1063,13 @@ function renderCenter(){
       <div class="wt-head">
         <div class="wt-info">
           ${run.branch_name ? `<span>⑂ ${esc(run.branch_name)}</span>` : ''}
-          <span class="wt-path" title="${esc(run.worktree_path || '主工作区 / 已清理')}">${esc(run.worktree_path || '沙盒已合入或清理')}</span>
+          ${managedWt ? `<span class="pill xs done">独立分支 · 主分支未改 · 未推送</span>` : ''}
+          <span class="wt-path" title="${esc(run.worktree_path || '主工作区 / 已清理')}">${esc(run.worktree_path || '沙盒已清理')}</span>
         </div>
         <div class="wt-actions">
           ${!activeStream ? `<button class="btn sm" onclick="toggleRunLogs('${esc(run.id)}')">${S.openLogs[run.id] ? '隐藏日志' : '查看日志'}</button>` : ''}
-          ${run.worktree_path ? `<button class="btn sm" onclick="toggleRunDiff('${esc(run.id)}')">${S.openDiff[run.id] ? '收起 Diff' : '查看 Diff'}</button>` : ''}
-          ${isTerminal(run.status) && managedWt ? `<button class="btn primary sm" onclick="landWorktree('${esc(run.id)}')">合入主仓</button>` : ''}
+          ${run.worktree_path ? `<button class="btn primary sm" onclick="toggleRunDiff('${esc(run.id)}')">${S.openDiff[run.id] ? '收起 Diff' : '查看 Diff'}</button>` : ''}
+          ${isTerminal(run.status) && managedWt ? `<button class="btn sm" title="仅合并到本地仓库当前分支，不推送远端" onclick="landWorktree('${esc(run.id)}')">合入本地分支</button>` : ''}
           ${isTerminal(run.status) && managedWt ? `<button class="btn danger sm" onclick="cleanWorktree('${esc(run.id)}')">清理沙盒</button>` : ''}
         </div>
       </div>
@@ -1052,7 +1179,13 @@ function renderRight(){
       html += `<div style="font-size:12.5px;color:var(--mute)">暂无黑板记录。</div>`;
     } else {
       html += posts.map(p => `<div class="post-item">
-        <div class="post-meta"><span>#${p.seq}</span><span>${esc(p.channel)}</span>${p.tag?`<span style="color:var(--green)">#${esc(p.tag)}</span>`:''}<span>${relTime(p.created_at)}</span></div>
+        <div class="post-meta">
+          <span>#${p.seq}</span>
+          ${p.kind && p.kind !== 'post' ? `<span class="pill xs ${esc(p.kind)}">${esc(p.kind)}</span>` : ''}
+          <span>${esc(p.from_run)}${p.to_run ? ' → ' + esc(p.to_run) : ''}</span>
+          ${p.tag && p.tag !== p.kind ? `<span style="color:var(--green)">#${esc(p.tag)}</span>` : ''}
+          <span>${relTime(p.created_at)}</span>
+        </div>
         <div class="post-body">${esc(p.body)}</div>
         ${p.ref ? `<div class="post-meta" style="margin-top:5px;margin-bottom:0">ref: ${esc(p.ref)}</div>` : ''}
       </div>`).join('');

@@ -281,3 +281,107 @@ func TestLiveLogStreamingAndSubprocessCancellation(t *testing.T) {
 		t.Fatalf("expected final status cancelled, got %s (err=%s)", got.Status, got.LastError)
 	}
 }
+
+func TestTeamConvergenceGateDeadlockFreedomAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Intentionally set MaxParallel=1 to prove a waiting Team Lead never deadlocks its own spawned teammates!
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "teamgate",
+		Path:        t.TempDir(),
+		SandboxMode: store.SandboxNone,
+		MaxParallel: 1,
+		MaxDepth:    2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Crash recovery check: simulate an orphan 'running' row from a killed daemon.
+	orphan, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeSolo, Goal: "orphan", Status: store.RunRunning})
+	recovered, err := st.RecoverInterruptedRuns(ctx)
+	if err != nil || recovered != 1 {
+		t.Fatalf("expected 1 recovered orphan run, got %d err=%v", recovered, err)
+	}
+	_ = st.UpdateRunStatus(ctx, orphan.ID, store.RunDone, "", "", "healed", "", 0, 10)
+
+	// 2. Team convergence gate + MaxParallel=1 parent-child deadlock freedom.
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth > 0 {
+			return runner.Response{Output: "teammate findings for " + req.Run.Label}, nil
+		}
+		// Turn 1: Lead forgets to spawn teammates or record decision -> EnforceTeamGate must auto-steer it!
+		if len(req.Run.Turns) == 1 {
+			return runner.Response{Output: "premature solo answer"}, nil
+		}
+		// Turn 2 (woken by team-gate): Lead spawns 2 teammates, waits for both while occupying the project,
+		// and records an autonomous decision without human intervention.
+		c1, err := st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "proposer", Goal: "propose"})
+		if err != nil {
+			return runner.Response{}, err
+		}
+		c2, err := st.CreateRun(rctx, store.Run{ProjectID: proj.ID, ParentRunID: req.Run.ID, Depth: 1, Label: "skeptic", Goal: "challenge"})
+		if err != nil {
+			return runner.Response{}, err
+		}
+		// Block until both children complete (proving MaxParallel=1 does not deadlock!).
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			g1, _ := st.GetRun(rctx, c1.ID)
+			g2, _ := st.GetRun(rctx, c2.ID)
+			if g1.Status == store.RunDone && g2.Status == store.RunDone {
+				break
+			}
+			if time.Now().After(deadline) {
+				return runner.Response{}, context.DeadlineExceeded
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_, err = st.PostMessage(rctx, store.Post{
+			ProjectID: proj.ID,
+			RootRunID: req.Run.ID,
+			Channel:   "team:" + req.Run.ID,
+			FromRun:   req.Run.ID,
+			Kind:      "decision",
+			Body:      "最终决策：采纳无锁分片方案",
+		})
+		if err != nil {
+			return runner.Response{}, err
+		}
+		return runner.Response{Output: "converged team solution"}, nil
+	}}
+
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d := New(st, r, Config{PollInterval: 25 * time.Millisecond, MaxGlobal: 4, EnforceTeamGate: true}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(pctx) }()
+
+	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Goal: "Design lock-free shard map"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		cur, _ := st.GetRun(ctx, root.ID)
+		if cur.Status == store.RunDone && st.HasDecisionPost(ctx, root.ID) {
+			if cur.AutoSteered != 1 || len(cur.Turns) != 2 {
+				t.Fatalf("expected 1 team-gate auto-steer and 2 turns, got auto_steered=%d turns=%d", cur.AutoSteered, len(cur.Turns))
+			}
+			break
+		}
+		if cur.Status == store.RunFailed {
+			t.Fatalf("team root run failed: %s", cur.LastError)
+		}
+		if time.Now().After(deadline) {
+			cur, _ := st.GetRun(ctx, root.ID)
+			t.Fatalf("timed out waiting for team convergence; cur=%+v", cur)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}

@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS projects (
 	name TEXT UNIQUE NOT NULL,
 	path TEXT NOT NULL,
 	default_agent TEXT NOT NULL DEFAULT 'claude',
-	default_model TEXT NOT NULL DEFAULT '',
+	default_model TEXT NOT NULL DEFAULT 'group/deepseek1214',
 	sandbox_mode TEXT NOT NULL DEFAULT 'worktree',
 	max_parallel INTEGER NOT NULL DEFAULT 4,
 	max_depth INTEGER NOT NULL DEFAULT 2,
@@ -98,6 +98,8 @@ CREATE TABLE IF NOT EXISTS runs (
 	project_id TEXT NOT NULL,
 	parent_run_id TEXT NOT NULL DEFAULT '',
 	depth INTEGER NOT NULL DEFAULT 0,
+	mode TEXT NOT NULL DEFAULT 'team',
+	auto_steered INTEGER NOT NULL DEFAULT 0,
 	label TEXT NOT NULL DEFAULT '',
 	goal TEXT NOT NULL,
 	turns_json TEXT NOT NULL DEFAULT '[]',
@@ -132,8 +134,11 @@ CREATE INDEX IF NOT EXISTS idx_runs_parent ON runs(parent_run_id);
 CREATE TABLE IF NOT EXISTS posts (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	project_id TEXT NOT NULL DEFAULT '',
+	root_run_id TEXT NOT NULL DEFAULT '',
 	channel TEXT NOT NULL DEFAULT 'global',
 	from_run TEXT NOT NULL DEFAULT 'human',
+	to_run TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT 'post',
 	tag TEXT NOT NULL DEFAULT '',
 	ref TEXT NOT NULL DEFAULT '',
 	body TEXT NOT NULL,
@@ -189,6 +194,12 @@ CREATE TABLE IF NOT EXISTS schedules (
 		`ALTER TABLE runs ADD COLUMN input_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE runs ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE runs ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'team'`,
+		`ALTER TABLE runs ADD COLUMN auto_steered INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE posts ADD COLUMN root_run_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE posts ADD COLUMN to_run TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE posts ADD COLUMN kind TEXT NOT NULL DEFAULT 'post'`,
+		`CREATE INDEX IF NOT EXISTS idx_posts_root_run ON posts(root_run_id, seq ASC)`,
 	} {
 		_, _ = s.db.Exec(stmt)
 	}
@@ -261,7 +272,10 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) (Project, error) {
 		p.Path = abs
 	}
 	if p.DefaultAgent == "" {
-		p.DefaultAgent = "claude"
+		p.DefaultAgent = DefaultAgent
+	}
+	if p.DefaultModel == "" {
+		p.DefaultModel = DefaultModel
 	}
 	if p.SandboxMode == "" {
 		p.SandboxMode = SandboxWorktree
@@ -395,7 +409,18 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 		r.Status = RunPending
 	}
 	if r.Priority == 0 {
-		r.Priority = 50
+		if r.Depth > 0 {
+			r.Priority = 70
+		} else {
+			r.Priority = 50
+		}
+	}
+	if r.Mode == "" {
+		if r.Depth == 0 {
+			r.Mode = RunModeTeam
+		} else {
+			r.Mode = RunModeSolo
+		}
 	}
 	if r.CreatedBy == "" {
 		r.CreatedBy = "human"
@@ -412,9 +437,9 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	}
 
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO runs(id, project_id, parent_run_id, depth, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.ID, r.ProjectID, r.ParentRunID, r.Depth, r.Label, r.Goal, marshalJSON(r.Turns), string(r.SandboxMode),
+		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, auto_steered, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.ID, r.ProjectID, r.ParentRunID, r.Depth, string(r.Mode), r.AutoSteered, r.Label, r.Goal, marshalJSON(r.Turns), string(r.SandboxMode),
 		r.AgentCLI, r.Model, string(r.Status), r.Priority, r.ClaimedBy, r.WorktreePath,
 		r.BranchName, r.VerifyCmd, marshalJSON(r.DependsOn), r.Output, r.LastError,
 		r.CostUSD, r.InputTokens, r.OutputTokens, r.DurationMS, r.CreatedBy, "", "", formatTime(r.CreatedAt), formatTime(r.UpdatedAt),
@@ -422,13 +447,13 @@ func (s *Store) CreateRun(ctx context.Context, r Run) (Run, error) {
 	return r, err
 }
 
-const runSelectCols = `id, project_id, parent_run_id, depth, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at`
+const runSelectCols = `id, project_id, parent_run_id, depth, mode, auto_steered, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at`
 
 func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	var r Run
-	var turnsJSON, mode, status, depsJSON, started, finished, cr, up string
+	var runMode, turnsJSON, mode, status, depsJSON, started, finished, cr, up string
 	if err := row.Scan(
-		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &r.Label, &r.Goal, &turnsJSON, &mode,
+		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &runMode, &r.AutoSteered, &r.Label, &r.Goal, &turnsJSON, &mode,
 		&r.AgentCLI, &r.Model, &status, &r.Priority, &r.ClaimedBy, &r.WorktreePath,
 		&r.BranchName, &r.VerifyCmd, &depsJSON, &r.Output, &r.LastError,
 		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up,
@@ -437,6 +462,14 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 			return Run{}, ErrNotFound
 		}
 		return Run{}, err
+	}
+	r.Mode = RunMode(runMode)
+	if r.Mode == "" {
+		if r.Depth == 0 {
+			r.Mode = RunModeTeam
+		} else {
+			r.Mode = RunModeSolo
+		}
 	}
 	r.SandboxMode = SandboxMode(mode)
 	r.Status = RunStatus(status)
@@ -524,12 +557,21 @@ func (s *Store) ClaimNextRun(ctx context.Context, workerID string) (*Run, error)
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
+		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.auto_steered, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
 		FROM runs r
 		JOIN projects p ON p.id = r.project_id
 		WHERE r.status = 'pending'
-		  AND (SELECT COUNT(*) FROM runs a WHERE a.project_id = r.project_id AND a.status IN ('claimed','running','waiting_approval','verifying')) < p.max_parallel
-		ORDER BY r.priority DESC, r.created_at ASC
+		  AND (
+		    SELECT COUNT(*) FROM runs a
+		    WHERE a.project_id = r.project_id
+		      AND a.status IN ('claimed','running','waiting_approval','verifying')
+		      AND NOT EXISTS (
+		        SELECT 1 FROM runs c
+		        WHERE c.parent_run_id = a.id
+		          AND c.status IN ('pending','claimed','running','waiting_approval','verifying')
+		      )
+		  ) < p.max_parallel
+		ORDER BY r.priority DESC, r.depth DESC, r.created_at ASC
 		LIMIT 32`)
 	if err != nil {
 		return nil, err
@@ -582,12 +624,62 @@ func (s *Store) UpdateRunStatus(ctx context.Context, id string, status RunStatus
 	return s.UpdateRunMetrics(ctx, id, status, worktree, branch, output, lastErr, costUSD, 0, 0, durMS)
 }
 
-// SteerRun re-queues a completed/failed/cancelled run with a high-priority human follow-up turn,
-// preserving its previous turns, worktree, and persistent peer topic (ens-<run_id>).
+// RecoverInterruptedRuns resets runs stranded in claimed/running/verifying from a prior crashed
+// or restarted daemon back to pending so autonomous progress self-heals on boot.
+func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int, error) {
+	now := formatTime(time.Now().UTC())
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE runs SET status='pending', claimed_by='', updated_at=?
+		WHERE status IN ('claimed','running','verifying')`, now)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// ResolveRootRunID walks parent_run_id links up to the depth=0 root run.
+func (s *Store) ResolveRootRunID(ctx context.Context, runID string) string {
+	cur := strings.TrimSpace(runID)
+	for hop := 0; hop < 8 && cur != ""; hop++ {
+		r, err := s.GetRun(ctx, cur)
+		if err != nil {
+			return cur
+		}
+		if r.ParentRunID == "" {
+			return r.ID
+		}
+		cur = r.ParentRunID
+	}
+	return cur
+}
+
+func (s *Store) CountChildRuns(ctx context.Context, parentRunID string) int {
+	var n int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE parent_run_id=?`, parentRunID).Scan(&n)
+	return n
+}
+
+func (s *Store) HasDecisionPost(ctx context.Context, rootRunID string) bool {
+	var n int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM posts WHERE root_run_id=? AND kind='decision'`, rootRunID).Scan(&n)
+	return n > 0
+}
+
+// SteerRun re-queues a completed/failed/cancelled run with a high-priority human follow-up turn.
 func (s *Store) SteerRun(ctx context.Context, id, message string) (Run, error) {
+	return s.SteerRunByActor(ctx, id, "human", message, false)
+}
+
+// SteerRunByActor wakes a finished run in its warm session and existing worktree on behalf of
+// a human, a peer teammate (`peer:<id>`), or the host team convergence gate (`team-gate`).
+func (s *Store) SteerRunByActor(ctx context.Context, id, actor, message string, bumpAutoSteer bool) (Run, error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return Run{}, errors.New("steer message is required")
+	}
+	if actor == "" {
+		actor = "human"
 	}
 	r, err := s.GetRun(ctx, id)
 	if err != nil {
@@ -600,20 +692,27 @@ func (s *Store) SteerRun(ctx context.Context, id, message string) (Run, error) {
 	nextTurn := RunTurn{
 		Seq:       len(r.Turns) + 1,
 		Prompt:    message,
-		CreatedBy: "human",
+		CreatedBy: actor,
 		CreatedAt: now,
 	}
 	r.Turns = append(r.Turns, nextTurn)
+	if bumpAutoSteer {
+		r.AutoSteered++
+	}
+	prio := 90
+	if r.Depth > 0 {
+		prio = 95
+	}
 	_, err = s.db.ExecContext(ctx, `
-		UPDATE runs SET goal=?, turns_json=?, status='pending', priority=90, claimed_by='', output='', last_error='', finished_at='', updated_at=?
-		WHERE id=?`, message, marshalJSON(r.Turns), formatTime(now), id)
+		UPDATE runs SET goal=?, turns_json=?, auto_steered=?, status='pending', priority=?, claimed_by='', output='', last_error='', finished_at='', updated_at=?
+		WHERE id=?`, message, marshalJSON(r.Turns), r.AutoSteered, prio, formatTime(now), id)
 	if err != nil {
 		return Run{}, err
 	}
 	r.Goal = message
 	r.Output = ""
 	r.Status = RunPending
-	r.Priority = 90
+	r.Priority = prio
 	r.ClaimedBy = ""
 	r.LastError = ""
 	r.FinishedAt = nil
@@ -721,17 +820,47 @@ func (s *Store) PostMessage(ctx context.Context, p Post) (Post, error) {
 	if p.FromRun == "" {
 		p.FromRun = "human"
 	}
+	if p.Kind == "" {
+		p.Kind = "post"
+	}
+	if p.RootRunID == "" && strings.HasPrefix(p.FromRun, "run_") {
+		p.RootRunID = s.ResolveRootRunID(ctx, p.FromRun)
+	}
 	p.CreatedAt = time.Now().UTC()
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO posts(project_id, channel, from_run, tag, ref, body, created_at)
-		VALUES(?,?,?,?,?,?,?)`,
-		p.ProjectID, p.Channel, p.FromRun, p.Tag, p.Ref, p.Body, formatTime(p.CreatedAt),
+		INSERT INTO posts(project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		p.ProjectID, p.RootRunID, p.Channel, p.FromRun, p.ToRun, p.Kind, p.Tag, p.Ref, p.Body, formatTime(p.CreatedAt),
 	)
 	if err != nil {
 		return Post{}, err
 	}
 	p.Seq, _ = res.LastInsertId()
 	return p, nil
+}
+
+func (s *Store) ListTeamPosts(ctx context.Context, rootRunID string) ([]Post, error) {
+	if rootRunID == "" {
+		return nil, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, created_at
+		FROM posts WHERE root_run_id=? ORDER BY seq ASC LIMIT 200`, rootRunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Post
+	for rows.Next() {
+		var p Post
+		var cr string
+		if err := rows.Scan(&p.Seq, &p.ProjectID, &p.RootRunID, &p.Channel, &p.FromRun, &p.ToRun, &p.Kind, &p.Tag, &p.Ref, &p.Body, &cr); err != nil {
+			return nil, err
+		}
+		p.CreatedAt = parseTime(cr)
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep string, sinceSeq int64, limit int) ([]Post, error) {
@@ -753,15 +882,15 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 		args = append(args, tag)
 	}
 	if grep != "" {
-		clauses = append(clauses, "(body LIKE ? OR ref LIKE ? OR tag LIKE ?)")
+		clauses = append(clauses, "(body LIKE ? OR ref LIKE ? OR tag LIKE ? OR kind LIKE ?)")
 		pat := "%" + grep + "%"
-		args = append(args, pat, pat, pat)
+		args = append(args, pat, pat, pat, pat)
 	}
 	if sinceSeq > 0 {
 		clauses = append(clauses, "seq>?")
 		args = append(args, sinceSeq)
 	}
-	q := `SELECT seq, project_id, channel, from_run, tag, ref, body, created_at FROM posts`
+	q := `SELECT seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, created_at FROM posts`
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
@@ -781,7 +910,7 @@ func (s *Store) ListPosts(ctx context.Context, projectID, channel, tag, grep str
 	for rows.Next() {
 		var p Post
 		var cr string
-		if err := rows.Scan(&p.Seq, &p.ProjectID, &p.Channel, &p.FromRun, &p.Tag, &p.Ref, &p.Body, &cr); err != nil {
+		if err := rows.Scan(&p.Seq, &p.ProjectID, &p.RootRunID, &p.Channel, &p.FromRun, &p.ToRun, &p.Kind, &p.Tag, &p.Ref, &p.Body, &cr); err != nil {
 			return nil, err
 		}
 		p.CreatedAt = parseTime(cr)
