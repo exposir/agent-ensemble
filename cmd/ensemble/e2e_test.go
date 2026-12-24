@@ -18,7 +18,7 @@ import (
 	"github.com/exposir/agent-ensemble/internal/web"
 )
 
-func TestLiveEndToEndV2HighAgencyWorkflow(t *testing.T) {
+func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
 

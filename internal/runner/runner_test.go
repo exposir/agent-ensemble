@@ -68,7 +68,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		t.Fatal("static runtime instructions must precede dynamic [meter] for prompt cache stability")
 	}
 	if strings.Contains(card, "ensemble-actions") {
-		t.Fatal("v2 runtime card must not force JSON ensemble-actions schema")
+		t.Fatal("runtime card must not force JSON action schemas")
 	}
 
 	steer := BuildSteerPrompt(Request{

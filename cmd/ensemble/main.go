@@ -95,7 +95,7 @@ func runMain(args []string) {
 }
 
 func usage() {
-	fmt.Print(`agent-ensemble v2 — High-Agency local multi-agent runtime (Hard Outer Walls + Live Meter + Runtime Levers)
+	fmt.Print(`agent-ensemble — Local multi-agent runtime (Hard Outer Walls + Live Meter + Runtime Levers)
 
 Usage:
   ensemble [--home DIR] <command> [flags]

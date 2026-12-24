@@ -28,14 +28,14 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. Embedded v2 UI loads cleanly.
+	// 1. Embedded UI loads cleanly.
 	resp, err := http.Get(ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != 200 || !strings.Contains(string(body), "AGENT ENSEMBLE v2") {
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "AGENT ENSEMBLE") {
 		t.Fatalf("unexpected index response: code=%d", resp.StatusCode)
 	}
 
