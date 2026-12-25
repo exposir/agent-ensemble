@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
-// [OUTPUT]: 导出 CenterWorkspace 主对话、内联附件渲染与多轮协作工作台容器组件
-// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、多轮时间线、附件缩略图、任务池、审批与差异落地
+// [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../lib/utils、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
+// [OUTPUT]: 导出 CenterWorkspace 主对话、内联附件渲染与多轮协作工作台容器组件（支持归档家族完整只读视图）
+// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线、附件缩略图与差异落地
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -12,9 +12,13 @@ import {
   collectTeamRuns,
   isManagedWorktree,
   isTerminalStatus,
+  mergeRunScope,
   resolveRootRun,
 } from "../lib/utils";
-import { useEnsembleStore } from "../store/use-ensemble-store";
+import {
+  useEnsembleStore,
+  useSelectedRunFamily,
+} from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Run } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
@@ -37,6 +41,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const fullRunsById = useEnsembleStore((s) => s.fullRunsById);
   const cacheFullRun = useEnsembleStore((s) => s.cacheFullRun);
   const selectRun = useEnsembleStore((s) => s.selectRun);
+  const familyDetail = useSelectedRunFamily();
   const pushToast = useToastStore((s) => s.pushToast);
 
   const [draftSeed, setDraftSeed] = useState("");
@@ -49,17 +54,37 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
 
-  const slimRun = useMemo(
+  const archivedRootSelected = useMemo(
     () =>
-      overview.runs.find((r) => r.id === selectedRunId) ||
-      (overview.archived_runs || []).find((r) => r.id === selectedRunId) ||
-      null,
-    [overview.runs, overview.archived_runs, selectedRunId],
+      Boolean(
+        selectedRunId &&
+          (overview.archived_runs || []).some((r) => r.id === selectedRunId),
+      ),
+    [overview.archived_runs, selectedRunId],
   );
+
+  const slimRun = useMemo(() => {
+    const fromActive = overview.runs.find((r) => r.id === selectedRunId);
+    if (fromActive) return fromActive;
+    const fromArchived = (overview.archived_runs || []).find(
+      (r) => r.id === selectedRunId,
+    );
+    if (fromArchived) return fromArchived;
+    if (familyDetail) {
+      return (
+        familyDetail.family_runs.find((r) => r.id === selectedRunId) ||
+        (familyDetail.run?.id === selectedRunId ? familyDetail.run : null) ||
+        null
+      );
+    }
+    return null;
+  }, [overview.runs, overview.archived_runs, familyDetail, selectedRunId]);
 
   const hydratedStampRef = useRef<Record<string, string>>({});
   useEffect(() => {
     if (!slimRun) return;
+    // Archived families hydrate completely through GET /api/runs/{id}?family=1
+    if (archivedRootSelected || familyDetail) return;
     const stamp = `${slimRun.updated_at}:${slimRun.turns?.length || 0}`;
     if (hydratedStampRef.current[slimRun.id] === stamp) return;
     const cached = useEnsembleStore.getState().fullRunsById[slimRun.id];
@@ -78,7 +103,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
         (t) =>
           (t.output || "").endsWith("...") || (t.prompt || "").endsWith("..."),
       );
-    if (!looksCompacted && !slimRun.archived_at) return;
+    if (!looksCompacted) return;
     hydratedStampRef.current[slimRun.id] = stamp;
     let cancelled = false;
     api
@@ -92,11 +117,16 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     return () => {
       cancelled = true;
     };
-  }, [cacheFullRun, slimRun]);
+  }, [archivedRootSelected, cacheFullRun, familyDetail, slimRun]);
 
   const curRun = useMemo(() => {
     if (!slimRun) return null;
-    const full = fullRunsById[slimRun.id];
+    const familyRun = familyDetail
+      ? familyDetail.run?.id === slimRun.id
+        ? familyDetail.run
+        : familyDetail.family_runs.find((r) => r.id === slimRun.id)
+      : undefined;
+    const full = familyRun || fullRunsById[slimRun.id];
     if (!full) return slimRun;
     return {
       ...slimRun,
@@ -109,7 +139,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
           ? full.turns
           : slimRun.turns,
     };
-  }, [fullRunsById, slimRun]);
+  }, [familyDetail, fullRunsById, slimRun]);
 
   const curProj = useMemo(
     () =>
@@ -121,11 +151,18 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     [curRun, overview.projects, selectedProjId],
   );
 
+  const scopeRuns = useMemo(
+    () => mergeRunScope(overview.runs, familyDetail),
+    [overview.runs, familyDetail],
+  );
+  const scopePosts = familyDetail ? familyDetail.posts : overview.posts;
+  const scopeTasks = familyDetail ? familyDetail.tasks : overview.tasks;
+
   const runLabelById = useMemo(() => {
     const m = new Map<string, string>();
-    for (const r of overview.runs) m.set(r.id, r.label || r.id);
+    for (const r of scopeRuns) m.set(r.id, r.label || r.id);
     return m;
-  }, [overview.runs]);
+  }, [scopeRuns]);
 
   const resolveActor = useCallback(
     (id?: string) => (id ? runLabelById.get(id) || id : ""),
@@ -135,19 +172,19 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const parentRun = useMemo(
     () =>
       curRun?.parent_run_id
-        ? overview.runs.find((r) => r.id === curRun.parent_run_id) || null
+        ? scopeRuns.find((r) => r.id === curRun.parent_run_id) || null
         : null,
-    [curRun, overview.runs],
+    [curRun, scopeRuns],
   );
 
   const rootRun = useMemo(
-    () => resolveRootRun(overview.runs, curRun),
-    [curRun, overview.runs],
+    () => resolveRootRun(scopeRuns, curRun),
+    [curRun, scopeRuns],
   );
 
   const teamMembers = useMemo(
-    () => collectTeamRuns(overview.runs, curRun),
-    [curRun, overview.runs],
+    () => collectTeamRuns(scopeRuns, curRun),
+    [curRun, scopeRuns],
   );
 
   const childRuns = useMemo(
@@ -156,8 +193,8 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
         ? []
         : curRun.id === rootRun?.id
           ? teamMembers.filter((r) => r.id !== rootRun.id)
-          : overview.runs.filter((r) => r.parent_run_id === curRun.id),
-    [curRun, overview.runs, rootRun?.id, teamMembers],
+          : scopeRuns.filter((r) => r.parent_run_id === curRun.id),
+    [curRun, scopeRuns, rootRun?.id, teamMembers],
   );
 
   const rootRunId = rootRun?.id || "";
@@ -165,7 +202,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const teamPosts = useMemo(() => {
     if (!rootRunId) return [];
     const memberIds = new Set(teamMembers.map((m) => m.id));
-    return overview.posts
+    return scopePosts
       .filter(
         (p) =>
           p.root_run_id === rootRunId ||
@@ -173,8 +210,8 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
           memberIds.has(p.from_run),
       )
       .slice()
-      .reverse();
-  }, [overview.posts, rootRunId, teamMembers]);
+      .sort((a, b) => a.seq - b.seq);
+  }, [scopePosts, rootRunId, teamMembers]);
 
   const decisionPosts = useMemo(
     () => teamPosts.filter((p) => p.kind === "decision"),
@@ -187,9 +224,9 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const teamTasks = useMemo(
     () =>
       rootRunId
-        ? overview.tasks.filter((t) => t.root_run_id === rootRunId)
+        ? scopeTasks.filter((t) => t.root_run_id === rootRunId)
         : [],
-    [overview.tasks, rootRunId],
+    [scopeTasks, rootRunId],
   );
 
   const runApprovals = useMemo(
@@ -306,6 +343,19 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
               transition={{ duration: 0.14 }}
               className="flex flex-col gap-4"
             >
+              {curRun.archived_at && (
+                <div
+                  data-testid="archived-family-banner"
+                  className="flex flex-wrap items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[11.5px] text-[var(--subtle-foreground)]"
+                >
+                  <Badge tone="neutral">已归档</Badge>
+                  <span>
+                    只读历史视图 · 已加载完整团队家族（{teamMembers.length} 名成员 ·{" "}
+                    {teamTasks.length} 项任务 · {teamPosts.length} 条黑板）
+                  </span>
+                </div>
+              )}
+
               {parentRun && (
                 <div>
                   <Button

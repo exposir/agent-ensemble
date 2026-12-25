@@ -1,6 +1,6 @@
 // [INPUT]: 依赖标准库 regexp 与 strings，实现 Delegate Mode 纯 Go shell 词法与命令白名单校验
-// [OUTPUT]: 提供 validateDelegateBash 与 ensemble 管道提取器参数校验器
-// [POS]: internal/guard 的 Delegate Mode Bash 解析层，仅放行纯 ensemble 编排命令与无文件参数的安全 stdout 提取管道
+// [OUTPUT]: 提供 validateDelegateBash、ensemble approve 参数校验器与 ensemble 管道提取器参数校验器
+// [POS]: internal/guard 的 Delegate Mode Bash 解析层，仅放行纯 ensemble 编排命令并拒绝 approve --exec/--dir 与无文件参数的安全 stdout 提取管道
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -476,6 +476,35 @@ func validateDelegateSegment(seg []delegateShellToken, pipeStage int) bool {
 	cmd := seg[i]
 	if cmd.hasSubst || cmd.value != "ensemble" {
 		return false
+	}
+	return validateDelegateEnsembleArgs(seg[i+1:])
+}
+
+func validateDelegateEnsembleArgs(args []delegateShellToken) bool {
+	sub := ""
+	for i := 0; i < len(args); i++ {
+		v := args[i].value
+		if v == "--home" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(v, "-") && v != "-" {
+			continue
+		}
+		sub = v
+		break
+	}
+	for _, a := range args {
+		v := a.value
+		if v == "--verify" || v == "-verify" ||
+			strings.HasPrefix(v, "--verify=") || strings.HasPrefix(v, "-verify=") {
+			return false
+		}
+		if sub == "approve" && (v == "--exec" || v == "-exec" || v == "--dir" || v == "-dir" ||
+			strings.HasPrefix(v, "--exec=") || strings.HasPrefix(v, "-exec=") ||
+			strings.HasPrefix(v, "--dir=") || strings.HasPrefix(v, "-dir=")) {
+			return false
+		}
 	}
 	return true
 }

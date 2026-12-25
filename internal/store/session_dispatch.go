@@ -1,6 +1,6 @@
 // [INPUT]: 依赖同包 Store（db/rdb 双池）、runs.go 的 insertRunExec/steerRunTx/scanRun 与 types.go
 // [OUTPUT]: 导出单事务原子派发方法（GetProjectChief、DispatchToProjectChief、SteerOrQueueRun、DispatchToScheduleLead、CreateSwarm）
-// [POS]: internal/store 的会话组长、无组长平级蜂群与巡航规则单事务原子路由层，消除查-建竞态与忙时入箱 TOCTOU
+// [POS]: internal/store 的会话组长、无组长平级蜂群与巡航规则单事务原子路由层，消除查-建竞态与忙时入箱 TOCTOU，并在蜂群 steer 时整族解档并唤醒失败或取消工蜂
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
@@ -55,9 +55,9 @@ func steerOrQueueTx(ctx context.Context, tx *sql.Tx, r Run, actor, message strin
 		); err != nil {
 			return Run{}, false, err
 		}
-		// Re-open root anchor & done workers to idle so Pass 1 / Pass 2 wakes the peer swarm cleanly.
+		// Re-open root anchor, failed/cancelled workers and done workers so the peer swarm wakes cleanly.
 		if r.ArchivedAt != nil {
-			if err := unarchiveFamilyTx(ctx, tx, r.ID, nowStr); err != nil {
+			if err := unarchiveFamilyTx(ctx, tx, r.ID); err != nil {
 				return Run{}, false, err
 			}
 			r.ArchivedAt = nil
@@ -66,8 +66,8 @@ func steerOrQueueTx(ctx context.Context, tx *sql.Tx, r Run, actor, message strin
 			UPDATE runs SET status='idle', finished_at='', updated_at=?
 			WHERE id=? AND status IN ('done','failed','cancelled')`, nowStr, r.ID)
 		_, _ = tx.ExecContext(ctx, `
-			UPDATE runs SET status='idle', finished_at='', updated_at=?
-			WHERE parent_run_id=? AND status='done'`, nowStr, r.ID)
+			UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
+			WHERE parent_run_id=? AND status IN ('done','failed','cancelled')`, nowStr, r.ID)
 		r.Status = RunIdle
 		r.UpdatedAt = now
 		return r, true, nil

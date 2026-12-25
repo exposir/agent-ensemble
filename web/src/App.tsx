@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、react-resizable-panels、./lib/api、./store/use-ensemble-store 及 TopBar/LeftSidebar/CenterWorkspace/TopologyCanvasView/KanbanBoardView 等视图
-// [OUTPUT]: 导出 App 根级桌面控制平面组件
+// [OUTPUT]: 导出 App 根级桌面控制平面组件（含 SSE 断线重连/溢出重同步/休眠唤醒补拉与归档家族按需加载）
 // [POS]: web/src 的应用外壳与 SSE 增量事件总线入口，统筹三栏可调布局、全局快捷键与多模态视图切换
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -40,11 +40,14 @@ export function App() {
   const applySseEvent = useEnsembleStore((s) => s.applySseEvent);
   const setSseConnected = useEnsembleStore((s) => s.setSseConnected);
   const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
+  const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
+  const archivedRuns = useEnsembleStore((s) => s.overview.archived_runs);
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
 
   const refreshTimerRef = useRef<number | null>(null);
+  const familyRequestedRef = useRef<Set<string>>(new Set());
   const notifyRef = useRef(notifyEnabled);
   notifyRef.current = notifyEnabled;
 
@@ -91,14 +94,78 @@ export function App() {
     }, 120);
   }, [refreshOverview]);
 
+  // Lazily hydrate the complete archived root family for read-only inspection
+  useEffect(() => {
+    if (!selectedRunId) return;
+    const isArchivedRoot = (archivedRuns || []).some(
+      (r) => r.id === selectedRunId,
+    );
+    if (!isArchivedRoot) return;
+    const st = useEnsembleStore.getState();
+    if (
+      st.runFamilyById[selectedRunId] ||
+      familyRequestedRef.current.has(selectedRunId)
+    ) {
+      return;
+    }
+    familyRequestedRef.current.add(selectedRunId);
+    let cancelled = false;
+    api
+      .fetchRunFamily(selectedRunId)
+      .then((detail) => {
+        familyRequestedRef.current.delete(selectedRunId);
+        if (cancelled || !detail?.run) {
+          return;
+        }
+        useEnsembleStore
+          .getState()
+          .cacheRunFamily(selectedRunId, detail);
+      })
+      .catch(() => {
+        familyRequestedRef.current.delete(selectedRunId);
+      });
+    return () => {
+      cancelled = true;
+      familyRequestedRef.current.delete(selectedRunId);
+    };
+  }, [archivedRuns, selectedRunId]);
+
+  // Wake from sleep / hidden tab: re-fetch full overview snapshot so stale frames heal
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refreshOverview();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [refreshOverview]);
+
   // Initial load + real-time SSE stream
   useEffect(() => {
     void refreshOverview();
     if (typeof EventSource === "undefined") return;
 
     const es = new EventSource("/api/events");
-    es.addEventListener("connected", () => setSseConnected(true));
-    es.onerror = () => setSseConnected(false);
+    let sawDisconnect = false;
+    let connectedCount = 0;
+    es.addEventListener("connected", () => {
+      setSseConnected(true);
+      connectedCount += 1;
+      // First healthy connect rides on the initial overview fetch; any reconnect
+      // after an error or daemon restart must pull a fresh full snapshot.
+      if (connectedCount === 1 && !sawDisconnect) return;
+      void refreshOverview();
+    });
+    es.addEventListener("resync", () => {
+      setSseConnected(true);
+      void refreshOverview();
+    });
+    es.onerror = () => {
+      sawDisconnect = true;
+      setSseConnected(false);
+    };
 
     const events = [
       "project.upserted",

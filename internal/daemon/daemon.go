@@ -1,12 +1,11 @@
 // [INPUT]: 依赖 internal/store、internal/runner、internal/sandbox、internal/guard、internal/verifier 与 Unix Domain Socket
-// [OUTPUT]: 导出 Daemon、Config、Event/Broker、MarshalEventSSE、NotifyDaemonSocket 与守护进程主事件循环 Run
-// [POS]: internal/daemon 的零轮询事件驱动调度核心，统筹任务抢占、沙盒建立、验收回滚、Auto 审批与 SSE 广播
+// [OUTPUT]: 导出 Daemon、Config、Event、NotifyDaemonSocket 与守护进程主事件循环 Run
+// [POS]: internal/daemon 的零轮询事件驱动调度核心，统筹任务抢占、沙盒建立、验收回滚、Auto 安全裁决、Claude Session ID 落库与 SSE 广播
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -22,6 +21,7 @@ import (
 )
 
 type Event struct {
+	ID        uint64          `json:"-"`
 	Type      string          `json:"type"`
 	ProjectID string          `json:"project_id,omitempty"`
 	RefID     string          `json:"ref_id,omitempty"`
@@ -33,44 +33,6 @@ type Event struct {
 	Approval  *store.Approval `json:"approval,omitempty"`
 	Project   *store.Project  `json:"project,omitempty"`
 	Headline  string          `json:"headline,omitempty"`
-}
-
-type Broker struct {
-	mu   sync.RWMutex
-	subs map[chan Event]struct{}
-}
-
-func NewBroker() *Broker {
-	return &Broker{subs: make(map[chan Event]struct{})}
-}
-
-func (b *Broker) Subscribe() chan Event {
-	ch := make(chan Event, 32)
-	b.mu.Lock()
-	b.subs[ch] = struct{}{}
-	b.mu.Unlock()
-	return ch
-}
-
-func (b *Broker) Unsubscribe(ch chan Event) {
-	b.mu.Lock()
-	delete(b.subs, ch)
-	b.mu.Unlock()
-	close(ch)
-}
-
-func (b *Broker) Publish(ev Event) {
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = time.Now().UTC()
-	}
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	for ch := range b.subs {
-		select {
-		case ch <- ev:
-		default:
-		}
-	}
 }
 
 type Config struct {
@@ -266,6 +228,19 @@ func (d *Daemon) unregisterActive(runID string) {
 	d.tails.Drop(runID)
 }
 
+func (d *Daemon) activeRunIDs() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.active) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(d.active))
+	for id := range d.active {
+		out = append(out, id)
+	}
+	return out
+}
+
 func (d *Daemon) pollActiveLiveTails() {
 	d.mu.Lock()
 	if len(d.active) == 0 {
@@ -310,6 +285,12 @@ func (d *Daemon) syncExternalCancels(ctx context.Context) {
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
+	cleanupPID, pidErr := WritePIDFile(d.store.HomeDir())
+	if pidErr != nil {
+		d.logger.Printf("[ensemble-daemon] write daemon.pid: %v", pidErr)
+	} else {
+		defer cleanupPID()
+	}
 	if recovered, err := d.store.RecoverInterruptedRuns(ctx); err == nil && recovered > 0 {
 		d.logger.Printf("[ensemble-daemon] self-healed %d interrupted run(s) back to pending", recovered)
 	}
@@ -366,30 +347,28 @@ func (d *Daemon) ProcessAutoApprovals(ctx context.Context) {
 	}
 	for _, apr := range pending {
 		dec := guard.EvaluateAutoApproval(apr)
-		var (
-			status  = store.ApprovalRejected
-			execOut string
-		)
-		if dec.Allow {
+		if dec.Decision == guard.DecisionRequiresHuman {
+			continue
+		}
+		status := store.ApprovalRejected
+		if dec.Allow && apr.ExecCmd == "" {
 			status = store.ApprovalApproved
-			if apr.ExecCmd != "" {
-				out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
-				execOut = out
-				if execErr != nil {
-					execOut = out + "\n(host exec error: " + execErr.Error() + ")"
-				}
-			}
 		}
-		if out, derr := d.store.DecideApproval(ctx, apr.ID, status, dec.Decision, dec.Reason, execOut); derr == nil {
-			aprCopy := out
-			d.broker.Publish(Event{
-				Type:      "approval.decided",
-				ProjectID: out.ProjectID,
-				RefID:     out.ID,
-				Message:   fmt.Sprintf("Auto-mode %s -> %s (%s)", out.ID, out.Status, dec.Reason),
-				Approval:  &aprCopy,
-			})
+		if _, cerr := d.store.ClaimApproval(ctx, apr.ID, status, dec.Decision, dec.Reason); cerr != nil {
+			continue
 		}
+		out, derr := d.store.FinalizeApproval(ctx, apr.ID, "")
+		if derr != nil {
+			continue
+		}
+		aprCopy := out
+		d.broker.Publish(Event{
+			Type:      "approval.decided",
+			ProjectID: out.ProjectID,
+			RefID:     out.ID,
+			Message:   fmt.Sprintf("Auto-mode %s -> %s (%s)", out.ID, out.Status, dec.Reason),
+			Approval:  &aprCopy,
+		})
 	}
 }
 
@@ -497,6 +476,9 @@ func (d *Daemon) dispatchPendingRuns(ctx context.Context) {
 		}
 
 		cooling := d.limiter.CoolingRunIDs(now)
+		if active := d.activeRunIDs(); len(active) > 0 {
+			cooling = append(cooling, active...)
+		}
 		workerID := store.NewID("slot")
 		run, err := d.store.ClaimNextRunExcluding(ctx, workerID, cooling)
 		if err != nil {
@@ -650,6 +632,9 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		Meter:     meter,
 	})
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
+	if resp.SessionID != "" {
+		_ = d.store.SetRunClaudeSessionID(ctx, run.ID, resp.SessionID)
+	}
 
 	if runCtx.Err() != nil {
 		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status.IsTerminal() {
@@ -711,9 +696,4 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	}
 
 	d.finishRunTurn(ctx, proj, run, lease, resp)
-}
-
-func MarshalEventSSE(ev Event) string {
-	b, _ := json.Marshal(ev)
-	return fmt.Sprintf("event: %s\ndata: %s\n\n", ev.Type, string(b))
 }

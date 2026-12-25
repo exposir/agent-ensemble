@@ -1,6 +1,6 @@
 // [INPUT]: 依赖同包 Daemon、internal/store 事务级信箱/任务池方法与标准库 context、strings
-// [OUTPUT]: 提供常驻队友空闲态转换、未读信箱热唤醒、共享任务解锁派发、全队静默合成与 CloseTeam 方法
-// [POS]: internal/daemon 的平级团队状态机协调层，驱动多智能体异步交锋与自然静默收敛
+// [OUTPUT]: 提供常驻队友空闲态转换、未读信箱热唤醒、共享任务解锁派发、全队静默合成、蜂群遗留任务显式失败与 CloseTeam 方法
+// [POS]: internal/daemon 的平级团队状态机协调层，驱动多智能体异步交锋、失败工蜂复活与自然静默收敛
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
@@ -562,6 +562,29 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				}
 			}
 			if openNow > 0 && hasEligibleWorker {
+				continue
+			}
+			if openNow > 0 {
+				revived := false
+				for _, p := range freshPeers {
+					if p.Depth == 0 || len(p.Turns) >= maxTurns || (p.Status != store.RunFailed && p.Status != store.RunCancelled) {
+						continue
+					}
+					prompt := fmt.Sprintf("Leaderless swarm still has %d open task(s). Claim the remaining tasks via `ensemble task list` / `ensemble task claim`, finish them, and mark them done.", openNow)
+					if _, werr := d.store.SteerRunByActor(ctx, p.ID, "task-board", prompt); werr == nil {
+						revived = true
+						d.publishRunEvent(ctx, "run.updated", root.ProjectID, p.ID, fmt.Sprintf("Revived failed swarm worker %s for %d open task(s)", peerDisplayName(p), openNow))
+						break
+					}
+				}
+				if revived {
+					continue
+				}
+				errMsg := fmt.Sprintf("leaderless swarm left %d open task(s) with no eligible worker", openNow)
+				_ = d.store.UpdateRunStatus(ctx, root.ID, store.RunFailed, freshRoot.WorktreePath, freshRoot.BranchName, "", errMsg, 0, 0)
+				_, _ = d.store.CloseTeam(ctx, root.ID, false)
+				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
+				d.publishRunEvent(ctx, "run.failed", root.ProjectID, root.ID, errMsg)
 				continue
 			}
 			freshTasks, _ := d.store.ListTeamTasks(ctx, root.ID)

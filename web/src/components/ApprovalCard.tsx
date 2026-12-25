@@ -1,11 +1,11 @@
 // [INPUT]: 依赖 react、lucide-react、../lib/api、../types、../store/use-toast-store 与 ./ui/primitives
-// [OUTPUT]: 导出 ApprovalCard 审批门禁决策卡片组件（支持完整态与抽屉紧凑态）
+// [OUTPUT]: 导出 ApprovalCard 审批门禁决策卡片组件（支持完整态与抽屉紧凑态，并优雅应对 409 冲突）
 // [POS]: web/src/components 的安全审批交互单元，供 CenterWorkspace、RightInspector 与 TopologyInspectorDrawer 复用
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useState } from "react";
 import { Check, ShieldAlert, Terminal, X } from "lucide-react";
 
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import type { Approval } from "../types";
 import { useToastStore } from "../store/use-toast-store";
 import { Badge, Button, Input } from "./ui/primitives";
@@ -40,7 +40,12 @@ export function ApprovalCard({
       );
       onDecided();
     } catch (err) {
-      pushToast(`操作失败: ${(err as Error).message}`, "red");
+      if (err instanceof ApiError && err.status === 409) {
+        pushToast("该审批已处理，已刷新最新状态", "amber");
+        onDecided();
+      } else {
+        pushToast(`操作失败: ${(err as Error).message}`, "red");
+      }
     } finally {
       setBusy(false);
     }

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 modernc.org/sqlite、database/sql、crypto/rand、sync 与同包 types.go 领域结构
-// [OUTPUT]: 导出 Store（WAL 单写连接池 db + 并发只读连接池 rdb）、Open/Close、Project CRUD 与 STATE.md 滑动窗口归档写入器 AppendStateDecision
+// [OUTPUT]: 导出 Store（WAL 单写连接池 db + 并发只读连接池 rdb）、Open/Close、Project CRUD、runs 列迁移（archived_at/claude_session_id）与 STATE.md 滑动窗口归档写入器 AppendStateDecision
 // [POS]: internal/store 的存储内核与连接池底座，为 runs.go、board_approvals.go、team.go、team_mail.go 提供读写隔离基础设施
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
@@ -179,6 +179,7 @@ CREATE TABLE IF NOT EXISTS runs (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
 	archived_at TEXT NOT NULL DEFAULT '',
+	claude_session_id TEXT NOT NULL DEFAULT '',
 	FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
@@ -281,6 +282,7 @@ CREATE TABLE IF NOT EXISTS settings (
 		`ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'team'`,
 		`ALTER TABLE runs ADD COLUMN auto_steered INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE runs ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE runs ADD COLUMN claude_session_id TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN from_run TEXT NOT NULL DEFAULT 'human'`,
 		`ALTER TABLE posts ADD COLUMN tag TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN ref TEXT NOT NULL DEFAULT ''`,

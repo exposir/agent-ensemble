@@ -1,6 +1,6 @@
-// [INPUT]: 依赖同包 Store（db/rdb 双池）、runs.go 的 runSelectCols/scanRun 与 types.go 的 Run/RunStatus
-// [OUTPUT]: 导出 ArchiveRunFamily、ListArchivedRuns、Error 哨兵与 steer 同事务整族解档辅助器
-// [POS]: internal/store 的对话无损软归档存储层，以 runs.archived_at 隐藏或恢复整族根会话并保持 worktree/计费原样
+// [INPUT]: 依赖同包 Store（db/rdb 双池）、runs.go 的 runSelectCols/scanRun 与 types.go 的 Run/RunStatus/TeamTask/Post
+// [OUTPUT]: 导出 ArchiveRunFamily、ListArchivedRuns、GetRunFamilyDetail、RunFamilyDetail、归档校验哨兵与 steer 同事务整族解档辅助器
+// [POS]: internal/store 的对话无损软归档与家族详情存储层，以 runs.archived_at 隐藏或恢复整族根会话并保持 worktree/计费/时间戳原样
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
@@ -69,8 +69,8 @@ func (s *Store) ArchiveRunFamily(ctx context.Context, runID string, archived boo
 		archivedAt = now
 	}
 	res, err := tx.ExecContext(ctx, archivedFamilyCTE+`
-		UPDATE runs SET archived_at=?, updated_at=?
-		WHERE id IN (SELECT id FROM family)`, runID, archivedAt, now)
+		UPDATE runs SET archived_at=?
+		WHERE id IN (SELECT id FROM family)`, runID, archivedAt)
 	if err != nil {
 		return 0, err
 	}
@@ -129,14 +129,57 @@ func resolveRootRunIDTx(ctx context.Context, tx *sql.Tx, runID string) (string, 
 	return rootID, nil
 }
 
-func unarchiveFamilyTx(ctx context.Context, tx *sql.Tx, runID, nowStr string) error {
+func unarchiveFamilyTx(ctx context.Context, tx *sql.Tx, runID string) error {
 	rootID, err := resolveRootRunIDTx(ctx, tx, runID)
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, archivedFamilyCTE+`
-		UPDATE runs SET archived_at='', updated_at=?
+		UPDATE runs SET archived_at=''
 		WHERE id IN (SELECT id FROM family) AND archived_at IS NOT NULL AND archived_at <> ''`,
-		rootID, nowStr)
+		rootID)
 	return err
+}
+
+// RunFamilyDetail is the aggregate view backing GET /api/runs/{id}?family=1.
+type RunFamilyDetail struct {
+	Run        Run        `json:"run"`
+	FamilyRuns []Run      `json:"family_runs"`
+	Tasks      []TeamTask `json:"tasks"`
+	Posts      []Post     `json:"posts"`
+}
+
+// GetRunFamilyDetail returns the requested run plus its full root-centric family tree, shared tasks and posts.
+func (s *Store) GetRunFamilyDetail(ctx context.Context, runID string) (RunFamilyDetail, error) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return RunFamilyDetail{}, ErrNotFound
+	}
+	r, err := s.GetRun(ctx, runID)
+	if err != nil {
+		return RunFamilyDetail{}, err
+	}
+	rootID := s.ResolveRootRunID(ctx, r.ID)
+	family, err := s.ListTeamPeers(ctx, rootID)
+	if err != nil {
+		return RunFamilyDetail{}, err
+	}
+	if len(family) == 0 {
+		family = []Run{r}
+	}
+	tasks, err := s.ListTeamTasks(ctx, rootID)
+	if err != nil {
+		return RunFamilyDetail{}, err
+	}
+	if tasks == nil {
+		tasks = []TeamTask{}
+	}
+	posts, err := s.ListTeamPosts(ctx, rootID)
+	if err != nil {
+		return RunFamilyDetail{}, err
+	}
+	if posts == nil {
+		posts = []Post{}
+	}
+	return RunFamilyDetail{Run: r, FamilyRuns: family, Tasks: tasks, Posts: posts}, nil
 }

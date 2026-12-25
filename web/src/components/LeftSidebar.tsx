@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、@dnd-kit/*、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/*
-// [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与已归档会话折叠区导航栏组件
-// [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤与预算计量栏
+// [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与支持搜索过滤计数的已归档会话折叠区导航栏组件
+// [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤匹配与预算计量栏
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -115,6 +115,29 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     [overview.archived_runs],
   );
 
+  const q = searchQuery.trim().toLowerCase();
+
+  const filteredArchivedRuns = useMemo(() => {
+    if (!q) return archivedRuns;
+    const projectNames = new Map(
+      (overview.projects || []).map((p) => [p.id, p.name.toLowerCase()]),
+    );
+    return archivedRuns.filter((r) => {
+      const title = formatRunRowTitle(r).toLowerCase();
+      const goal = (r.goal || "").toLowerCase();
+      const id = r.id.toLowerCase();
+      const label = (r.label || "").toLowerCase();
+      const project = projectNames.get(r.project_id) || "";
+      return (
+        title.includes(q) ||
+        goal.includes(q) ||
+        id.includes(q) ||
+        label.includes(q) ||
+        project.includes(q)
+      );
+    });
+  }, [archivedRuns, overview.projects, q]);
+
   const archivedCount = Math.max(
     overview.stats?.archived_runs || 0,
     archivedRuns.length,
@@ -124,8 +147,6 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     () => activeRuns.some((r) => Boolean(r.parent_run_id)),
     [activeRuns],
   );
-
-  const q = searchQuery.trim().toLowerCase();
 
   const sortedProjects = useMemo(() => {
     const projs = [...(overview.projects || [])];
@@ -425,6 +446,14 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
             <span className="inline-flex items-center gap-1.5">
               <Archive className="h-3 w-3" />
               已归档 ({archivedCount})
+              {q && (
+                <span
+                  data-testid="archived-match-count"
+                  className="font-normal text-[var(--subtle-foreground)]"
+                >
+                  匹配 {filteredArchivedRuns.length}
+                </span>
+              )}
             </span>
             {archivedOpen ? (
               <ChevronDown className="h-3 w-3" />
@@ -445,12 +474,14 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
                   data-testid="archived-runs-list"
                   className="mt-1 max-h-[168px] space-y-0.5 overflow-y-auto"
                 >
-                  {archivedRuns.length === 0 ? (
+                  {filteredArchivedRuns.length === 0 ? (
                     <p className="px-2 py-1 text-[10.5px] text-[var(--subtle-foreground)]">
-                      正在加载已归档会话…
+                      {archivedRuns.length === 0
+                        ? "正在加载已归档会话…"
+                        : `无匹配「${searchQuery.trim()}」的已归档会话`}
                     </p>
                   ) : (
-                    archivedRuns.map((root) => {
+                    filteredArchivedRuns.map((root) => {
                       const active = selectedRunId === root.id;
                       return (
                         <div

@@ -13,9 +13,9 @@ func TestEvaluateAutoApproval(t *testing.T) {
 		wantAllow bool
 	}{
 		{
-			name:      "safe local test command auto-approved",
+			name:      "host exec command requires human approval",
 			apr:       store.Approval{Category: "external_write", Title: "Run local integration check", ExecCmd: "go test ./..."},
-			wantAllow: true,
+			wantAllow: false,
 		},
 		{
 			name:      "safe advisory check auto-approved",
@@ -63,6 +63,12 @@ func TestEvaluateAutoApproval(t *testing.T) {
 			if dec.Reason == "" || dec.Decision == "" {
 				t.Fatalf("expected non-empty reason and decision, got %+v", dec)
 			}
+			if tc.apr.ExecCmd != "" && dec.Allow {
+				t.Fatalf("host exec approval must never be auto-allowed, got %+v", dec)
+			}
 		})
+	}
+	if dec := EvaluateAutoApproval(store.Approval{Category: "external_write", Title: "Local", ExecCmd: "echo ok"}); dec.Decision != DecisionRequiresHuman {
+		t.Fatalf("safe host exec should require human, got %+v", dec)
 	}
 }

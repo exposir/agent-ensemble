@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Server、internal/store、internal/daemon、internal/runner、internal/sandbox 与标准库 net/http
-// [OUTPUT]: 提供工作区常驻总管派发（POST /api/projects/{id}/chief）、会话动作（详情、live、diff、priority、archive、close、retry-failed、steer、cancel、land、clean）及任务池、黑板、审批、STATE.md、定时调度路由
+// [OUTPUT]: 提供工作区常驻总管派发（POST /api/projects/{id}/chief）、会话动作（详情含 family 聚合、live、diff、priority、archive、close、retry-failed、steer、cancel、land、clean）及任务池、黑板、STATE.md、定时调度路由
 // [POS]: internal/web 的实体操作与变更路由层，写操作完成后推送结构化 SSE 增量帧并唤醒守护进程
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -89,6 +89,19 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 	}
 	parts := strings.Split(trimmed, "/")
 	if len(parts) == 1 && r.Method == http.MethodGet {
+		if r.URL.Query().Get("family") == "1" {
+			detail, err := s.store.GetRunFamilyDetail(r.Context(), parts[0])
+			if err != nil {
+				code := http.StatusNotFound
+				if !errors.Is(err, store.ErrNotFound) {
+					code = http.StatusInternalServerError
+				}
+				writeJSON(w, code, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSONCompressed(w, r, http.StatusOK, detail)
+			return
+		}
 		run, err := s.store.GetRun(r.Context(), parts[0])
 		if err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -496,95 +509,6 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 			s.notifyDaemon()
 		}
 		writeJSON(w, http.StatusCreated, out)
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	st := store.ApprovalStatus(r.URL.Query().Get("status"))
-	list, err := s.store.ListApprovals(r.Context(), st, 80)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, list)
-}
-
-func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	id := strings.TrimPrefix(r.URL.Path, "/api/approvals/")
-	id = strings.TrimSuffix(id, "/decide")
-	var req struct {
-		Status   store.ApprovalStatus `json:"status"`
-		Decision string               `json:"decision"`
-		Note     string               `json:"note"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-
-	apr, err := s.store.GetApproval(r.Context(), id)
-	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-
-	var execOut string
-	if req.Status == store.ApprovalApproved && apr.ExecCmd != "" {
-		out, execErr := sandbox.ExecuteApprovedOnHost(r.Context(), apr.ExecDir, apr.ExecCmd)
-		execOut = out
-		if execErr != nil {
-			execOut = strings.TrimSpace(out + "\n(host exec error: " + execErr.Error() + ")")
-		}
-	}
-
-	out, err := s.store.DecideApproval(r.Context(), id, req.Status, req.Decision, req.Note, execOut)
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.publishEvent(daemon.Event{
-		Type:      "approval.decided",
-		ProjectID: out.ProjectID,
-		RefID:     out.ID,
-		Message:   fmt.Sprintf("Approval %s -> %s", out.ID, out.Status),
-		Approval:  &out,
-	})
-	s.notifyDaemon()
-	writeJSON(w, http.StatusOK, out)
-}
-
-func (s *Server) handleApprovalMode(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]string{"mode": string(s.store.GetApprovalMode(ctx))})
-	case http.MethodPost, http.MethodPut:
-		var req struct {
-			Mode store.ApprovalMode `json:"mode"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		if err := s.store.SetApprovalMode(ctx, req.Mode); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		if req.Mode == store.ApprovalModeAuto && s.daemon != nil {
-			s.daemon.ProcessAutoApprovals(ctx)
-		}
-		s.publish("approval.decided", "", "approval_mode", "Approval mode -> "+string(req.Mode))
-		writeJSON(w, http.StatusOK, map[string]string{"mode": string(req.Mode)})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}

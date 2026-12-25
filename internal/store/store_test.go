@@ -157,8 +157,8 @@ func TestApprovalPausesAndResumesRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	gotResumed, _ := st.GetRun(ctx, r.ID)
-	if gotResumed.Status != RunRunning {
-		t.Fatalf("expected run resumed to running, got %s", gotResumed.Status)
+	if gotResumed.Status != RunPending || gotResumed.Priority < 90 || gotResumed.ClaimedBy != "" {
+		t.Fatalf("expected run resumed onto schedulable pending path, got %s prio=%d claimed=%q", gotResumed.Status, gotResumed.Priority, gotResumed.ClaimedBy)
 	}
 	posts, _ := st.ListPosts(ctx, proj.ID, "approvals", "", "Push branch", 0, 10)
 	if len(posts) != 1 {

@@ -82,6 +82,7 @@ func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyC
 	} else {
 		cmd = exec.CommandContext(vctx, "sh", "-lc", verifyCmd)
 		cmd.Dir = lease.WorkDir
+		cmd.Env = guard.FilterWorkerEnv(os.Environ(), nil)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {

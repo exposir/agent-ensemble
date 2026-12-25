@@ -1,6 +1,6 @@
 // [INPUT]: 依赖同包 Store（db/rdb 双池）、runs.go 的 scanRun、board_approvals.go 的 scanPost 与 types.go
 // [OUTPUT]: 导出递归成员树查询、点对点信箱投递、双上限未读邮件判定、静默唤醒（WakeLeadQuiesced）、团队收口与失败分片断点补跑
-// [POS]: internal/store 的常驻 Actor 信箱与团队静默收敛引擎，保证多智能体唤醒、波次重置与收口的单事务原子性
+// [POS]: internal/store 的常驻 Actor 信箱与团队静默收敛引擎，保证多智能体唤醒、波次重置、失败分片复活整族解档与收口的单事务原子性
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
@@ -740,6 +740,12 @@ func (s *Store) rearmBlockedPendingRun(ctx context.Context, id string) (Run, err
 		return Run{}, err
 	}
 	now := time.Now().UTC()
+	if r.ArchivedAt != nil {
+		if err := unarchiveFamilyTx(ctx, tx, r.ID); err != nil {
+			return Run{}, err
+		}
+		r.ArchivedAt = nil
+	}
 	if len(r.Turns) > 0 {
 		last := &r.Turns[len(r.Turns)-1]
 		last.Error = ""
@@ -758,6 +764,7 @@ func (s *Store) rearmBlockedPendingRun(ctx context.Context, id string) (Run, err
 	r.ClaimedBy = ""
 	r.LastError = ""
 	r.FinishedAt = nil
+	r.ArchivedAt = nil
 	r.UpdatedAt = now
 	return r, nil
 }

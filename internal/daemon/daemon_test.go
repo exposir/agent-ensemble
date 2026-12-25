@@ -585,8 +585,15 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 	safeApr, err := st.CreateApproval(ctx, store.Approval{
 		Category: "external_write",
 		Title:    "Run local check",
-		ExecCmd:  "echo auto-ok",
+		ExecCmd:  "echo auto-ok > auto-exec-marker",
 		ExecDir:  workDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	safeNoExec, err := st.CreateApproval(ctx, store.Approval{
+		Category: "decision",
+		Title:    "Switch safe local default",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -601,12 +608,20 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Single Tick under default Auto Mode resolves both with zero human intervention.
+	// Single Tick under default Auto Mode resolves safe non-exec approval and rejects push,
+	// while leaving host-exec approvals pending for a human and never executing ExecCmd.
 	d.Tick(ctx)
 
 	gotSafe, _ := st.GetApproval(ctx, safeApr.ID)
-	if gotSafe.Status != store.ApprovalApproved || gotSafe.Decision != "auto-approved" || gotSafe.ExecOutput != "auto-ok" {
-		t.Fatalf("expected safe approval auto-approved & executed, got %+v", gotSafe)
+	if gotSafe.Status != store.ApprovalPending || gotSafe.Decision != "" || gotSafe.ExecOutput != "" {
+		t.Fatalf("expected host-exec approval left pending for human, got %+v", gotSafe)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "auto-exec-marker")); !os.IsNotExist(statErr) {
+		t.Fatalf("auto mode must never execute host ExecCmd, marker err=%v", statErr)
+	}
+	gotNoExec, _ := st.GetApproval(ctx, safeNoExec.ID)
+	if gotNoExec.Status != store.ApprovalApproved || gotNoExec.Decision != "auto-approved" {
+		t.Fatalf("expected safe non-exec approval auto-approved, got %+v", gotNoExec)
 	}
 	gotPush, _ := st.GetApproval(ctx, pushApr.ID)
 	if gotPush.Status != store.ApprovalRejected || gotPush.Decision != "auto-denied" {

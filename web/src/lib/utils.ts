@@ -1,11 +1,11 @@
-// [INPUT]: 依赖 clsx、tailwind-merge 与 ../types 中的 Run / RunStatus 类型
-// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns 等纯函数
+// [INPUT]: 依赖 clsx、tailwind-merge 与 ../types 中的 Run / RunFamilyDetail / RunStatus 类型
+// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns、mergeRunScope 等纯函数
 // [POS]: web/src/lib 的无副作用通用工具库，供全部视图组件与拓扑布局引擎共享
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 
-import type { Run, RunStatus } from "../types";
+import type { Run, RunFamilyDetail, RunStatus } from "../types";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -53,6 +53,18 @@ export function runRootGoal(run: Run | null | undefined): string {
     return run.turns[0].prompt;
   }
   return run.goal || "";
+}
+
+export function mergeRunScope(
+  runs: Run[],
+  family: RunFamilyDetail | null | undefined,
+): Run[] {
+  if (!family) return runs;
+  const byId = new Map<string, Run>();
+  for (const r of runs) byId.set(r.id, r);
+  for (const r of family.family_runs || []) byId.set(r.id, r);
+  if (family.run?.id) byId.set(family.run.id, family.run);
+  return Array.from(byId.values());
 }
 
 export function resolveRootRun(

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
@@ -212,6 +212,7 @@ describe("Agent Ensemble Nova UI", () => {
         tasks: [],
       },
       fullRunsById: {},
+      runFamilyById: {},
       liveHeadlines: {},
       theme: "dark",
       viewMode: "workspace",
@@ -2140,8 +2141,16 @@ describe("Agent Ensemble Nova UI", () => {
             }),
           };
         }
-        if (url === "/api/runs/run_arch1" && (!init || !init.method)) {
-          return { ok: true, json: async () => archivedRoot };
+        if (url === "/api/runs/run_arch1?family=1" && (!init || !init.method)) {
+          return {
+            ok: true,
+            json: async () => ({
+              run: archivedRoot,
+              family_runs: [archivedRoot],
+              tasks: [],
+              posts: [],
+            }),
+          };
         }
         return { ok: true, json: async () => ({}) };
       },
@@ -2187,7 +2196,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_arch1");
     await waitFor(() => {
       const detailCall = fetchMock.mock.calls.find(
-        ([u]) => String(u) === "/api/runs/run_arch1",
+        ([u]) => String(u) === "/api/runs/run_arch1?family=1",
       );
       expect(detailCall).toBeTruthy();
     });
@@ -2209,5 +2218,363 @@ describe("Agent Ensemble Nova UI", () => {
       );
       expect(screen.queryByTestId("archived-run-run_arch1")).not.toBeInTheDocument();
     });
+  });
+
+  it("refetches overview on SSE reconnect, resync overflow, and visibility resume", async () => {
+    const instances: Array<{
+      url: string;
+      onerror: ((ev: Event) => void) | null;
+      emit: (type: string, payload?: unknown) => void;
+      emitError: () => void;
+    }> = [];
+    class MockEventSource {
+      url: string;
+      onerror: ((ev: Event) => void) | null = null;
+      closed = false;
+      private listeners = new Map<string, Array<(ev: MessageEvent) => void>>();
+      constructor(url: string) {
+        this.url = url;
+        instances.push(this);
+      }
+      addEventListener(type: string, cb: (ev: MessageEvent) => void) {
+        const list = this.listeners.get(type) || [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, payload: unknown = {}) {
+        const ev = { data: JSON.stringify(payload) } as MessageEvent;
+        for (const cb of this.listeners.get(type) || []) cb(ev);
+      }
+      emitError() {
+        this.onerror?.(new Event("error"));
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("EventSource", MockEventSource);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+    expect(instances).toHaveLength(1);
+    const es = instances[0];
+    const overviewCalls = () =>
+      fetchMock.mock.calls.filter(([u]) => String(u) === "/api/overview")
+        .length;
+    await waitFor(() => expect(overviewCalls()).toBe(1));
+
+    // First healthy connect rides on the initial snapshot fetch.
+    es.emit("connected");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(overviewCalls()).toBe(1);
+
+    // Reconnect after an SSE error pulls a fresh full overview.
+    es.emitError();
+    es.emit("connected");
+    await waitFor(() => expect(overviewCalls()).toBe(2));
+
+    // Overflow resync event pulls a fresh full overview.
+    es.emit("resync");
+    await waitFor(() => expect(overviewCalls()).toBe(3));
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "hidden",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(overviewCalls()).toBe(3);
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await waitFor(() => expect(overviewCalls()).toBe(4));
+  });
+
+  it("hydrates archived team family via ?family=1 and filters archived drawer by search query", async () => {
+    useToastStore.setState({ toasts: [] });
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const archivedRoot = {
+      id: "run_arch_root",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "team",
+      label: "archived-team-lead",
+      goal: "Historical archive mission",
+      status: "done",
+      priority: 50,
+      cost_usd: 0.3,
+      input_tokens: 1000,
+      output_tokens: 200,
+      duration_ms: 5000,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      archived_at: now,
+    };
+    const archivedSibling = {
+      id: "run_arch_other",
+      project_id: "proj_2",
+      depth: 0,
+      mode: "team",
+      label: "other-archived",
+      goal: "Unrelated legacy run",
+      status: "cancelled",
+      priority: 10,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      archived_at: now,
+    };
+    const memberAlpha = {
+      id: "run_arch_alpha",
+      project_id: "proj_1",
+      parent_run_id: "run_arch_root",
+      depth: 1,
+      mode: "solo",
+      label: "worker-alpha",
+      goal: "Audit historical schema",
+      status: "done",
+      priority: 40,
+      cost_usd: 0.08,
+      input_tokens: 300,
+      output_tokens: 80,
+      duration_ms: 1200,
+      created_by: "run_arch_root",
+      created_at: now,
+      updated_at: now,
+      archived_at: now,
+    };
+    const memberBeta = {
+      id: "run_arch_beta",
+      project_id: "proj_1",
+      parent_run_id: "run_arch_root",
+      depth: 1,
+      mode: "solo",
+      label: "worker-beta",
+      goal: "Verify archived migrations",
+      status: "done",
+      priority: 30,
+      cost_usd: 0.07,
+      input_tokens: 250,
+      output_tokens: 70,
+      duration_ms: 1100,
+      created_by: "run_arch_root",
+      created_at: now,
+      updated_at: now,
+      archived_at: now,
+    };
+    const familyRunRoot = {
+      ...archivedRoot,
+      turns: [
+        {
+          seq: 1,
+          prompt: "Historical archive mission",
+          created_by: "human",
+          output: "Root final synthesis for archived mission",
+          created_at: now,
+          finished_at: now,
+        },
+        {
+          seq: 2,
+          prompt: "Follow-up verification",
+          created_by: "human",
+          output: "Root verified archived changes",
+          created_at: now,
+          finished_at: now,
+        },
+      ],
+      output: "Root final synthesis for archived mission",
+    };
+    const familyPayload = {
+      run: familyRunRoot,
+      family_runs: [familyRunRoot, memberAlpha, memberBeta],
+      tasks: [
+        {
+          id: "task_arch_1",
+          root_run_id: "run_arch_root",
+          project_id: "proj_1",
+          title: "Historical archive task",
+          status: "done",
+          priority: 1,
+          owner_run_id: "run_arch_alpha",
+          created_by: "run_arch_root",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "task_arch_2",
+          root_run_id: "run_arch_root",
+          project_id: "proj_1",
+          title: "Archived verification task",
+          status: "done",
+          priority: 2,
+          owner_run_id: "run_arch_beta",
+          created_by: "run_arch_root",
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      posts: [
+        {
+          seq: 11,
+          project_id: "proj_1",
+          root_run_id: "run_arch_root",
+          channel: "team:run_arch_root",
+          from_run: "run_arch_alpha",
+          kind: "finding",
+          body: "Archived teammate found schema drift",
+          created_at: now,
+        },
+        {
+          seq: 12,
+          project_id: "proj_1",
+          root_run_id: "run_arch_root",
+          channel: "team:run_arch_root",
+          from_run: "run_arch_root",
+          to_run: "*",
+          kind: "decision",
+          body: "Archived decision: keep historical schema",
+          created_at: now,
+        },
+      ],
+    };
+    let familyFetches = 0;
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/overview") {
+          return {
+            ok: true,
+            json: async () => ({
+              ...base,
+              stats: { ...base.stats, archived_runs: 2 },
+              archived_runs: [archivedRoot, archivedSibling],
+            }),
+          };
+        }
+        if (url === "/api/runs/run_arch_root?family=1") {
+          familyFetches += 1;
+          return { ok: true, json: async () => familyPayload };
+        }
+        if (url.startsWith("/api/state")) {
+          return {
+            ok: true,
+            json: async () => ({
+              project: "agent-ensemble",
+              path: "/Users/expo/.ensemble/projects/agent-ensemble/STATE.md",
+              content: "# state",
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+    expect(screen.getByTestId("archived-runs-toggle")).toHaveTextContent(
+      "已归档 (2)",
+    );
+
+    const search = screen.getByPlaceholderText("搜索任务或工作区...");
+    // Project name matches archived drawer entries as well.
+    fireEvent.change(search, { target: { value: "agent-peer" } });
+    expect(screen.getByTestId("archived-match-count")).toHaveTextContent(
+      "匹配 1",
+    );
+    fireEvent.click(screen.getByTestId("archived-runs-toggle"));
+    expect(
+      await screen.findByTestId("archived-run-run_arch_other"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("archived-run-run_arch_root"),
+    ).not.toBeInTheDocument();
+
+    // Match by run ID and explain zero-match queries.
+    fireEvent.change(search, { target: { value: "run_arch_root" } });
+    expect(screen.getByTestId("archived-match-count")).toHaveTextContent(
+      "匹配 1",
+    );
+    expect(
+      await screen.findByTestId("archived-run-run_arch_root"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("archived-run-run_arch_other"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.change(search, { target: { value: "no-such-session" } });
+    expect(screen.getByTestId("archived-match-count")).toHaveTextContent(
+      "匹配 0",
+    );
+    expect(
+      await screen.findByText(/无匹配.*的已归档会话/),
+    ).toBeInTheDocument();
+
+    // Match by goal/title, then open the archived root for full-family read-only view.
+    fireEvent.change(search, {
+      target: { value: "Historical archive mission" },
+    });
+    const matchedRow = await screen.findByTestId(
+      "archived-run-run_arch_root",
+    );
+    fireEvent.click(within(matchedRow).getAllByRole("button")[0]);
+
+    await waitFor(() => expect(familyFetches).toBe(1));
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_arch_root");
+
+    expect(await screen.findByTestId("archived-family-banner")).toHaveTextContent(
+      "已归档",
+    );
+    expect(screen.getByText("平级常驻队友 (2)")).toBeInTheDocument();
+    expect(screen.getAllByText("worker-alpha").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("worker-beta").length).toBeGreaterThan(0);
+    expect(screen.getByText("Historical archive task")).toBeInTheDocument();
+    expect(
+      screen.getByText("Archived teammate found schema drift"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/只读历史视图.*3 名成员/),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText("Lead · archived-team-lead"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("已归档 · 只读")).toBeInTheDocument();
+    expect(screen.getByText("3/3 · 100%")).toBeInTheDocument();
+
+    // Restore then re-archive the same root in-session: family cache must re-fetch cleanly.
+    const archivedOverview = {
+      ...base,
+      stats: { ...base.stats, archived_runs: 2 },
+      archived_runs: [archivedRoot, archivedSibling],
+    };
+    const restoredOverview = {
+      ...base,
+      stats: { ...base.stats, archived_runs: 1 },
+      runs: [
+        ...base.runs,
+        { ...archivedRoot, archived_at: null },
+        { ...memberAlpha, archived_at: null },
+        { ...memberBeta, archived_at: null },
+      ],
+      archived_runs: [archivedSibling],
+    };
+    act(() => {
+      useEnsembleStore.getState().setOverview(restoredOverview as never);
+    });
+    expect(useEnsembleStore.getState().runFamilyById["run_arch_root"]).toBeUndefined();
+
+    act(() => {
+      useEnsembleStore.getState().setOverview(archivedOverview as never);
+    });
+    await waitFor(() => expect(familyFetches).toBe(2));
   });
 });

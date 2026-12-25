@@ -1192,7 +1192,7 @@ func TestSwarmBoundaryClampingNumberedTasksCapExhaustionAndAutopilotTrigger(t *t
 	}
 
 	// 2. Cap exhaustion: if all swarm workers hit maxTeamTurns while an open task remains,
-	//    Pass 3 MUST close cleanly with host scoreboard instead of livelocking forever!
+	//    Pass 3 MUST fail explicitly instead of silently closing leftover open tasks!
 	capRoot, capWorkers, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
 		ProjectID: proj.ID,
 		Workers:   2,
@@ -1211,8 +1211,12 @@ func TestSwarmBoundaryClampingNumberedTasksCapExhaustionAndAutopilotTrigger(t *t
 	d := New(st, runner.NewShellRunner(), Config{PollInterval: 50 * time.Millisecond, MaxGlobal: 4, MaxTeamTurns: 2, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
 	d.processTeamEvents(ctx)
 	closedCap, _ := st.GetRun(ctx, capRoot.ID)
-	if closedCap.Status != store.RunDone || !strings.Contains(closedCap.Output, "剩余 `1`") {
-		t.Fatalf("expected capped swarm closed cleanly with leftover scoreboard, got status=%s out=%q", closedCap.Status, closedCap.Output)
+	if closedCap.Status != store.RunFailed || !strings.Contains(closedCap.LastError, "open task") {
+		t.Fatalf("expected capped swarm failed explicitly with leftover open tasks, got status=%s err=%q", closedCap.Status, closedCap.LastError)
+	}
+	tasksLeft, _ := st.ListTeamTasks(ctx, capRoot.ID)
+	if len(tasksLeft) != 1 || tasksLeft[0].Status != store.TaskOpen {
+		t.Fatalf("leftover open task must stay open, got %+v", tasksLeft)
 	}
 
 	// 3. Daemon processDueSchedules with TargetMode=RunModeSwarm creates 0-Lead swarm root + 3 workers!

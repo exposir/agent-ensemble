@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Store（db/rdb 双池）与 types.go 中的 Post、Approval、Schedule、Meter、OverviewStats
-// [OUTPUT]: 导出黑板消息（PostMessage/ListPosts）、审批门禁（ApprovalMode/CreateApproval/DecideApproval）、定时调度与单查询聚合（GetMeter/Stats）
+// [OUTPUT]: 导出黑板消息（PostMessage/ListPosts）、审批门禁（ApprovalMode/CreateApproval/ClaimApproval/FinalizeApproval/DecideApproval）、定时调度与单查询聚合（GetMeter/Stats）
 // [POS]: internal/store 的协作通信、安全审批与全局计量存储层，利用无锁 WAL 读池提供高并发标量统计
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
@@ -11,6 +11,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
+)
+
+var (
+	ErrApprovalAlreadyDecided = errors.New("approval already decided")
+	ErrInvalidApprovalStatus  = errors.New("approval status must be approved or rejected")
 )
 
 const postSelectCols = `seq, project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, no_wake, delivered_to_json, created_at`
@@ -76,7 +81,10 @@ func (s *Store) ListTeamPosts(ctx context.Context, rootRunID string) ([]Post, er
 	}
 	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+postSelectCols+`
-		FROM posts WHERE root_run_id=? ORDER BY seq ASC LIMIT 200`, rootRunID)
+		FROM (
+			SELECT `+postSelectCols+`
+			FROM posts WHERE root_run_id=? ORDER BY seq DESC LIMIT 200
+		) ORDER BY seq ASC`, rootRunID)
 	if err != nil {
 		return nil, err
 	}
@@ -257,38 +265,98 @@ func (s *Store) ListApprovals(ctx context.Context, status ApprovalStatus, limit 
 	return out, rows.Err()
 }
 
-func (s *Store) DecideApproval(ctx context.Context, id string, status ApprovalStatus, decision, note, execOutput string) (Approval, error) {
-	apr, err := s.GetApproval(ctx, id)
+// ClaimApproval atomically wins the pending -> approved/rejected CAS so concurrent deciders
+// never execute host commands twice. Conflicts return ErrApprovalAlreadyDecided.
+func (s *Store) ClaimApproval(ctx context.Context, id string, status ApprovalStatus, decision, note string) (Approval, error) {
+	if status != ApprovalApproved && status != ApprovalRejected {
+		return Approval{}, ErrInvalidApprovalStatus
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Approval{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	now := time.Now().UTC()
+	res, err := tx.ExecContext(ctx, `
+		UPDATE approvals SET status=?, decision=?, decision_note=?, decided_at=?, exec_output=''
+		WHERE id=? AND status='pending'`,
+		string(status), decision, note, formatTime(now), id)
+	if err != nil {
+		return Approval{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM approvals WHERE id=?`, id).Scan(&exists)
+		if err != nil {
+			return Approval{}, err
+		}
+		if exists == 0 {
+			return Approval{}, ErrNotFound
+		}
+		return Approval{}, ErrApprovalAlreadyDecided
+	}
+	apr, err := scanApproval(tx.QueryRowContext(ctx, `
+		SELECT id, project_id, run_id, category, title, context, options_json, recommended, exec_cmd, exec_dir, status, decision, decision_note, exec_output, decided_at, created_at
+		FROM approvals WHERE id=?`, id))
+	if err != nil {
+		return Approval{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Approval{}, err
+	}
+	return apr, nil
+}
+
+// FinalizeApproval stores the host command output, wakes any waiting_approval run onto the
+// schedulable pending path, and appends the board audit entry.
+func (s *Store) FinalizeApproval(ctx context.Context, id, execOutput string) (Approval, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Approval{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	apr, err := scanApproval(tx.QueryRowContext(ctx, `
+		SELECT id, project_id, run_id, category, title, context, options_json, recommended, exec_cmd, exec_dir, status, decision, decision_note, exec_output, decided_at, created_at
+		FROM approvals WHERE id=?`, id))
 	if err != nil {
 		return Approval{}, err
 	}
 	now := time.Now().UTC()
-	_, err = s.db.ExecContext(ctx, `
-		UPDATE approvals SET status=?, decision=?, decision_note=?, exec_output=?, decided_at=? WHERE id=?`,
-		string(status), decision, note, execOutput, formatTime(now), id)
-	if err != nil {
+	nowStr := formatTime(now)
+	if _, err := tx.ExecContext(ctx, `UPDATE approvals SET exec_output=? WHERE id=?`, execOutput, id); err != nil {
 		return Approval{}, err
 	}
-	apr.Status = status
-	apr.Decision = decision
-	apr.DecisionNote = note
-	apr.ExecOutput = execOutput
-	apr.DecidedAt = &now
-
 	if apr.RunID != "" {
-		if r, err := s.GetRun(ctx, apr.RunID); err == nil && r.Status == RunWaitingApproval {
-			_ = s.UpdateRunStatus(ctx, apr.RunID, RunRunning, "", "", "", "", 0, 0)
-		}
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status='pending', priority=CASE WHEN priority<90 THEN 90 ELSE priority END,
+			    claimed_by='', finished_at='', updated_at=?
+			WHERE id=? AND status='waiting_approval'
+			  AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending')`,
+			nowStr, apr.RunID)
 	}
+	if err := tx.Commit(); err != nil {
+		return Approval{}, err
+	}
+	apr.ExecOutput = execOutput
 	_, _ = s.PostMessage(ctx, Post{
 		ProjectID: apr.ProjectID,
 		Channel:   "approvals",
 		FromRun:   "human",
-		Tag:       string(status),
+		Tag:       string(apr.Status),
 		Ref:       apr.ID,
-		Body:      fmt.Sprintf("%s -> %s (%s) %s", apr.Title, status, decision, note),
+		Body:      fmt.Sprintf("%s -> %s (%s) %s", apr.Title, apr.Status, apr.Decision, apr.DecisionNote),
 	})
 	return apr, nil
+}
+
+func (s *Store) DecideApproval(ctx context.Context, id string, status ApprovalStatus, decision, note, execOutput string) (Approval, error) {
+	if _, err := s.ClaimApproval(ctx, id, status, decision, note); err != nil {
+		return Approval{}, err
+	}
+	return s.FinalizeApproval(ctx, id, execOutput)
 }
 
 const scheduleSelectCols = `id, project_id, name, interval_sec, label, sandbox_mode, trigger_mode, last_seen_sha, target_mode, daily_budget_usd, goal, verify_cmd, enabled, last_run_at, next_run_at, created_at`
@@ -426,7 +494,8 @@ func (s *Store) DeleteSchedule(ctx context.Context, id string) error {
 func (s *Store) GetProjectSpendSince(ctx context.Context, projectID string, since time.Time) (float64, error) {
 	var total float64
 	err := s.rdb.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE project_id=? AND updated_at >= ?`,
+		SELECT COALESCE(SUM(cost_usd), 0) FROM runs
+		WHERE project_id=? AND COALESCE(NULLIF(finished_at,''), updated_at) >= ?`,
 		projectID, formatTime(since)).Scan(&total)
 	return total, err
 }

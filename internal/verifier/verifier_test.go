@@ -226,3 +226,20 @@ func TestDetectDefaultVerifyCmdPriorityAndZeroConfigCodeChangeGate(t *testing.T)
 		t.Fatalf("expected auto-verify to pass after code fix, got %+v", passRes)
 	}
 }
+
+func TestVerifierStripsHostCredentialsFromVerifyCmdEnv(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "ghp_host_secret_123")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_host_secret_456")
+	workDir := t.TempDir()
+	lease := &sandbox.Lease{
+		Mode:    store.SandboxReadonly,
+		WorkDir: workDir,
+	}
+	res := Run(context.Background(), lease, guard.Policy{}, `printf "GH=%s|AWS=%s" "$GITHUB_TOKEN" "$AWS_SECRET_ACCESS_KEY"`)
+	if !res.Passed {
+		t.Fatalf("verify command failed: %+v", res)
+	}
+	if res.Output != "GH=|AWS=" {
+		t.Fatalf("expected host credentials to be stripped from verify_cmd env, got %q", res.Output)
+	}
+}

@@ -3,12 +3,15 @@ level: L2
 parent: ../../AGENTS.md
 members:
   cli_collab.go: 黑板通信、审批网关、STATE.md、定时与信号巡航调度及守护进程启动子命令实现
+  cli_daemon.go: 后置 flag 重排器 parseFlagsAnywhere 与经本地 daemon HTTP API 执行 archive/steer 的优先通路客户端
   cli_remote.go: 远程运维聚合视图（ps 含 --archived、show）、会话软归档命令（archive/unarchive）、预算上限调整、附件归档与工作目录项目匹配实现
   cli_remote_test.go: 远程运维子命令（ps、show、--attach、set-budget、目录匹配与团队等待）单测套件
-  cli_runs.go: 会话追问、等待、日志追踪、工作树差异合并回收与 launchd 服务子命令实现
+  cli_runs.go: 会话追问、终态感知等待、日志追踪、归档候选 GC 与 launchd 服务子命令实现
   delegate_hook.go: Delegate Mode PreToolUse hook 极速入口，不打开 SQLite 即输出 allow/deny 裁决
   e2e_test.go: CLI 端到端全链路集成与多智能体协作回归测试套件
   main.go: CLI 二进制主入口、全局参数分发器及工作区注册与任务派生子命令（含 --each 同构扇出）
+  operator_guard.go: 人类操作者身份校验层，结合环境变量、托管 worktree、daemon.pid 与祖先进程链识别代理沙盒上下文
+  security_cli_test.go: 人类操作者边界、祖先链拦截、后置 flag、团队等待、归档 GC 与 daemon HTTP 优先通路单测套件
   spawn_shards.go: 同构分片模板 {{item}} 展开器、标签规范化与重复提示词阻断校验器
   team_cli.go: 平级团队运行时杠杆子命令（peers、task 依赖池自认领、msg 点对点信箱、team retry-failed 与 close）
 protocol: 变更时更新此头部，然后检查 AGENTS.md

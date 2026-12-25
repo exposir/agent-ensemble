@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store 与标准库 encoding/json、flag、fmt、mime、net/http、os、path/filepath、sort、strconv、strings
-// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow、cmdArchive、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
+// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 encoding/json、flag、fmt、mime、net/http、os、path/filepath、sort、strconv、strings
+// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow 含归档池回落、cmdArchive 优先 daemon HTTP、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
 // [POS]: cmd/ensemble 的远程终端视图与附件桥接层，支撑 Paseo/终端单命令查看团队进度、提取结论、挂载图片附件与调整预算上限
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/exposir/agent-ensemble/internal/daemon"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
@@ -204,18 +205,31 @@ func buildArchivedPSTeams(ctx context.Context, st *store.Store, projFilter strin
 func cmdArchive(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("archive", flag.ExitOnError)
 	unarchive := fs.Bool("unarchive", false, "restore an archived session back to the active list")
-	_ = fs.Parse(args)
-	id := strings.TrimSpace(fs.Arg(0))
+	pos := parseFlagsAnywhere(fs, args)
+	id := ""
+	if len(pos) > 0 {
+		id = strings.TrimSpace(pos[0])
+	}
 	if id == "" {
-		fatal("usage: ensemble archive [--unarchive] <run_id>")
+		fatal("usage: ensemble archive <run_id> [--unarchive]")
 	}
 	archived := !*unarchive
-	affected, err := st.ArchiveRunFamily(ctx, id, archived)
-	if err != nil {
-		fatal("%v", err)
+	affected := 0
+	if handled, n, derr := tryDaemonArchive(ctx, st, id, archived); handled {
+		if derr != nil {
+			fatal("%v", derr)
+		}
+		affected = n
+	} else {
+		n, err := st.ArchiveRunFamily(ctx, id, archived)
+		if err != nil {
+			fatal("%v", err)
+		}
+		affected = n
+		daemon.NotifyDaemonSocket(st.HomeDir())
 	}
 	if archived {
-		fmt.Printf("Archived session %s (%d runs; worktree/branch preserved). Restore with `ensemble archive --unarchive %s` or view with `ensemble ps --archived`.\n", id, affected, id)
+		fmt.Printf("Archived session %s (%d runs; worktree/branch preserved). Restore with `ensemble archive %s --unarchive` or view with `ensemble ps --archived`.\n", id, affected, id)
 		return
 	}
 	fmt.Printf("Restored session %s (%d runs). View with `ensemble ps --all` or `ensemble show %s`.\n", id, affected, id)
@@ -228,7 +242,7 @@ func cmdPS(ctx context.Context, st *store.Store, args []string) {
 	projFilter := fs.String("project", "", "filter by project name or ID")
 	limit := fs.Int("limit", 10, "max sessions to display when --all or --archived is set")
 	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(args)
+	_ = parseFlagsAnywhere(fs, args)
 
 	var (
 		teams []psTeamSummary
@@ -315,18 +329,29 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("show", flag.ExitOnError)
 	allTurns := fs.Bool("turns", false, "print every turn instead of only the latest output")
 	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(args)
+	pos := parseFlagsAnywhere(fs, args)
 
-	targetID := strings.TrimSpace(fs.Arg(0))
+	targetID := ""
+	if len(pos) > 0 {
+		targetID = strings.TrimSpace(pos[0])
+	}
 	if targetID == "" {
 		teams, err := buildPSTeams(ctx, st, "")
 		if err != nil {
 			fatal("%v", err)
 		}
 		if len(teams) == 0 {
-			fatal("no runs found")
+			archived, aerr := buildArchivedPSTeams(ctx, st, "", 1)
+			if aerr != nil {
+				fatal("%v", aerr)
+			}
+			if len(archived) == 0 {
+				fatal("no runs found")
+			}
+			targetID = archived[0].Root.ID
+		} else {
+			targetID = teams[0].Root.ID
 		}
-		targetID = teams[0].Root.ID
 	}
 
 	r, err := st.GetRun(ctx, targetID)
@@ -412,7 +437,7 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdProjectSetBudget(ctx context.Context, st *store.Store, args []string) {
-	requireHumanOperator("project set-budget")
+	requireHumanOperator("project set-budget", st.HomeDir())
 	if len(args) < 2 {
 		fatal("usage: ensemble project set-budget <project|all> <usd|0|unlimited>")
 	}

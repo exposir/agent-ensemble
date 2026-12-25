@@ -1,6 +1,6 @@
 // [INPUT]: 依赖同包 Store（db/rdb 双池）与 types.go 中的 Run / RunTurn / RunStatus 领域模型
-// [OUTPUT]: 导出 Run 生命周期方法（CreateRun、GetRun、ListRuns、CompactRunForOverview、ClaimNextRun*、RequeueRateLimitedRun、SteerRun*、UpdateRunMetrics 等）
-// [POS]: internal/store 的会话与多轮状态机存储层，支撑并发抢占调度、崩溃自愈与概览摘要压缩
+// [OUTPUT]: 导出 Run 生命周期方法（CreateRun、GetRun、ListRuns、CompactRunForOverview、ClaimNextRun*、RequeueRateLimitedRun、SteerRun*、UpdateRunMetrics、SetRunClaudeSessionID、ListTerminalRunsForGC 等）
+// [POS]: internal/store 的会话与多轮状态机存储层，支撑并发抢占调度、崩溃自愈、Claude 会话续传标识与概览摘要压缩
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
@@ -71,18 +71,18 @@ func insertRunExec(ctx context.Context, exec sqlExecer, r Run) (Run, error) {
 		archivedAt = formatTime(*r.ArchivedAt)
 	}
 	_, err := exec.ExecContext(ctx, `
-		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at, archived_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at, archived_at, claude_session_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ProjectID, r.ParentRunID, r.Depth, string(r.Mode), r.Label, r.Goal, marshalJSON(r.Turns), string(r.SandboxMode),
 		r.AgentCLI, r.Model, string(r.Status), r.Priority, r.ClaimedBy, r.WorktreePath,
 		r.BranchName, r.VerifyCmd, marshalJSON(r.DependsOn), r.Output, r.LastError,
 		r.CostUSD, r.InputTokens, r.OutputTokens, r.DurationMS, r.CreatedBy, "", "", formatTime(r.CreatedAt), formatTime(r.UpdatedAt),
-		archivedAt,
+		archivedAt, r.ClaudeSessionID,
 	)
 	return r, err
 }
 
-const runSelectCols = `id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at, archived_at`
+const runSelectCols = `id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at, archived_at, claude_session_id`
 
 func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	var r Run
@@ -91,7 +91,7 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &runMode, &r.Label, &r.Goal, &turnsJSON, &mode,
 		&r.AgentCLI, &r.Model, &status, &r.Priority, &r.ClaimedBy, &r.WorktreePath,
 		&r.BranchName, &r.VerifyCmd, &depsJSON, &r.Output, &r.LastError,
-		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up, &archived,
+		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up, &archived, &r.ClaudeSessionID,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Run{}, ErrNotFound
@@ -223,7 +223,7 @@ func (s *Store) ClaimNextRunExcluding(ctx context.Context, workerID string, excl
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at, r.archived_at
+		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at, r.archived_at, r.claude_session_id
 		FROM runs r
 		JOIN projects p ON p.id = r.project_id
 		WHERE r.status = 'pending'
@@ -320,12 +320,44 @@ func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int, error) {
 	now := formatTime(time.Now().UTC())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE runs SET status='pending', claimed_by='', updated_at=?
-		WHERE status IN ('claimed','running','verifying')`, now)
+		WHERE status IN ('claimed','running','verifying')
+		   OR (status='waiting_approval' AND NOT EXISTS (
+		       SELECT 1 FROM approvals a WHERE a.run_id = runs.id AND a.status='pending'
+		   ))`, now)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+func (s *Store) SetRunClaudeSessionID(ctx context.Context, id, sessionID string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE runs SET claude_session_id=? WHERE id=?`, strings.TrimSpace(sessionID), id)
+	return err
+}
+
+func (s *Store) ListTerminalRunsForGC(ctx context.Context, projectID string) ([]Run, error) {
+	clauses := []string{"status IN ('done','failed','cancelled')"}
+	var args []any
+	if projectID != "" {
+		clauses = append(clauses, "project_id=?")
+		args = append(args, projectID)
+	}
+	q := `SELECT ` + runSelectCols + ` FROM runs WHERE ` + strings.Join(clauses, " AND ") + ` ORDER BY updated_at ASC`
+	rows, err := s.rdb.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 // RequeueRateLimitedRun suspends an active rate-limited turn back to 'pending' while preserving
@@ -424,7 +456,7 @@ func steerRunTx(ctx context.Context, tx *sql.Tx, r Run, actor, message string) (
 	origStatus := r.Status
 	now := time.Now().UTC()
 	if r.ArchivedAt != nil {
-		if err := unarchiveFamilyTx(ctx, tx, r.ID, formatTime(now)); err != nil {
+		if err := unarchiveFamilyTx(ctx, tx, r.ID); err != nil {
 			return Run{}, err
 		}
 		r.ArchivedAt = nil

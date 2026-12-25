@@ -110,36 +110,37 @@ type RunTurn struct {
 // Run is the single unified execution primitive: top-level human goals, scheduled sweeps,
 // and agent-spawned parallel sub-sessions are all Runs in one flat parent/child hierarchy.
 type Run struct {
-	ID           string      `json:"id"`
-	ProjectID    string      `json:"project_id"`
-	ParentRunID  string      `json:"parent_run_id,omitempty"`
-	Depth        int         `json:"depth"`
-	Mode         RunMode     `json:"mode,omitempty"`
-	Label        string      `json:"label,omitempty"`
-	Goal         string      `json:"goal"`
-	Turns        []RunTurn   `json:"turns,omitempty"`
-	SandboxMode  SandboxMode `json:"sandbox_mode,omitempty"`
-	AgentCLI     string      `json:"agent_cli,omitempty"`
-	Model        string      `json:"model,omitempty"`
-	Status       RunStatus   `json:"status"`
-	Priority     int         `json:"priority"`
-	ClaimedBy    string      `json:"claimed_by,omitempty"`
-	WorktreePath string      `json:"worktree_path,omitempty"`
-	BranchName   string      `json:"branch_name,omitempty"`
-	VerifyCmd    string      `json:"verify_cmd,omitempty"`
-	DependsOn    []string    `json:"depends_on,omitempty"`
-	Output       string      `json:"output,omitempty"`
-	LastError    string      `json:"last_error,omitempty"`
-	CostUSD      float64     `json:"cost_usd"`
-	InputTokens  int64       `json:"input_tokens"`
-	OutputTokens int64       `json:"output_tokens"`
-	DurationMS   int64       `json:"duration_ms"`
-	CreatedBy    string      `json:"created_by"`
-	StartedAt    *time.Time  `json:"started_at,omitempty"`
-	FinishedAt   *time.Time  `json:"finished_at,omitempty"`
-	CreatedAt    time.Time   `json:"created_at"`
-	UpdatedAt    time.Time   `json:"updated_at"`
-	ArchivedAt   *time.Time  `json:"archived_at,omitempty"`
+	ID              string      `json:"id"`
+	ProjectID       string      `json:"project_id"`
+	ParentRunID     string      `json:"parent_run_id,omitempty"`
+	Depth           int         `json:"depth"`
+	Mode            RunMode     `json:"mode,omitempty"`
+	Label           string      `json:"label,omitempty"`
+	Goal            string      `json:"goal"`
+	Turns           []RunTurn   `json:"turns,omitempty"`
+	SandboxMode     SandboxMode `json:"sandbox_mode,omitempty"`
+	AgentCLI        string      `json:"agent_cli,omitempty"`
+	Model           string      `json:"model,omitempty"`
+	Status          RunStatus   `json:"status"`
+	Priority        int         `json:"priority"`
+	ClaimedBy       string      `json:"claimed_by,omitempty"`
+	WorktreePath    string      `json:"worktree_path,omitempty"`
+	BranchName      string      `json:"branch_name,omitempty"`
+	VerifyCmd       string      `json:"verify_cmd,omitempty"`
+	DependsOn       []string    `json:"depends_on,omitempty"`
+	Output          string      `json:"output,omitempty"`
+	LastError       string      `json:"last_error,omitempty"`
+	CostUSD         float64     `json:"cost_usd"`
+	InputTokens     int64       `json:"input_tokens"`
+	OutputTokens    int64       `json:"output_tokens"`
+	DurationMS      int64       `json:"duration_ms"`
+	CreatedBy       string      `json:"created_by"`
+	StartedAt       *time.Time  `json:"started_at,omitempty"`
+	FinishedAt      *time.Time  `json:"finished_at,omitempty"`
+	CreatedAt       time.Time   `json:"created_at"`
+	UpdatedAt       time.Time   `json:"updated_at"`
+	ArchivedAt      *time.Time  `json:"archived_at,omitempty"`
+	ClaudeSessionID string      `json:"claude_session_id,omitempty"`
 }
 
 // Post is a unified entry on the shared blackboard and peer-to-peer team mailbox.

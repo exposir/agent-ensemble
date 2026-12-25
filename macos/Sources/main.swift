@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 macOS AppKit、WebKit（WKWebView）、Foundation 及包内嵌的 Contents/MacOS/ensemble 二进制
-// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏
+// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏（含外链系统浏览器跳转、守护进程恢复自动重载与 Slim 探活）
 // [POS]: macos/Sources 的原生桌面壳入口，连接 macOS 窗口生命周期、暗色标题栏与本地 Web 控制平面
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import AppKit
@@ -8,6 +8,7 @@ import WebKit
 
 private let daemonAddr = "127.0.0.1:7337"
 private let daemonOrigin = "http://\(daemonAddr)"
+private let daemonProbeURL = "\(daemonOrigin)/api/overview?slim=1"
 
 struct OverviewProbe: Decodable {
     struct Stats: Decodable {
@@ -25,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var pollTimer: Timer?
     private var childDaemon: Process?
     private var loadedDashboard = false
+    private var daemonWasOffline = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -147,6 +149,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
 
+    // MARK: - External Links & Attachment Windows
+
+    private func isDaemonURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return false
+        }
+        let host = url.host?.lowercased() ?? ""
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return (host == "127.0.0.1" || host == "localhost") && port == 7337
+    }
+
+    private func openInDefaultBrowser(_ url: URL) {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" else {
+            return
+        }
+        _ = NSWorkspace.shared.open(url)
+    }
+
+    // Handle `target="_blank"` links (attachments, external references) instead of dropping them
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            openInDefaultBrowser(url)
+        }
+        return nil
+    }
+
+    // Keep internal daemon navigation in-app; bounce external http(s) links to system browser
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if isDaemonURL(url) {
+            decisionHandler(.allow)
+            return
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" {
+            openInDefaultBrowser(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
     private func loadBootSplash(_ text: String) {
         let html = """
         <!doctype html>
@@ -189,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func probeOverview(completion: @escaping (OverviewProbe?) -> Void) {
-        guard let url = URL(string: "\(daemonOrigin)/api/overview") else {
+        guard let url = URL(string: daemonProbeURL) else {
             completion(nil)
             return
         }
@@ -282,9 +339,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         probeOverview { [weak self] probe in
             DispatchQueue.main.async {
                 guard let self = self else { return }
+                guard let probe = probe else {
+                    self.daemonWasOffline = true
+                    self.updateStatusBadge(nil)
+                    return
+                }
+                let recovered = self.daemonWasOffline
+                self.daemonWasOffline = false
                 self.updateStatusBadge(probe)
-                if probe != nil && !self.loadedDashboard {
+                if !self.loadedDashboard {
                     self.openDashboardURL()
+                } else if recovered {
+                    self.webView.reload()
                 }
             }
         }

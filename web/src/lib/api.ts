@@ -1,6 +1,6 @@
 // [INPUT]: 依赖浏览器 fetch API 与 ../types 全量后端响应契约类型
-// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、archiveRun、uploadAttachment、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）
-// [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误提取与 Slim 概览请求头注入
+// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、fetchRunFamily 归档家族、archiveRun、uploadAttachment、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）与 ApiError
+// [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误状态码提取、写请求 CSRF 头注入与 Slim 概览请求头注入
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   Approval,
@@ -13,6 +13,7 @@ import type {
   Post,
   Project,
   Run,
+  RunFamilyDetail,
   RunMode,
   SandboxMode,
   Schedule,
@@ -20,8 +21,45 @@ import type {
   TeamTask,
 } from "../types";
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+function toPlainHeaders(base?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!base) return out;
+  if (Array.isArray(base)) {
+    for (const [k, v] of base) out[k] = v;
+    return out;
+  }
+  if (typeof Headers !== "undefined" && base instanceof Headers) {
+    base.forEach((v, k) => {
+      out[k] = v;
+    });
+    return out;
+  }
+  Object.assign(out, base as Record<string, string>);
+  return out;
+}
+
+function withWriteGuards(init?: RequestInit): RequestInit | undefined {
+  const method = (init?.method || "GET").toUpperCase();
+  if (!WRITE_METHODS.has(method)) return init;
+  const headers = toPlainHeaders(init?.headers);
+  headers["X-Ensemble-CSRF"] = "1";
+  return { ...init, headers };
+}
+
 async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, init);
+  const res = await fetch(path, withWriteGuards(init));
   if (!res.ok) {
     const text = await res.text();
     let msg = text;
@@ -31,7 +69,7 @@ async function requestJSON<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep raw error text
     }
-    throw new Error(msg || `HTTP ${res.status}`);
+    throw new ApiError(msg || `HTTP ${res.status}`, res.status);
   }
   return res.json() as Promise<T>;
 }
@@ -44,6 +82,11 @@ export const api = {
 
   getRun: (id: string) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}`),
+
+  fetchRunFamily: (id: string) =>
+    requestJSON<RunFamilyDetail>(
+      `/api/runs/${encodeURIComponent(id)}?family=1`,
+    ),
 
   archiveRun: (id: string, archived = true) =>
     requestJSON<{ id: string; archived: boolean; affected: number }>(
@@ -189,15 +232,26 @@ export const api = {
       },
     ),
 
-  decideApproval: (
+  decideApproval: async (
     id: string,
     payload: { status: ApprovalStatus; decision: string; note: string },
-  ) =>
-    requestJSON<Approval>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }),
+  ) => {
+    try {
+      return await requestJSON<Approval>(
+        `/api/approvals/${encodeURIComponent(id)}/decide`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        },
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        throw new ApiError("该审批已处理，可能已由他人或自动模式判定", 409);
+      }
+      throw err;
+    }
+  },
 
   setApprovalMode: (mode: ApprovalMode) =>
     requestJSON<{ mode: ApprovalMode }>("/api/settings/approval-mode", {

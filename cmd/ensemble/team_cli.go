@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store、internal/daemon 与标准库 flag、encoding/json、os
-// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、resolveActiveRootID）
+// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、cmdSwarm 含 --turn、resolveActiveRootID）
 // [POS]: cmd/ensemble 的平级多智能体运行时杠杆，供沙盒内 Agent 与人类执行任务池自认领、点对点发信、失败分片补跑与团队收口
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -514,7 +514,7 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 			for _, r := range retried {
 				ids = append(ids, r.ID)
 			}
-			if _, err := waitForRuns(ctx, st, ids, *timeout); err != nil {
+			if _, err := waitForRuns(ctx, st, ids, *timeout, false); err != nil {
 				fatal("%v", err)
 			}
 		}
@@ -547,6 +547,7 @@ func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
 	model := fs.String("model", "", "model override")
 	verifyCmd := fs.String("verify", "", "objective test oracle command")
 	waitFlag := fs.Bool("wait", false, "wait until swarm completes")
+	turnFlag := fs.Bool("turn", false, "with --wait, return once the swarm root yields idle instead of waiting for terminal state")
 	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout when --wait is set")
 	asJSON := fs.Bool("json", false, "output JSON")
 	var taskFlags multiStringFlag
@@ -554,6 +555,9 @@ func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
 	var attachFlags multiStringFlag
 	fs.Var(&attachFlags, "attach", "attach local image/file path (repeatable, max 25MB each)")
 	_ = fs.Parse(args)
+	if strings.TrimSpace(*verifyCmd) != "" {
+		requireHumanOperator("swarm --verify", st.HomeDir())
+	}
 
 	goal := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if len(attachFlags) > 0 {
@@ -594,7 +598,7 @@ func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
 		fmt.Printf("Started leaderless swarm %s (%d equal peers, %d seeded tasks, 0 Lead tokens)\n", root.ID, len(peers), len(tasks))
 	}
 	if *waitFlag {
-		if _, err := waitForRuns(ctx, st, []string{root.ID}, *timeout); err != nil {
+		if _, err := waitForRuns(ctx, st, []string{root.ID}, *timeout, *turnFlag); err != nil {
 			fatal("%v", err)
 		}
 	}

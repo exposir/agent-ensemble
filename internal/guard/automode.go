@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 internal/store 的 Approval 结构与命令文本模式匹配规则
-// [OUTPUT]: 导出 AutoDecision 结构与 EvaluateAutoApproval 自动安全分类器
-// [POS]: internal/guard 的 Auto 审批判定引擎，自动放行常规操作并拦截推送、发布、提权与破坏性指令
+// [OUTPUT]: 导出 AutoDecision、DecisionRequiresHuman 常量与 EvaluateAutoApproval 自动安全分类器
+// [POS]: internal/guard 的 Auto 审批判定引擎，自动放行无宿主命令的常规操作并拦截推送、发布、提权与破坏性指令
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -10,6 +10,8 @@ import (
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
+
+const DecisionRequiresHuman = "requires-human"
 
 // AutoDecision represents the Claude-Code-style Auto Mode classifier verdict for an approval.
 type AutoDecision struct {
@@ -120,6 +122,14 @@ func EvaluateAutoApproval(apr store.Approval) AutoDecision {
 					Reason:   fmt.Sprintf("[auto-mode] Blocked by hard safety boundary (%s)", rule.label),
 				}
 			}
+		}
+	}
+
+	if strings.TrimSpace(apr.ExecCmd) != "" {
+		return AutoDecision{
+			Allow:    false,
+			Decision: DecisionRequiresHuman,
+			Reason:   "[auto-mode] Host exec command requires explicit human approval",
 		}
 	}
 

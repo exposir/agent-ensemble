@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 internal/store 领域模型、本机 peer/claude/sh 子进程执行器与标准库 os/exec、encoding/json
-// [OUTPUT]: 导出 Runner 接口、PeerRunner/ClaudeRunner/ShellRunner、IsRateLimitError 限流分类器、IsDelegateLead 判定器、DefaultEffortForRun 角色分层推理器与 ReadLiveLog
-// [POS]: internal/runner 的智能体执行适配器，注入自治契约环境变量、按角色分配推理强度并流式落盘日志
+// [OUTPUT]: 导出 Runner 接口、Response（含 SessionID）、PeerRunner/ClaudeRunner/ShellRunner、IsRateLimitError 限流分类器、IsDelegateLead 判定器、DefaultEffortForRun 角色分层推理器与 ReadLiveLog
+// [POS]: internal/runner 的智能体执行适配器，注入自治契约环境变量、按角色分配推理强度、持久化 Claude stream-json 会话标识并流式落盘日志
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package runner
 
@@ -51,6 +51,7 @@ type Response struct {
 	InputTokens  int64
 	OutputTokens int64
 	Duration     time.Duration
+	SessionID    string
 }
 
 // Runner launches a live autonomous agent inside its sandboxed work directory.
@@ -646,11 +647,9 @@ func ParseClaudeJSON(raw string) (text string, costUSD float64, inTok, outTok in
 func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
 	args := delegateClaudeArgs(req)
-	args = append(args, "-p", "--output-format", "json", "--permission-mode", "auto")
+	args = append(args, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto")
 	isSteer := len(req.Run.Turns) > 1
-	if isSteer {
-		args = append(args, "--continue")
-	}
+	args = append(args, claudeResumeArgs(req.Run.ClaudeSessionID, isSteer)...)
 	m, eff := splitModelAndEffort(AdaptModelForRequest("claude", req))
 	if m != "" {
 		args = append(args, "--model", m)
@@ -676,7 +675,11 @@ func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	cmd.Stderr = io.MultiWriter(&stderr, logW)
 
 	err := cmd.Run()
-	text, costUSD, inTok, outTok := ParseClaudeJSON(stdout.String())
+	raw := stdout.String()
+	text, costUSD, inTok, outTok, sessionID, streamOK := ParseClaudeStreamJSON(raw)
+	if !streamOK {
+		text, costUSD, inTok, outTok = ParseClaudeJSON(raw)
+	}
 	if text != "" {
 		_, _ = io.WriteString(logW, text+"\n")
 	}
@@ -686,6 +689,7 @@ func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 		InputTokens:  inTok,
 		OutputTokens: outTok,
 		Duration:     time.Since(start),
+		SessionID:    sessionID,
 	}
 	if err != nil {
 		return resp, fmt.Errorf("claude failed: %w: %s", err, trim(stderr.String(), 500))

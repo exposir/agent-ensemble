@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store、internal/daemon、embed 静态资源包与标准库 net/http、compress/gzip
-// [OUTPUT]: 导出 Server、NewServer、ListenAndServe，以及 SPA 静态托管、Slim+Gzip /api/overview、/api/projects、/api/runs 与增量 /api/events SSE 流
+// [INPUT]: 依赖 internal/store、internal/daemon、embed 静态资源包、同包安全中间件与标准库 net/http、compress/gzip、strconv
+// [OUTPUT]: 导出 Server、NewServer、ListenAndServe，以及回环安全中间件、SPA 静态托管、Slim+Gzip /api/overview、/api/projects、/api/runs 与带 Last-Event-ID 续传的 /api/events SSE 流
 // [POS]: internal/web 的 HTTP 控制平面核心服务器，与 handlers_actions.go 共同承载桌面端及浏览器的 API 边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -47,12 +48,12 @@ func NewServer(st *store.Store, d *daemon.Daemon) *Server {
 	return s
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.securityMiddleware(s.mux) }
 
 func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           s.mux,
+		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -397,10 +398,38 @@ func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	ch := s.daemon.Broker().Subscribe()
-	defer s.daemon.Broker().Unsubscribe(ch)
+	broker := s.daemon.Broker()
+	var (
+		ch       chan daemon.Event
+		replay   []daemon.Event
+		replayOK = true
+	)
+	if raw := strings.TrimSpace(r.Header.Get("Last-Event-ID")); raw != "" {
+		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			ch, replay, replayOK = broker.SubscribeFrom(n)
+		} else {
+			ch = broker.Subscribe()
+			replayOK = false
+		}
+	} else {
+		ch = broker.Subscribe()
+	}
+	defer broker.Unsubscribe(ch)
 
 	_, _ = w.Write([]byte("event: connected\ndata: {\"status\":\"ok\"}\n\n"))
+	if !replayOK {
+		resyncEv := daemon.Event{
+			ID:        broker.CurrentID(),
+			Type:      "resync",
+			Timestamp: time.Now().UTC(),
+			Message:   "event stream gap; resync overview required",
+		}
+		_, _ = w.Write([]byte(daemon.MarshalEventSSE(resyncEv)))
+	} else {
+		for _, ev := range replay {
+			_, _ = w.Write([]byte(daemon.MarshalEventSSE(ev)))
+		}
+	}
 	flusher.Flush()
 
 	keepalive := time.NewTicker(20 * time.Second)

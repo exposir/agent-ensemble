@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../store/use-ensemble-store 及 ./ApprovalCard、./AutopilotPanel、./ui/*
-// [OUTPUT]: 导出 RightInspector 右侧多页签检视栏组件（团队进展拓扑树 / 巡航 Autopilot / 共享黑板 / STATE.md 编辑器）
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/utils、../store/use-ensemble-store 及 ./ApprovalCard、./AutopilotPanel、./ui/*
+// [OUTPUT]: 导出 RightInspector 右侧多页签检视栏组件（团队进展拓扑树 / 巡航 Autopilot / 共享黑板 / STATE.md 编辑器），兼容归档家族完整成员与历史黑板注入
 // [POS]: web/src/components 的三栏工作台右侧治理面板，支撑跨会话黑板过滤、零 Token 信号巡航配置与持久记忆文件读写
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useMemo, useState } from "react";
@@ -23,6 +23,7 @@ import {
   cn,
   collectTeamRuns,
   isTerminalStatus,
+  mergeRunScope,
   relTime,
   runRootGoal,
   statusLabel,
@@ -30,6 +31,7 @@ import {
 } from "../lib/utils";
 import {
   useEnsembleStore,
+  useSelectedRunFamily,
   type InspectorTab,
 } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
@@ -54,6 +56,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const selectRun = useEnsembleStore((s) => s.selectRun);
   const boardFilter = useEnsembleStore((s) => s.boardFilter);
   const setBoardFilter = useEnsembleStore((s) => s.setBoardFilter);
+  const familyDetail = useSelectedRunFamily();
   const pushToast = useToastStore((s) => s.pushToast);
 
   // Blackboard compose form
@@ -68,13 +71,25 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const [savedContent, setSavedContent] = useState("");
   const [savingState, setSavingState] = useState(false);
 
-  const curRun = useMemo(
-    () =>
-      overview.runs.find((r) => r.id === selectedRunId) ||
-      (overview.archived_runs || []).find((r) => r.id === selectedRunId) ||
-      null,
-    [overview.runs, overview.archived_runs, selectedRunId],
-  );
+  const curRun = useMemo(() => {
+    const fromActive = overview.runs.find((r) => r.id === selectedRunId);
+    if (fromActive) return fromActive;
+    const fromArchived = (overview.archived_runs || []).find(
+      (r) => r.id === selectedRunId,
+    );
+    if (fromArchived) {
+      if (familyDetail?.run?.id === fromArchived.id) return familyDetail.run;
+      return fromArchived;
+    }
+    if (familyDetail) {
+      if (familyDetail.run?.id === selectedRunId) return familyDetail.run;
+      const member = familyDetail.family_runs.find(
+        (r) => r.id === selectedRunId,
+      );
+      if (member) return member;
+    }
+    return null;
+  }, [overview.runs, overview.archived_runs, familyDetail, selectedRunId]);
 
   const curProj = useMemo(
     () =>
@@ -86,11 +101,18 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     [curRun, overview.projects, selectedProjId],
   );
 
+  const scopeRuns = useMemo(
+    () => mergeRunScope(overview.runs, familyDetail),
+    [overview.runs, familyDetail],
+  );
+  const scopePosts = familyDetail ? familyDetail.posts : overview.posts;
+  const scopeTasks = familyDetail ? familyDetail.tasks : overview.tasks;
+
   const runLabelMap = useMemo(() => {
     const m = new Map<string, string>();
-    for (const r of overview.runs) m.set(r.id, r.label || r.id);
+    for (const r of scopeRuns) m.set(r.id, r.label || r.id);
     return m;
-  }, [overview.runs]);
+  }, [scopeRuns]);
 
   const pendingApprovals = useMemo(
     () => (overview.approvals || []).filter((a) => a.status === "pending"),
@@ -173,8 +195,8 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
 
   // Execution steps for current run family (recursive across arbitrary team depth)
   const familySteps = useMemo(
-    () => collectTeamRuns(overview.runs, curRun),
-    [curRun, overview.runs],
+    () => collectTeamRuns(scopeRuns, curRun),
+    [curRun, scopeRuns],
   );
 
   const doneSteps = familySteps.filter((s) => s.status === "done").length;
@@ -186,7 +208,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   // Filtered Blackboard posts
   const filteredPosts = useMemo(() => {
     const q = boardFilter.trim().toLowerCase();
-    return (overview.posts || []).filter((p) => {
+    return (scopePosts || []).filter((p) => {
       if (!q) return true;
       return (
         (p.body || "").toLowerCase().includes(q) ||
@@ -196,7 +218,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
         (runLabelMap.get(p.from_run) || p.from_run).toLowerCase().includes(q)
       );
     });
-  }, [boardFilter, overview.posts, runLabelMap]);
+  }, [boardFilter, scopePosts, runLabelMap]);
 
   const workspaceSchedules = useMemo(() => {
     const all = overview.schedules || [];
@@ -232,7 +254,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       id: "board",
       label: "黑板",
       icon: MessageSquareMore,
-      badge: overview.posts.length || undefined,
+      badge: scopePosts.length || undefined,
     },
     { id: "state", label: "STATE.md", icon: FileText },
   ];
@@ -311,6 +333,9 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
               <div className="mb-2 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <MicroLabel>当前任务拓扑</MicroLabel>
+                  {curRun?.archived_at && (
+                    <Badge tone="neutral">已归档 · 只读</Badge>
+                  )}
                   {familySteps.length > 0 && (
                     <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
                       {doneSteps}/{familySteps.length} · {pct}%
@@ -335,12 +360,12 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                     {familySteps.map((s) => {
                       const active = s.id === selectedRunId;
                       const isLead = s.depth === 0;
-                      const mailCnt = (overview.posts || []).filter(
+                      const mailCnt = (scopePosts || []).filter(
                         (p) =>
                           p.kind !== "decision" &&
                           (p.from_run === s.id || p.to_run === s.id),
                       ).length;
-                      const ownedTask = (overview.tasks || []).find(
+                      const ownedTask = (scopeTasks || []).find(
                         (t) => t.owner_run_id === s.id,
                       );
                       return (

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store、internal/daemon、internal/guard、internal/runner、internal/sandbox、internal/web 与信号监听库
-// [OUTPUT]: 提供黑板通信、Auto/手动审批网关、STATE.md、定时与信号巡航调度及守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
+// [OUTPUT]: 提供黑板通信、Auto/手动审批网关（沙盒拒绝 --exec 且 Auto 不执行宿主命令）、STATE.md、定时与信号巡航调度及守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
 // [POS]: cmd/ensemble 的协作治理与宿主服务入口，负责启动 HTTP/SSE 控制平面与后台 Daemon 主循环
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -143,6 +144,9 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 	if *title == "" && fs.NArg() > 0 {
 		*title = strings.Join(fs.Args(), " ")
 	}
+	if reason := approveExecBlockedReason(*execCmd, *execDir, st.HomeDir()); reason != "" {
+		fatal("approve --exec/--dir is blocked inside agent sandboxes (%s); submit a plain approval and let a human run `ensemble decide`", reason)
+	}
 	var pid string
 	if *projName != "" {
 		if p, err := st.GetProject(ctx, *projName); err == nil {
@@ -176,16 +180,14 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 	}
 	if st.GetApprovalMode(ctx) == store.ApprovalModeAuto {
 		dec := guard.EvaluateAutoApproval(apr)
-		if !dec.Allow {
-			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalRejected, dec.Decision, dec.Reason, "")
-		} else if apr.ExecCmd == "" {
-			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalApproved, dec.Decision, dec.Reason, "")
-		} else if os.Getenv("ENSEMBLE_RUN_ID") == "" {
-			out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
-			if execErr != nil {
-				out = strings.TrimSpace(out + "\n(host exec error: " + execErr.Error() + ")")
+		if dec.Decision != guard.DecisionRequiresHuman {
+			status := store.ApprovalRejected
+			if dec.Allow && apr.ExecCmd == "" {
+				status = store.ApprovalApproved
 			}
-			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalApproved, dec.Decision, dec.Reason, out)
+			if claimed, cerr := st.ClaimApproval(ctx, apr.ID, status, dec.Decision, dec.Reason); cerr == nil {
+				_, _ = st.FinalizeApproval(ctx, claimed.ID, "")
+			}
 		}
 	}
 	if !*waitFlag {
@@ -263,7 +265,7 @@ func cmdInbox(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdDecide(ctx context.Context, st *store.Store, args []string) {
-	requireHumanOperator("decide")
+	requireHumanOperator("decide", st.HomeDir())
 	if len(args) < 1 {
 		fatal("usage: ensemble decide <apr_id> --approve|--reject [--choice X] [--note ...]")
 	}
@@ -293,8 +295,15 @@ func cmdDecide(ctx context.Context, st *store.Store, args []string) {
 		}
 	}
 
+	claimed, err := st.ClaimApproval(ctx, id, status, *choice, *note)
+	if err != nil {
+		if errors.Is(err, store.ErrApprovalAlreadyDecided) {
+			fatal("approval %s is already decided", id)
+		}
+		fatal("%v", err)
+	}
 	var execOut string
-	if status == store.ApprovalApproved && apr.ExecCmd != "" {
+	if claimed.Status == store.ApprovalApproved && apr.ExecCmd != "" {
 		out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
 		execOut = out
 		if execErr != nil {
@@ -302,7 +311,7 @@ func cmdDecide(ctx context.Context, st *store.Store, args []string) {
 		}
 	}
 
-	out, err := st.DecideApproval(ctx, id, status, *choice, *note, execOut)
+	out, err := st.FinalizeApproval(ctx, claimed.ID, execOut)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -355,6 +364,9 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 		goal := fs.String("goal", "", "recurring goal (or trailing positional text)")
 		verify := fs.String("verify", "", "optional verify command")
 		_ = fs.Parse(args[1:])
+		if strings.TrimSpace(*verify) != "" {
+			requireHumanOperator("schedule add --verify", st.HomeDir())
+		}
 		if *goal == "" && fs.NArg() > 0 {
 			*goal = strings.Join(fs.Args(), " ")
 		}

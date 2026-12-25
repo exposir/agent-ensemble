@@ -1,7 +1,8 @@
-// [INPUT]: 依赖 zustand、zustand/middleware（persist）与 ../types 领域实体及 SseEvent 类型
-// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、liveHeadlines、子智能体折叠隐藏偏好与 O(1) applySseEvent 增量合并器）
-// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览与 SSE 增量实体流
+// [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo 与 ../types 领域实体及 SseEvent 类型
+// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠隐藏偏好与 O(1) applySseEvent 增量合并器）及 useSelectedRunFamily 选择器
+// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流与归档家族按需加载
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+import { useMemo } from "react";
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 
@@ -45,6 +46,7 @@ import type {
   OverviewData,
   OverviewStats,
   Run,
+  RunFamilyDetail,
   RunMode,
   SandboxMode,
   SseDeltaEvent,
@@ -129,11 +131,13 @@ interface EnsembleState {
   // Live server data (not persisted to localStorage)
   overview: OverviewData;
   fullRunsById: Record<string, Run>;
+  runFamilyById: Record<string, RunFamilyDetail>;
   liveHeadlines: Record<string, string>;
   sseConnected: boolean;
   setOverview: (data: OverviewData) => void;
   applySseEvent: (ev: SseDeltaEvent) => boolean;
   cacheFullRun: (run: Run) => void;
+  cacheRunFamily: (runId: string, detail: RunFamilyDetail) => void;
   setSseConnected: (connected: boolean) => void;
 
   // Navigation & UI Preferences (persisted)
@@ -196,6 +200,7 @@ export const useEnsembleStore = create<EnsembleState>()(
     (set, get) => ({
       overview: emptyOverview,
       fullRunsById: {},
+      runFamilyById: {},
       liveHeadlines: {},
       sseConnected: false,
       setOverview: (data) => {
@@ -205,6 +210,11 @@ export const useEnsembleStore = create<EnsembleState>()(
         const archivedRuns = Array.isArray(data?.archived_runs)
           ? data.archived_runs
           : [];
+        const archivedRootIds = new Set(archivedRuns.map((r) => r.id));
+        const nextFamily: Record<string, RunFamilyDetail> = {};
+        for (const [id, fam] of Object.entries(cur.runFamilyById || {})) {
+          if (archivedRootIds.has(id)) nextFamily[id] = fam;
+        }
         const baseStats = data?.stats || emptyOverview.stats;
         const normalized: OverviewData = {
           approval_mode: data?.approval_mode === "manual" ? "manual" : "auto",
@@ -256,6 +266,7 @@ export const useEnsembleStore = create<EnsembleState>()(
         }
         set({
           overview: normalized,
+          runFamilyById: nextFamily,
           liveHeadlines: {
             ...cur.liveHeadlines,
             ...(data?.live_headlines || {}),
@@ -269,6 +280,28 @@ export const useEnsembleStore = create<EnsembleState>()(
         set((s) => ({
           fullRunsById: { ...s.fullRunsById, [run.id]: run },
         })),
+      cacheRunFamily: (runId, detail) => {
+        const run = detail?.run;
+        if (!run) return;
+        const familyRuns = Array.isArray(detail.family_runs) && detail.family_runs.length > 0
+          ? detail.family_runs
+          : [run];
+        const normalized: RunFamilyDetail = {
+          run,
+          family_runs: familyRuns.some((r) => r.id === run.id)
+            ? familyRuns
+            : [run, ...familyRuns],
+          tasks: Array.isArray(detail.tasks) ? detail.tasks : [],
+          posts: Array.isArray(detail.posts) ? detail.posts : [],
+        };
+        set((s) => ({
+          runFamilyById: { ...s.runFamilyById, [runId]: normalized },
+          fullRunsById: {
+            ...s.fullRunsById,
+            ...Object.fromEntries(normalized.family_runs.map((r) => [r.id, r])),
+          },
+        }));
+      },
       applySseEvent: (ev) => {
         if (!ev || typeof ev !== "object") return false;
         const cur = get();
@@ -592,3 +625,22 @@ export const useEnsembleStore = create<EnsembleState>()(
     },
   ),
 );
+
+export function useSelectedRunFamily(): RunFamilyDetail | null {
+  const overview = useEnsembleStore((s) => s.overview);
+  const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
+  const runFamilyById = useEnsembleStore((s) => s.runFamilyById);
+
+  return useMemo(() => {
+    if (!selectedRunId) return null;
+    const archived = overview.archived_runs || [];
+    if (archived.some((r) => r.id === selectedRunId)) {
+      return runFamilyById[selectedRunId] || null;
+    }
+    for (const root of archived) {
+      const fam = runFamilyById[root.id];
+      if (fam?.family_runs?.some((r) => r.id === selectedRunId)) return fam;
+    }
+    return null;
+  }, [overview.archived_runs, runFamilyById, selectedRunId]);
+}

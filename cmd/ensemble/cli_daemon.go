@@ -1,0 +1,148 @@
+// [INPUT]: 依赖 internal/store、标准库 bytes、encoding/json、flag、fmt、io、net/http、net/url、os、path/filepath、strconv、strings、syscall、time
+// [OUTPUT]: 提供 parseFlagsAnywhere 通用后置 flag 重排器，以及经本地 daemon HTTP API 执行 archive/steer 的优先通路
+// [POS]: cmd/ensemble 的远程控制客户端层，使 CLI 变更复用 daemon 校验与 SSE 广播并在 daemon 未起时回退直写
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/exposir/agent-ensemble/internal/store"
+)
+
+// parseFlagsAnywhere reorders interspersed flags and positional arguments so trailing flags
+// such as `archive <id> --unarchive` and `show <id> --turns --json` take effect.
+func parseFlagsAnywhere(fs *flag.FlagSet, args []string) []string {
+	var flagArgs, positionals []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if a == "-" || !strings.HasPrefix(a, "-") {
+			positionals = append(positionals, a)
+			continue
+		}
+		flagArgs = append(flagArgs, a)
+		name := strings.TrimLeft(a, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flagArgs = append(flagArgs, args[i])
+		}
+	}
+	_ = fs.Parse(append(flagArgs, positionals...))
+	return fs.Args()
+}
+
+func daemonBaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("ENSEMBLE_DAEMON_ADDR")); v != "" {
+		if strings.HasPrefix(v, "http://") || strings.HasPrefix(v, "https://") {
+			return strings.TrimRight(v, "/")
+		}
+		return "http://" + strings.TrimRight(v, "/")
+	}
+	return "http://127.0.0.1:7337"
+}
+
+func daemonPIDRunning(homeDir string) bool {
+	raw, err := os.ReadFile(filepath.Join(homeDir, "daemon.pid"))
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	err = syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+func postLocalDaemon(ctx context.Context, homeDir, path string, payload any) (int, []byte, http.Header, error) {
+	if !daemonPIDRunning(homeDir) {
+		return 0, nil, nil, errors.New("daemon not running")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, daemonBaseURL()+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Ensemble-CSRF", "1")
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	return resp.StatusCode, raw, resp.Header, nil
+}
+
+func daemonHTTPError(status int, raw []byte) error {
+	var e struct {
+		Error string `json:"error"`
+	}
+	msg := strings.TrimSpace(string(raw))
+	if json.Unmarshal(raw, &e) == nil && e.Error != "" {
+		msg = e.Error
+	}
+	return fmt.Errorf("daemon rejected request (%d): %s", status, msg)
+}
+
+func tryDaemonArchive(ctx context.Context, st *store.Store, id string, archived bool) (bool, int, error) {
+	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(id)+"/archive", map[string]bool{"archived": archived})
+	if err != nil {
+		return false, 0, nil
+	}
+	if status != http.StatusOK {
+		return true, 0, daemonHTTPError(status, raw)
+	}
+	var out struct {
+		Affected int `json:"affected"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return true, out.Affected, nil
+}
+
+func tryDaemonSteer(ctx context.Context, st *store.Store, id, message string) (bool, store.Run, bool, error) {
+	status, raw, hdr, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(id)+"/steer", map[string]string{"message": message})
+	if err != nil {
+		return false, store.Run{}, false, nil
+	}
+	if status != http.StatusOK {
+		return true, store.Run{}, false, daemonHTTPError(status, raw)
+	}
+	var out store.Run
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return true, store.Run{}, false, fmt.Errorf("decode daemon steer response: %w", err)
+	}
+	return true, out, hdr.Get("X-Ensemble-Queued") == "1", nil
+}

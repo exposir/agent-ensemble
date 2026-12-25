@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store、internal/daemon、internal/runner、internal/sandbox、internal/service 与标准库 flag/json
-// [OUTPUT]: 提供会话生命周期、Git 隔离沙盒、launchd 服务与资源计量 CLI 子命令（steer、wait、runs、logs、diff、land、clean、gc、service、meter）
+// [OUTPUT]: 提供会话生命周期、终态感知等待（waitForRuns 区分 Chief 与 team/swarm 根）、归档候选 GC、Git 隔离沙盒、launchd 服务与资源计量 CLI 子命令（steer、wait、runs、logs、diff、land、clean、gc、service、meter）
 // [POS]: cmd/ensemble 的运行态与沙盒操作执行器，由 main.go 的 runMain 分发调用
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -21,17 +21,18 @@ import (
 )
 
 func cmdSteer(ctx context.Context, st *store.Store, args []string) {
-	if len(args) < 1 {
-		fatal("usage: ensemble steer <run_id> [--wait] [--timeout 30m] \"<follow-up>\"")
-	}
-	id := args[0]
 	fs := flag.NewFlagSet("steer", flag.ExitOnError)
 	waitFlag := fs.Bool("wait", false, "block until steered turn completes")
+	turnFlag := fs.Bool("turn", false, "with --wait, return once the next turn settles to idle (skip terminal wait for team/swarm roots)")
 	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout")
 	var attachFlags multiStringFlag
 	fs.Var(&attachFlags, "attach", "attach local image/file path (repeatable, max 25MB each)")
-	_ = fs.Parse(args[1:])
-	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	pos := parseFlagsAnywhere(fs, args)
+	if len(pos) < 1 {
+		fatal("usage: ensemble steer <run_id> [--wait] [--turn] [--timeout 30m] \"<follow-up>\"")
+	}
+	id := pos[0]
+	msg := strings.TrimSpace(strings.Join(pos[1:], " "))
 	if len(attachFlags) > 0 {
 		enriched, aerr := appendCLIAttachments(st.HomeDir(), msg, attachFlags)
 		if aerr != nil {
@@ -42,16 +43,32 @@ func cmdSteer(ctx context.Context, st *store.Store, args []string) {
 	if msg == "" {
 		fatal("steer message is required")
 	}
-	r, err := st.SteerRun(ctx, id, msg)
-	if err != nil {
-		fatal("%v", err)
+	var (
+		r      store.Run
+		queued bool
+	)
+	if handled, out, q, derr := tryDaemonSteer(ctx, st, id, msg); handled {
+		if derr != nil {
+			fatal("%v", derr)
+		}
+		r, queued = out, q
+	} else {
+		out, err := st.SteerRun(ctx, id, msg)
+		if err != nil {
+			fatal("%v", err)
+		}
+		r = out
+		daemon.NotifyDaemonSocket(st.HomeDir())
 	}
-	daemon.NotifyDaemonSocket(st.HomeDir())
 	if !*waitFlag {
-		fmt.Printf("Steered %s (priority=%d, worktree=%s)\n", r.ID, r.Priority, r.WorktreePath)
+		if queued {
+			fmt.Printf("Queued follow-up to active Session Lead %s (priority=%d)\n", r.ID, r.Priority)
+		} else {
+			fmt.Printf("Steered %s (priority=%d, worktree=%s)\n", r.ID, r.Priority, r.WorktreePath)
+		}
 		return
 	}
-	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout)
+	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout, *turnFlag)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -70,11 +87,12 @@ func cmdWait(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("wait", flag.ExitOnError)
 	timeout := fs.Duration("timeout", 30*time.Minute, "max wait duration")
 	teamFlag := fs.Bool("team", false, "wait until entire team converges (all teammates settled & tasks closed)")
+	turnFlag := fs.Bool("turn", false, "return when idle after the current turn instead of waiting for team/swarm terminal state")
 	asJSON := fs.Bool("json", false, "output JSON array")
-	_ = fs.Parse(args)
-	ids := fs.Args()
+	pos := parseFlagsAnywhere(fs, args)
+	ids := pos
 	if len(ids) == 0 {
-		fatal("usage: ensemble wait [--team] [--timeout 30m] <run_id...>")
+		fatal("usage: ensemble wait [--team] [--turn] [--timeout 30m] <run_id...>")
 	}
 	var (
 		res []store.Run
@@ -83,7 +101,7 @@ func cmdWait(ctx context.Context, st *store.Store, args []string) {
 	if *teamFlag {
 		res, err = waitForTeamRuns(ctx, st, ids, *timeout)
 	} else {
-		res, err = waitForRuns(ctx, st, ids, *timeout)
+		res, err = waitForRuns(ctx, st, ids, *timeout, *turnFlag)
 	}
 	if err != nil {
 		fatal("%v", err)
@@ -138,7 +156,21 @@ func waitForTeamRuns(ctx context.Context, st *store.Store, ids []string, timeout
 	}
 }
 
-func waitForRuns(ctx context.Context, st *store.Store, ids []string, timeout time.Duration) ([]store.Run, error) {
+func runWaitSettled(r store.Run, turnOnly bool) bool {
+	if r.Status.IsTerminal() {
+		return true
+	}
+	turnSettled := r.Status == store.RunIdle && len(r.Turns) > 0 && r.Turns[len(r.Turns)-1].FinishedAt != nil
+	if !turnSettled {
+		return false
+	}
+	if !turnOnly && r.Depth == 0 && (r.Mode == store.RunModeTeam || r.Mode == store.RunModeSwarm) {
+		return false
+	}
+	return true
+}
+
+func waitForRuns(ctx context.Context, st *store.Store, ids []string, timeout time.Duration, turnOnly bool) ([]store.Run, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		out := make([]store.Run, 0, len(ids))
@@ -149,8 +181,7 @@ func waitForRuns(ctx context.Context, st *store.Store, ids []string, timeout tim
 				return nil, err
 			}
 			out = append(out, r)
-			turnSettled := r.Status == store.RunIdle && len(r.Turns) > 0 && r.Turns[len(r.Turns)-1].FinishedAt != nil
-			if !r.Status.IsTerminal() && !turnSettled {
+			if !runWaitSettled(r, turnOnly) {
 				allDone = false
 			}
 		}
@@ -313,7 +344,7 @@ func cmdDiff(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdLand(ctx context.Context, st *store.Store, args []string) {
-	requireHumanOperator("land")
+	requireHumanOperator("land", st.HomeDir())
 	fs := flag.NewFlagSet("land", flag.ExitOnError)
 	msg := fs.String("message", "", "commit message if uncommitted edits exist or merge commit needed")
 	keep := fs.Bool("keep", false, "keep worktree after landing instead of cleaning it up")
@@ -361,7 +392,7 @@ func cmdLand(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdClean(ctx context.Context, st *store.Store, args []string) {
-	requireHumanOperator("clean")
+	requireHumanOperator("clean", st.HomeDir())
 	fs := flag.NewFlagSet("clean", flag.ExitOnError)
 	force := fs.Bool("force", false, "discard unmerged/uncommitted worktree changes")
 	_ = fs.Parse(args)
@@ -387,7 +418,7 @@ func cmdClean(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdGC(ctx context.Context, st *store.Store, args []string) {
-	requireHumanOperator("gc")
+	requireHumanOperator("gc", st.HomeDir())
 	fs := flag.NewFlagSet("gc", flag.ExitOnError)
 	projName := fs.String("project", "", "optional project filter")
 	force := fs.Bool("force", false, "remove terminal worktrees even if unmerged")
@@ -401,13 +432,13 @@ func cmdGC(ctx context.Context, st *store.Store, args []string) {
 		}
 		pid = p.ID
 	}
-	runs, err := st.ListRuns(ctx, pid, "", 500)
+	runs, err := st.ListTerminalRunsForGC(ctx, pid)
 	if err != nil {
 		fatal("%v", err)
 	}
 	cleaned, skipped := 0, 0
 	for _, r := range runs {
-		if !r.Status.IsTerminal() || !sandbox.IsManagedWorktreePath(st.HomeDir(), r.WorktreePath) {
+		if !sandbox.IsManagedWorktreePath(st.HomeDir(), r.WorktreePath) {
 			continue
 		}
 		var repoRoot string
@@ -427,7 +458,7 @@ func cmdGC(ctx context.Context, st *store.Store, args []string) {
 }
 
 func cmdService(st *store.Store, args []string) {
-	requireHumanOperator("service")
+	requireHumanOperator("service", st.HomeDir())
 	sub := "status"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {

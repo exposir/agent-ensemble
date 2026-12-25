@@ -1,5 +1,5 @@
 // [INPUT]: 无外部运行时依赖，映射后端 internal/store 与 internal/daemon JSON 传输契约
-// [OUTPUT]: 导出 Project、Run、RunTurn、Post、TeamTask、Approval、Schedule、OverviewData、SseEvent 与 AttachmentMeta 等前端全量类型
+// [OUTPUT]: 导出 Project、Run、RunFamilyDetail、RunTurn、Post、TeamTask、Approval、Schedule、OverviewData、SseEvent 与 AttachmentMeta 等前端全量类型
 // [POS]: web/src 的前端类型真源，约束 API 客户端、Zustand 状态树与全部 UI 组件的数据边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 export type RunMode = "chief" | "team" | "swarm" | "solo";
@@ -229,6 +229,13 @@ export interface DiffReport {
   patch?: string;
   has_changes: boolean;
   exists: boolean;
+}
+
+export interface RunFamilyDetail {
+  run: Run;
+  family_runs: Run[];
+  tasks: TeamTask[];
+  posts: Post[];
 }
 
 export interface LiveLogResponse {

@@ -52,6 +52,8 @@ func TestEvaluateDelegateHookBashAllowlist(t *testing.T) {
 		`ensemble peers | head -n 5 && ensemble task list`,
 		"ensemble spawn --label researcher --sandbox readonly \"Investigate repo:\n1. Check tag table\n2. Verify whitelist\"",
 		"ensemble task add --title \"Multi-line\" 'Step 1: inspect\nStep 2: summarize'",
+		`ensemble approve --title "Need human decision" --recommend A`,
+		`ensemble task add --title "approve --exec wording must stay safe" "body"`,
 	}
 	for _, cmd := range allowed {
 		if d := runDelegateBash(t, cmd); !d.Allow {
@@ -114,6 +116,10 @@ func TestEvaluateDelegateHookBashDeniesSearchExecAndInjection(t *testing.T) {
 		`ensemble task add "oops`,
 		`ensemble peers | head -n`,
 		`ensemble peers | tail -n +2 /etc/passwd`,
+		`ensemble approve --title "Escalate" --exec "git push origin HEAD"`,
+		`ensemble approve --title "Escalate" --exec="id"`,
+		`ensemble approve --dir /tmp --title "Escalate"`,
+		`ensemble --home /tmp/ens approve --title "Escalate" --exec id`,
 	}
 	for _, cmd := range denied {
 		d := runDelegateBash(t, cmd)
@@ -338,5 +344,24 @@ func TestBuildWorkerEnvResolvesClaudeAndStripsInheritedDelegateVars(t *testing.T
 		if _, exists := m[k]; exists {
 			t.Fatalf("inherited %s must be stripped from worker env, got %q", k, m[k])
 		}
+	}
+}
+
+func TestDelegateBlocksVerifyFlagAcrossEnsembleSubcommands(t *testing.T) {
+	blocked := []string{
+		`ensemble spawn --sandbox readonly --verify "id" "hi"`,
+		`ensemble spawn --verify=id "hi"`,
+		`ensemble chief -verify "touch /tmp/pwn" "hi"`,
+		`ensemble schedule add --name x --verify "id" "hi"`,
+		`ensemble approve --title x --exec "id"`,
+		`ensemble approve --title x --dir=/tmp`,
+	}
+	for _, cmd := range blocked {
+		if validateDelegateBash(cmd, 0) {
+			t.Fatalf("expected delegate bash guard to block %q", cmd)
+		}
+	}
+	if !validateDelegateBash(`ensemble spawn --sandbox worktree --label w1 "do task"`, 0) {
+		t.Fatalf("expected normal ensemble spawn without --verify to be allowed")
 	}
 }

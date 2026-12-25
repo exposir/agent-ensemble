@@ -22,6 +22,18 @@ import (
 	"github.com/exposir/agent-ensemble/internal/web"
 )
 
+func postWithCSRF(url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("X-Ensemble-CSRF", "1")
+	return http.DefaultClient.Do(req)
+}
+
 func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
@@ -72,9 +84,9 @@ func TestLiveEndToEndHighAgencyWorkflow(t *testing.T) {
 		`test "${ENSEMBLE_DEPTH:-}" = "0"`,
 		`printf "\n- Verified live shell agency (ref: e2e:1)\n" >> "` + stateFile + `"`,
 		`PAYLOAD='{"project_id":"` + proj.ID + `","parent_run_id":"'"$ENSEMBLE_RUN_ID"'","depth":1,"label":"child","goal":"echo child-depth-$ENSEMBLE_DEPTH"}'`,
-		`curl -sf -X POST "` + ts.URL + `/api/runs" -H "Content-Type: application/json" -d "$PAYLOAD" >/dev/null`,
+		`curl -sf -X POST "` + ts.URL + `/api/runs" -H "Content-Type: application/json" -H "X-Ensemble-CSRF: 1" -d "$PAYLOAD" >/dev/null`,
 		`POST_BODY='{"project_id":"` + proj.ID + `","channel":"e2e","from_run":"'"$ENSEMBLE_RUN_ID"'","tag":"finding","ref":"e2e:1","body":"parent completed and spawned child"}'`,
-		`curl -sf -X POST "` + ts.URL + `/api/board" -H "Content-Type: application/json" -d "$POST_BODY" >/dev/null`,
+		`curl -sf -X POST "` + ts.URL + `/api/board" -H "Content-Type: application/json" -H "X-Ensemble-CSRF: 1" -d "$POST_BODY" >/dev/null`,
 		`echo "PARENT_OK"`,
 	}, "\n")
 
@@ -224,7 +236,7 @@ func TestFullWorktreeSteerDiffLandAndGCWorkflow(t *testing.T) {
 	}
 
 	// Turn 2: Steer via HTTP API to add step2.txt in the SAME worktree.
-	steerRes, err := http.Post(ts.URL+"/api/runs/"+r1.ID+"/steer", "application/json",
+	steerRes, err := postWithCSRF(ts.URL+"/api/runs/"+r1.ID+"/steer", "application/json",
 		strings.NewReader(`{"message":"test -f step1.txt && printf \"turn-2\\n\" > step2.txt && echo TURN2_DONE"}`))
 	if err != nil || steerRes.StatusCode != 200 {
 		t.Fatalf("steer failed: resp=%v err=%v", steerRes, err)
@@ -254,7 +266,7 @@ func TestFullWorktreeSteerDiffLandAndGCWorkflow(t *testing.T) {
 	runMain([]string{"--home", homeDir, "diff", "--stat", r1.ID})
 
 	// Land worktree into main repo via HTTP API (auto-commits and cleans worktree).
-	landRes, err := http.Post(ts.URL+"/api/runs/"+r1.ID+"/land", "application/json", strings.NewReader(`{"cleanup":true}`))
+	landRes, err := postWithCSRF(ts.URL+"/api/runs/"+r1.ID+"/land", "application/json", strings.NewReader(`{"cleanup":true}`))
 	if err != nil || landRes.StatusCode != 200 {
 		t.Fatalf("land API failed: resp=%v err=%v", landRes, err)
 	}
@@ -567,7 +579,7 @@ func TestSpawnEachHomogeneousShardsAndTeamRetryFailedCLIAndHTTP(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Post(ts.URL+"/api/runs/"+root.ID+"/retry-failed", "application/json", strings.NewReader(`{"message":"Resume beta shard"}`))
+	resp, err := postWithCSRF(ts.URL+"/api/runs/"+root.ID+"/retry-failed", "application/json", strings.NewReader(`{"message":"Resume beta shard"}`))
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /retry-failed failed: resp=%v err=%v", resp, err)
 	}

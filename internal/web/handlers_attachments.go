@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Server、internal/store（HomeDir/NewID）与标准库 net/http、encoding/base64、mime、io、os、path/filepath
-// [OUTPUT]: 提供多模态附件上传（POST /api/attachments，支持 multipart 与 JSON base64，限 25MB）与防穿越安全读取（GET /api/attachments/{file}）
+// [OUTPUT]: 提供多模态附件上传（POST /api/attachments，支持 multipart 与 JSON base64，限 25MB）与带 CSP/nosniff 及位图白名单内联的防穿越读取（GET /api/attachments/{file}）
 // [POS]: internal/web 的本地附件持久化路由层，将图片与文档落盘至 ~/.ensemble/attachments 供多模态 Agent 与前端缩略图共享读取
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -17,6 +17,17 @@ import (
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
+
+const attachmentCSP = "sandbox; default-src 'none'; img-src 'self' data:"
+
+func isInlineSafeBitmapMime(mimeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
 
 const maxAttachmentBytes = 25 << 20 // 25 MB
 
@@ -237,9 +248,19 @@ func (s *Server) handleAttachmentFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", attachmentCSP)
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	if ct := detectAttachmentMime(base, "", nil); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	mimeType := detectAttachmentMime(base, "", nil)
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", mimeType)
+	if !isInlineSafeBitmapMime(mimeType) {
+		disp := mime.FormatMediaType("attachment", map[string]string{"filename": base})
+		if disp == "" {
+			disp = fmt.Sprintf("attachment; filename=%q", base)
+		}
+		w.Header().Set("Content-Disposition", disp)
 	}
 	http.ServeFile(w, r, absPath)
 }

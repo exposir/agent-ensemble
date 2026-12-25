@@ -24,6 +24,18 @@ import (
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
+func postWithCSRF(url, contentType string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(http.MethodPost, url, body)
+	if err != nil {
+		return nil, err
+	}
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	req.Header.Set("X-Ensemble-CSRF", "1")
+	return http.DefaultClient.Do(req)
+}
+
 func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	st, err := store.Open(t.TempDir())
 	if err != nil {
@@ -49,7 +61,7 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 
 	// 2. Register project via API & inspect + update native STATE.md.
 	workDir := t.TempDir()
-	resp2, err := http.Post(ts.URL+"/api/projects", "application/json",
+	resp2, err := postWithCSRF(ts.URL+"/api/projects", "application/json",
 		bytes.NewBufferString(`{"name":"webdemo","path":"`+workDir+`","sandbox_mode":"readonly"}`))
 	if err != nil || resp2.StatusCode != http.StatusCreated {
 		t.Fatalf("create project failed: resp=%v err=%v", resp2, err)
@@ -61,6 +73,7 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/state",
 		bytes.NewBufferString(`{"project":"webdemo","content":"# webdemo\nupdated inline\n"}`))
 	putReq.Header.Set("Content-Type", "application/json")
+	putReq.Header.Set("X-Ensemble-CSRF", "1")
 	putResp, err := http.DefaultClient.Do(putReq)
 	if err != nil || putResp.StatusCode != 200 {
 		t.Fatalf("put state failed: %v", err)
@@ -83,7 +96,7 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	steerResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/steer", "application/json",
+	steerResp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/steer", "application/json",
 		bytes.NewBufferString(`{"message":"follow up steer"}`))
 	if err != nil || steerResp.StatusCode != 200 {
 		t.Fatalf("steer run failed: resp=%v err=%v", steerResp, err)
@@ -99,7 +112,7 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	}
 	detailResp.Body.Close()
 
-	prioResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/priority", "application/json",
+	prioResp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/priority", "application/json",
 		bytes.NewBufferString(`{"priority":75}`))
 	if err != nil || prioResp.StatusCode != 200 {
 		t.Fatalf("set priority failed: resp=%v err=%v", prioResp, err)
@@ -122,7 +135,7 @@ func TestWebAPIStateViewerAndHostExecApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp3, err := http.Post(ts.URL+"/api/approvals/"+apr.ID+"/decide", "application/json",
+	resp3, err := postWithCSRF(ts.URL+"/api/approvals/"+apr.ID+"/decide", "application/json",
 		bytes.NewBufferString(`{"status":"approved","decision":"A","note":"ship it"}`))
 	if err != nil || resp3.StatusCode != http.StatusOK {
 		t.Fatalf("decide approval failed: resp=%v err=%v", resp3, err)
@@ -200,7 +213,7 @@ func TestWebAPIOverviewNonNullArraysAndRunLifecycle(t *testing.T) {
 	}
 	liveResp.Body.Close()
 
-	cancelResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/cancel", "application/json", nil)
+	cancelResp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/cancel", "application/json", nil)
 	if err != nil || cancelResp.StatusCode != http.StatusOK {
 		t.Fatalf("cancel endpoint failed: resp=%v err=%v", cancelResp, err)
 	}
@@ -210,7 +223,7 @@ func TestWebAPIOverviewNonNullArraysAndRunLifecycle(t *testing.T) {
 		t.Fatalf("expected RunCancelled, got %s", cancelled.Status)
 	}
 
-	postResp, err := http.Post(ts.URL+"/api/board", "application/json",
+	postResp, err := postWithCSRF(ts.URL+"/api/board", "application/json",
 		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","tag":"test","body":"board smoke"}`))
 	if err != nil || postResp.StatusCode != http.StatusCreated {
 		t.Fatalf("board post failed: resp=%v err=%v", postResp, err)
@@ -218,14 +231,14 @@ func TestWebAPIOverviewNonNullArraysAndRunLifecycle(t *testing.T) {
 	postResp.Body.Close()
 
 	// 3b. Shared team task board API & team close API.
-	taskResp, err := http.Post(ts.URL+"/api/tasks", "application/json",
+	taskResp, err := postWithCSRF(ts.URL+"/api/tasks", "application/json",
 		bytes.NewBufferString(`{"root_run_id":"`+run.ID+`","title":"Investigate lock"}`))
 	if err != nil || taskResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create task API failed: resp=%v err=%v", taskResp, err)
 	}
 	taskResp.Body.Close()
 
-	closeResp, err := http.Post(ts.URL+"/api/runs/"+run.ID+"/close", "application/json", nil)
+	closeResp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/close", "application/json", nil)
 	if err != nil || closeResp.StatusCode != http.StatusOK {
 		t.Fatalf("close team API failed: resp=%v err=%v", closeResp, err)
 	}
@@ -235,7 +248,7 @@ func TestWebAPIOverviewNonNullArraysAndRunLifecycle(t *testing.T) {
 	if parsed["approval_mode"] != "auto" {
 		t.Fatalf("expected default approval_mode=auto in overview, got %v", parsed["approval_mode"])
 	}
-	modeResp, err := http.Post(ts.URL+"/api/settings/approval-mode", "application/json",
+	modeResp, err := postWithCSRF(ts.URL+"/api/settings/approval-mode", "application/json",
 		bytes.NewBufferString(`{"mode":"manual"}`))
 	if err != nil || modeResp.StatusCode != http.StatusOK {
 		t.Fatalf("set approval-mode failed: resp=%v err=%v", modeResp, err)
@@ -297,8 +310,8 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 
 	// 1. P3 Multi-byte CJK UTF-8 Overview Truncation vs Full Run Detail Endpoint:
 	//    5,000 Chinese chars = 15,000 UTF-8 bytes (> 12,000 overview cap).
-	longCJK := strings.Repeat("深思熟虑代码品味", 650) // 5,200 runes = 15,600 bytes
-	longPrompt := strings.Repeat("核验边界条件", 1500)    // 9,000 runes = 27,000 bytes
+	longCJK := strings.Repeat("深思熟虑代码品味", 650)   // 5,200 runes = 15,600 bytes
+	longPrompt := strings.Repeat("核验边界条件", 1500) // 9,000 runes = 27,000 bytes
 	cjkRun, err := st.CreateRun(ctx, store.Run{
 		ProjectID: proj.ID,
 		Label:     "中文长输出测试",
@@ -354,7 +367,7 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 	}
 
 	// 2. P1/P3 Schedules Full Lifecycle (`POST /api/schedules`, `GET`, `toggle`, `run`, `404`):
-	scCreateResp, err := http.Post(ts.URL+"/api/schedules", "application/json",
+	scCreateResp, err := postWithCSRF(ts.URL+"/api/schedules", "application/json",
 		bytes.NewBufferString(`{"project_id":"webp3","name":"hourly-audit","interval_sec":3600,"goal":"echo ok"}`))
 	if err != nil || scCreateResp.StatusCode != http.StatusCreated {
 		t.Fatalf("create schedule failed: resp=%v err=%v", scCreateResp, err)
@@ -369,13 +382,13 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 	}
 	scListResp.Body.Close()
 
-	scToggleResp, err := http.Post(ts.URL+"/api/schedules/"+createdSc.ID+"/toggle", "application/json", nil)
+	scToggleResp, err := postWithCSRF(ts.URL+"/api/schedules/"+createdSc.ID+"/toggle", "application/json", nil)
 	if err != nil || scToggleResp.StatusCode != 200 {
 		t.Fatalf("toggle schedule failed: %v", err)
 	}
 	scToggleResp.Body.Close()
 
-	scRunResp, err := http.Post(ts.URL+"/api/schedules/"+createdSc.ID+"/run", "application/json", nil)
+	scRunResp, err := postWithCSRF(ts.URL+"/api/schedules/"+createdSc.ID+"/run", "application/json", nil)
 	if err != nil || scRunResp.StatusCode != http.StatusCreated {
 		t.Fatalf("manual schedule trigger failed: resp=%v err=%v", scRunResp, err)
 	}
@@ -396,8 +409,8 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 	})
 
 	// Landing or cleaning while non-terminal MUST return 400 Bad Request!
-	landActive, _ := http.Post(ts.URL+"/api/runs/"+activeLead.ID+"/land", "application/json", bytes.NewBufferString(`{}`))
-	cleanActive, _ := http.Post(ts.URL+"/api/runs/"+activeLead.ID+"/clean", "application/json", bytes.NewBufferString(`{}`))
+	landActive, _ := postWithCSRF(ts.URL+"/api/runs/"+activeLead.ID+"/land", "application/json", bytes.NewBufferString(`{}`))
+	cleanActive, _ := postWithCSRF(ts.URL+"/api/runs/"+activeLead.ID+"/clean", "application/json", bytes.NewBufferString(`{}`))
 	if landActive.StatusCode != http.StatusBadRequest || cleanActive.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 landing/cleaning active run, got land=%d clean=%d", landActive.StatusCode, cleanActive.StatusCode)
 	}
@@ -405,7 +418,7 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 	cleanActive.Body.Close()
 
 	// Closing team via child teammate ID marks both done and cleans untouched zero-diff worktree!
-	closeChildResp, err := http.Post(ts.URL+"/api/runs/"+sharedMate.ID+"/close", "application/json", nil)
+	closeChildResp, err := postWithCSRF(ts.URL+"/api/runs/"+sharedMate.ID+"/close", "application/json", nil)
 	if err != nil || closeChildResp.StatusCode != 200 {
 		t.Fatalf("close via child failed: resp=%v err=%v", closeChildResp, err)
 	}
@@ -446,7 +459,7 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 		}
 	}()
 	time.Sleep(40 * time.Millisecond)
-	bResp, _ := http.Post(ts.URL+"/api/board", "application/json",
+	bResp, _ := postWithCSRF(ts.URL+"/api/board", "application/json",
 		bytes.NewBufferString(`{"project_id":"webp3","body":"live sse broadcast"}`))
 	if bResp != nil {
 		bResp.Body.Close()
@@ -471,6 +484,7 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
+		req.Header.Set("X-Ensemble-CSRF", "1")
 		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("%s %s err: %v", method, path, err)
@@ -551,7 +565,7 @@ func TestWebAPIRetryFailedSSEDeltaEmptyBodyAndErrorMatrix(t *testing.T) {
 	time.Sleep(35 * time.Millisecond)
 
 	// Empty-body POST on child ID must succeed (ContentLength == 0 -> uses DefaultRetryFailedPrompt).
-	res, err := http.Post(ts.URL+"/api/runs/"+failPeer.ID+"/retry-failed", "application/json", nil)
+	res, err := postWithCSRF(ts.URL+"/api/runs/"+failPeer.ID+"/retry-failed", "application/json", nil)
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("empty-body POST /retry-failed failed: resp=%v err=%v", res, err)
 	}
@@ -585,21 +599,21 @@ func TestWebAPIRetryFailedSSEDeltaEmptyBodyAndErrorMatrix(t *testing.T) {
 	}
 
 	// Calling retry-failed again when zero failed runs remain MUST return 400 Bad Request (and keep cancPeer cancelled).
-	dupRes, err := http.Post(ts.URL+"/api/runs/"+root.ID+"/retry-failed", "application/json", bytes.NewBufferString(`{}`))
+	dupRes, err := postWithCSRF(ts.URL+"/api/runs/"+root.ID+"/retry-failed", "application/json", bytes.NewBufferString(`{}`))
 	if err != nil || dupRes.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 when no failed shards remain, got resp=%v err=%v", dupRes, err)
 	}
 	dupRes.Body.Close()
 
 	// Calling retry-failed on nonexistent run ID MUST return 400 Bad Request.
-	missingRes, err := http.Post(ts.URL+"/api/runs/run_missing_404/retry-failed", "application/json", nil)
+	missingRes, err := postWithCSRF(ts.URL+"/api/runs/run_missing_404/retry-failed", "application/json", nil)
 	if err != nil || missingRes.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on nonexistent run ID, got resp=%v err=%v", missingRes, err)
 	}
 	missingRes.Body.Close()
 
 	// POST /api/projects/{id}/chief: 201 Created -> 200 queued_to_mailbox while active -> 404 on unknown project.
-	c1Res, err := http.Post(ts.URL+"/api/projects/"+proj.ID+"/chief", "application/json",
+	c1Res, err := postWithCSRF(ts.URL+"/api/projects/"+proj.ID+"/chief", "application/json",
 		bytes.NewBufferString(`{"message":"Chief first mission"}`))
 	if err != nil || c1Res.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/projects/{id}/chief create failed: resp=%v err=%v", c1Res, err)
@@ -615,7 +629,7 @@ func TestWebAPIRetryFailedSSEDeltaEmptyBodyAndErrorMatrix(t *testing.T) {
 		t.Fatalf("unexpected chief create response: %+v", c1Body)
 	}
 
-	c2Res, err := http.Post(ts.URL+"/api/projects/"+proj.ID+"/chief", "application/json",
+	c2Res, err := postWithCSRF(ts.URL+"/api/projects/"+proj.ID+"/chief", "application/json",
 		bytes.NewBufferString(`{"message":"Follow-up while chief pending"}`))
 	if err != nil || c2Res.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/projects/{id}/chief busy queue failed: resp=%v err=%v", c2Res, err)
@@ -630,7 +644,7 @@ func TestWebAPIRetryFailedSSEDeltaEmptyBodyAndErrorMatrix(t *testing.T) {
 		t.Fatalf("expected queued_to_mailbox=true while chief is active, got %+v", c2Body)
 	}
 
-	missingProjRes, _ := http.Post(ts.URL+"/api/projects/proj_missing_404/chief", "application/json",
+	missingProjRes, _ := postWithCSRF(ts.URL+"/api/projects/proj_missing_404/chief", "application/json",
 		bytes.NewBufferString(`{"message":"hello"}`))
 	if missingProjRes.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown project chief dispatch, got %d", missingProjRes.StatusCode)
@@ -679,7 +693,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 
 	// 1. POST /api/schedules with trigger_mode=git_change auto-seeds LastSeenSHA = HEAD!
 	createBody := `{"project_id":"` + proj.ID + `","name":"git-audit","interval_sec":900,"trigger_mode":"git_change","target_mode":"chief","daily_budget_usd":15,"sandbox_mode":"readonly","goal":"Audit commits"}`
-	res, err := http.Post(ts.URL+"/api/schedules", "application/json", bytes.NewBufferString(createBody))
+	res, err := postWithCSRF(ts.URL+"/api/schedules", "application/json", bytes.NewBufferString(createBody))
 	if err != nil || res.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/schedules failed: resp=%v err=%v", res, err)
 	}
@@ -691,7 +705,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	}
 
 	// 2. POST /api/schedules/{id}/run dispatches to workspace Standing Chief!
-	runRes, err := http.Post(ts.URL+"/api/schedules/"+sc.ID+"/run", "application/json", nil)
+	runRes, err := postWithCSRF(ts.URL+"/api/schedules/"+sc.ID+"/run", "application/json", nil)
 	if err != nil || runRes.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/schedules/{id}/run failed: resp=%v err=%v", runRes, err)
 	}
@@ -703,6 +717,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 
 	// 3. DELETE /api/schedules/{id} removes rule cleanly; repeat delete returns 404!
 	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/schedules/"+sc.ID, nil)
+	delReq.Header.Set("X-Ensemble-CSRF", "1")
 	delRes, err := http.DefaultClient.Do(delReq)
 	if err != nil || delRes.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE /api/schedules/{id} failed: resp=%v err=%v", delRes, err)
@@ -710,6 +725,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	delRes.Body.Close()
 
 	delReq2, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/schedules/"+sc.ID, nil)
+	delReq2.Header.Set("X-Ensemble-CSRF", "1")
 	delRes2, err := http.DefaultClient.Do(delReq2)
 	if err != nil || delRes2.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on repeat DELETE schedule, got resp=%v err=%v", delRes2, err)
@@ -717,7 +733,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	delRes2.Body.Close()
 
 	// 4. Per-schedule dedicated Session Lead (target_mode=team) + active Lead busy-steer mailbox queuing!
-	teamSchedRes, err := http.Post(ts.URL+"/api/schedules", "application/json",
+	teamSchedRes, err := postWithCSRF(ts.URL+"/api/schedules", "application/json",
 		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","name":"per-rule-audit","interval_sec":900,"trigger_mode":"git_change","target_mode":"team","daily_budget_usd":15,"sandbox_mode":"readonly","goal":"Audit per rule"}`))
 	if err != nil || teamSchedRes.StatusCode != http.StatusCreated {
 		t.Fatalf("POST team schedule failed: resp=%v err=%v", teamSchedRes, err)
@@ -726,7 +742,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	_ = json.NewDecoder(teamSchedRes.Body).Decode(&scTeam)
 	teamSchedRes.Body.Close()
 
-	tr1, err := http.Post(ts.URL+"/api/schedules/"+scTeam.ID+"/run", "application/json", nil)
+	tr1, err := postWithCSRF(ts.URL+"/api/schedules/"+scTeam.ID+"/run", "application/json", nil)
 	if err != nil || tr1.StatusCode != http.StatusCreated {
 		t.Fatalf("trigger team schedule failed: resp=%v err=%v", tr1, err)
 	}
@@ -738,7 +754,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	}
 
 	// Steering the currently pending Session Lead queues directly into its human mailbox with X-Ensemble-Queued=1!
-	qRes, err := http.Post(ts.URL+"/api/runs/"+schedRun.ID+"/steer", "application/json",
+	qRes, err := postWithCSRF(ts.URL+"/api/runs/"+schedRun.ID+"/steer", "application/json",
 		bytes.NewBufferString(`{"message":"Follow-up while active"}`))
 	if err != nil || qRes.StatusCode != http.StatusOK || qRes.Header.Get("X-Ensemble-Queued") != "1" {
 		t.Fatalf("expected busy Session Lead steer queued to mailbox, got resp=%v err=%v", qRes, err)
@@ -750,7 +766,7 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	}
 
 	// 5. POST /api/runs with mode=swarm creates 0-Lead anchor + N equal peer workers + seeded tasks!
-	swRes, err := http.Post(ts.URL+"/api/runs", "application/json",
+	swRes, err := postWithCSRF(ts.URL+"/api/runs", "application/json",
 		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","mode":"swarm","workers":3,"sandbox_mode":"readonly","goal":"- Audit store\n- Audit daemon"}`))
 	if err != nil || swRes.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/runs swarm failed: resp=%v err=%v", swRes, err)
@@ -795,7 +811,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	_, _ = fw.Write(pngBytes)
 	_ = mw.Close()
 
-	res, err := http.Post(ts.URL+"/api/attachments", mw.FormDataContentType(), &mpBuf)
+	res, err := postWithCSRF(ts.URL+"/api/attachments", mw.FormDataContentType(), &mpBuf)
 	if err != nil || res.StatusCode != http.StatusCreated {
 		t.Fatalf("multipart POST /api/attachments failed: resp=%v err=%v", res, err)
 	}
@@ -823,7 +839,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	// 3. JSON data-URL base64 upload (non-image markdown doc)
 	docContent := "# Architecture Spec\nMultimodal test"
 	b64 := "data:text/markdown;base64," + base64.StdEncoding.EncodeToString([]byte(docContent))
-	res2, err := http.Post(ts.URL+"/api/attachments", "application/json",
+	res2, err := postWithCSRF(ts.URL+"/api/attachments", "application/json",
 		bytes.NewBufferString(`{"name":"spec.md","data_base64":"`+b64+`"}`))
 	if err != nil || res2.StatusCode != http.StatusCreated {
 		t.Fatalf("JSON base64 POST /api/attachments failed: resp=%v err=%v", res2, err)
@@ -851,16 +867,16 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	if gRes, err := http.Get(ts.URL + "/api/attachments"); err != nil || gRes.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on GET /api/attachments, got resp=%v err=%v", gRes, err)
 	}
-	if pRes, err := http.Post(ts.URL+meta1.URL, "application/json", nil); err != nil || pRes.StatusCode != http.StatusMethodNotAllowed {
+	if pRes, err := postWithCSRF(ts.URL+meta1.URL, "application/json", nil); err != nil || pRes.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 on POST /api/attachments/<file>, got resp=%v err=%v", pRes, err)
 	}
 	if hRes, err := http.Head(ts.URL + meta1.URL); err != nil || hRes.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on HEAD %s, got resp=%v err=%v", meta1.URL, hRes, err)
 	}
-	if emptyRes, err := http.Post(ts.URL+"/api/attachments", "application/json", bytes.NewBufferString(`{"name":"empty.txt","data_base64":""}`)); err != nil || emptyRes.StatusCode != http.StatusBadRequest {
+	if emptyRes, err := postWithCSRF(ts.URL+"/api/attachments", "application/json", bytes.NewBufferString(`{"name":"empty.txt","data_base64":""}`)); err != nil || emptyRes.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on empty attachment, got resp=%v err=%v", emptyRes, err)
 	}
-	if badB64Res, err := http.Post(ts.URL+"/api/attachments", "application/json", bytes.NewBufferString(`{"name":"bad.png","data_base64":"!!!not-base64!!!"}`)); err != nil || badB64Res.StatusCode != http.StatusBadRequest {
+	if badB64Res, err := postWithCSRF(ts.URL+"/api/attachments", "application/json", bytes.NewBufferString(`{"name":"bad.png","data_base64":"!!!not-base64!!!"}`)); err != nil || badB64Res.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid base64, got resp=%v err=%v", badB64Res, err)
 	}
 	// Extensionless PNG bytes with hostile path & >90-rune name -> sanitized & auto-suffixed .png
@@ -870,7 +886,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	fwLong, _ := mwLong.CreateFormFile("file", longHostile)
 	_, _ = fwLong.Write(pngBytes)
 	_ = mwLong.Close()
-	longRes, err := http.Post(ts.URL+"/api/attachments", mwLong.FormDataContentType(), &mpLong)
+	longRes, err := postWithCSRF(ts.URL+"/api/attachments", mwLong.FormDataContentType(), &mpLong)
 	if err != nil || longRes.StatusCode != http.StatusCreated {
 		t.Fatalf("long hostile filename upload failed: resp=%v err=%v", longRes, err)
 	}
@@ -888,7 +904,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	fwBig, _ := mwBig.CreateFormFile("file", "huge.bin")
 	_, _ = fwBig.Write(tooBig)
 	_ = mwBig.Close()
-	bigRes, err := http.Post(ts.URL+"/api/attachments", mwBig.FormDataContentType(), &mpBig)
+	bigRes, err := postWithCSRF(ts.URL+"/api/attachments", mwBig.FormDataContentType(), &mpBig)
 	if err != nil || bigRes.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413 on >25MB upload, got resp=%v err=%v", bigRes, err)
 	}
@@ -896,7 +912,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 
 	// 7. Autopilot schedule with target_mode=swarm triggers a 0-Lead 3-worker swarm via POST /api/schedules/{id}/run!
 	proj, _ := st.UpsertProject(context.Background(), store.Project{Name: "sw-sched", Path: t.TempDir(), SandboxMode: store.SandboxNone})
-	scRes, err := http.Post(ts.URL+"/api/schedules", "application/json",
+	scRes, err := postWithCSRF(ts.URL+"/api/schedules", "application/json",
 		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","name":"nightly-swarm","interval_sec":3600,"trigger_mode":"timer","target_mode":"swarm","sandbox_mode":"readonly","goal":"- Sweep A\n- Sweep B"}`))
 	if err != nil || scRes.StatusCode != http.StatusCreated {
 		t.Fatalf("POST swarm schedule failed: resp=%v err=%v", scRes, err)
@@ -904,7 +920,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	var scSwarm store.Schedule
 	_ = json.NewDecoder(scRes.Body).Decode(&scSwarm)
 	scRes.Body.Close()
-	trigRes, err := http.Post(ts.URL+"/api/schedules/"+scSwarm.ID+"/run", "application/json", nil)
+	trigRes, err := postWithCSRF(ts.URL+"/api/schedules/"+scSwarm.ID+"/run", "application/json", nil)
 	if err != nil || trigRes.StatusCode != http.StatusCreated {
 		t.Fatalf("trigger swarm schedule failed: resp=%v err=%v", trigRes, err)
 	}

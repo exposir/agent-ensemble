@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 internal/store、internal/daemon、internal/guard、internal/runner、internal/web 与标准库 flag/os
 // [OUTPUT]: 提供 ensemble CLI 进程入口 main/runMain，以及工作区注册与自治任务派生子命令（project、spawn/goal、ask-peer、decide-team）
-// [POS]: cmd/ensemble 的命令分发枢纽，连接终端指令、本地 SQLite 存储与后台守护进程唤醒套接字
+// [POS]: cmd/ensemble 的命令分发枢纽，连接终端指令、本地 SQLite 存储与后台守护进程唤醒套接字，并校验人类操作者边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
 
@@ -189,13 +189,6 @@ func fatal(format string, a ...any) {
 	os.Exit(1)
 }
 
-func requireHumanOperator(cmdName string) {
-	if caller := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID")); caller != "" {
-		fmt.Fprintf(os.Stderr, "[ensemble-guard] BLOCKED: 'ensemble %s' is restricted to human operators outside agent sandboxes (caller=%s).\n", cmdName, caller)
-		os.Exit(126)
-	}
-}
-
 func cmdProject(ctx context.Context, st *store.Store, args []string) {
 	if len(args) == 0 {
 		fatal("usage: ensemble project <add|sync|list|set-budget>")
@@ -317,6 +310,9 @@ func cmdChief(ctx context.Context, st *store.Store, args []string) {
 	waitFlag := fs.Bool("wait", false, "wait until Chief settles to idle/done and print output")
 	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout when --wait is set")
 	_ = fs.Parse(args)
+	if strings.TrimSpace(*verifyCmd) != "" {
+		requireHumanOperator("chief --verify", st.HomeDir())
+	}
 
 	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if msg == "" {
@@ -362,7 +358,7 @@ func cmdChief(ctx context.Context, st *store.Store, args []string) {
 		}
 		return
 	}
-	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout)
+	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout, false)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -385,10 +381,14 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	prio := fs.Int("priority", 50, "priority (higher runs first)")
 	deps := fs.String("depends-on", "", "comma-separated dependency run IDs")
 	waitFlag := fs.Bool("wait", false, "block until run completes and print its output")
+	turnFlag := fs.Bool("turn", false, "with --wait, return once team/swarm Lead yields idle instead of waiting for terminal state")
 	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout when --wait is set")
 	var attachFlags multiStringFlag
 	fs.Var(&attachFlags, "attach", "attach local image/file path (repeatable, max 25MB each)")
 	_ = fs.Parse(args)
+	if strings.TrimSpace(*verifyCmd) != "" {
+		requireHumanOperator(cmd+" --verify", st.HomeDir())
+	}
 
 	if *goal == "" && fs.NArg() > 0 {
 		*goal = strings.Join(fs.Args(), " ")
@@ -506,7 +506,7 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 			}
 			return
 		}
-		res, err := waitForRuns(ctx, st, ids, *timeout)
+		res, err := waitForRuns(ctx, st, ids, *timeout, *turnFlag)
 		if err != nil {
 			fatal("%v", err)
 		}
@@ -553,7 +553,7 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 		return
 	}
 
-	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout)
+	res, err := waitForRuns(ctx, st, []string{r.ID}, *timeout, *turnFlag)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -605,7 +605,7 @@ func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
 		fatal("target peer %s: %v", targetRef, err)
 	}
 	if !target.Status.IsTerminal() && target.Status != store.RunIdle {
-		waited, werr := waitForRuns(ctx, st, []string{target.ID}, *timeout)
+		waited, werr := waitForRuns(ctx, st, []string{target.ID}, *timeout, false)
 		if werr != nil {
 			fatal("%v", werr)
 		}
@@ -635,7 +635,7 @@ func cmdAskPeer(ctx context.Context, st *store.Store, args []string) {
 		fmt.Printf("Challenged %s\n", target.ID)
 		return
 	}
-	res, err := waitForRuns(ctx, st, []string{target.ID}, *timeout)
+	res, err := waitForRuns(ctx, st, []string{target.ID}, *timeout, false)
 	if err != nil {
 		fatal("%v", err)
 	}

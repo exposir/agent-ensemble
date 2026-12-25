@@ -54,6 +54,7 @@ func TestWebAPIArchiveRunFamilySSEErrorAndRestore(t *testing.T) {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/runs/"+id+"/archive", bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ensemble-CSRF", "1")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("POST archive %s: %v", id, err)
