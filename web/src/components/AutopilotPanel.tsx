@@ -255,12 +255,12 @@ export function AutopilotPanel({
                 <option value="timer">固定定时心跳</option>
               </select>
               <select
-                value={targetMode === "solo" ? "solo" : "team"}
+                value={targetMode === "swarm" ? "swarm" : "team"}
                 onChange={(e) => setTargetMode(e.target.value as RunMode)}
                 className="h-7 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--background)] px-2 text-[11px] text-[var(--foreground)]"
               >
-                <option value="team">专属巡航组长（按规则独立会话）</option>
-                <option value="solo">单兵直跑（每次单轮轻量执行）</option>
+                <option value="team">组长协作（专属巡航组长）</option>
+                <option value="swarm">无组长蜂群（3 名平级工蜂）</option>
               </select>
               <Input
                 type="number"
@@ -352,7 +352,9 @@ export function AutopilotPanel({
                 ) : (
                   <Badge tone="blue">定时心跳</Badge>
                 )}
-                {(sc.target_mode === "team" || sc.target_mode === "chief" || !sc.target_mode) && (
+                {sc.target_mode === "swarm" ? (
+                  <Badge tone="green">无组长蜂群</Badge>
+                ) : (
                   <Badge tone="amber">
                     <Crown className="mr-0.5 inline h-2.5 w-2.5" />
                     专属巡航组长

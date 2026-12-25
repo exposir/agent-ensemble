@@ -67,6 +67,9 @@ var StrippedEnvKeys = []string{
 	"GIT_PREFIX",
 	"GIT_OBJECT_DIRECTORY",
 	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+	"ENSEMBLE_DELEGATE_MODE",
+	"ENSEMBLE_DELEGATE_SETTINGS",
+	"ENSEMBLE_DELEGATE_SYSTEM_PROMPT",
 }
 
 // ProtectedBranchNames cannot be checked out, force-updated, or deleted by autonomous workers.
@@ -381,6 +384,9 @@ func EnsureGuardShims(homeDir string) (string, error) {
 			return "", err
 		}
 	}
+	if err := os.WriteFile(filepath.Join(dir, "claude"), []byte(claudeDelegateShim), 0o755); err != nil {
+		return "", err
+	}
 
 	hooksDir := filepath.Join(homeDir, "guard-hooks")
 	if err := os.MkdirAll(hooksDir, 0o755); err == nil {
@@ -453,6 +459,7 @@ func BuildWorkerEnv(baseEnv []string, homeDir, repoRoot string, extra map[string
 		if gd, err := EnsureGuardShims(homeDir); err == nil && gd != "" {
 			guardDir = gd
 			merged["ENSEMBLE_REAL_GIT"] = resolveRealBin("git", gd)
+			merged["ENSEMBLE_REAL_CLAUDE"] = resolveRealBin("claude", gd)
 			for _, tool := range []string{"gh", "glab", "npm", "wrangler", "vercel"} {
 				key := "ENSEMBLE_REAL_" + strings.ToUpper(strings.ReplaceAll(tool, "-", "_"))
 				merged[key] = resolveRealBin(tool, gd)

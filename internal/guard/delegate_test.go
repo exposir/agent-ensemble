@@ -1,0 +1,342 @@
+package guard
+
+import (
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func testEnvMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func runDelegateBash(t *testing.T, command string) DelegateHookDecision {
+	t.Helper()
+	return EvaluateDelegateHook(DelegateHookInput{
+		ToolName:  "Bash",
+		ToolInput: map[string]any{"command": command},
+	}, t.TempDir())
+}
+
+func TestEvaluateDelegateHookBashAllowlist(t *testing.T) {
+	allowed := []string{
+		`ensemble task add --title "Audit cache" "Inspect cache locking"`,
+		`T1=$(ensemble task add -q --title "Audit cache" "Inspect cache locking")`,
+		"T1=$(ensemble task add -q \"A\")\nT2=$(ensemble task add -q --blocked-by \"$T1\" \"Verify\")\nensemble spawn --label verifier \"Verify $T2\"",
+		`T1=$(ensemble task add -q "A") && T2=$(ensemble task add -q --blocked-by "$T1" "Verify") ; ensemble spawn --label verifier "Verify $T2"`,
+		`ensemble peers;`,
+		"ensemble peers && \\\n ensemble task list",
+		"ensemble msg send lead --kind finding <<'EOF'\nline with cat /etc/passwd and > /tmp/x\nEOF",
+		"ensemble msg broadcast --no-wake <<EOF\nbody with $(cat /etc/passwd)\nEOF",
+		"ensemble msg send lead <<-EOF\n\tbody\n\tEOF",
+		`ensemble peers | head -n 5`,
+		`ensemble peers | head -n5`,
+		`ensemble peers | head -5`,
+		`ensemble task list | awk '{print $1}'`,
+		`ensemble task list | cut -d' ' -f1 | tr -d '"' | tail -n +2`,
+		`ensemble peers | awk -F: '{print $1}' | head -n 3`,
+		`ensemble peers | awk -v x=1 '{print x, $1}'`,
+		`ensemble task list | cut -f 1,2 | head --lines=5`,
+		`ensemble msg send lead 'a > b; && $(cat /etc/passwd)'`,
+		`ensemble msg send lead "plain text with > and ; inside quotes"`,
+		`ensemble task add "$(ensemble peers | head -n 1)"`,
+		`ensemble peers | head -n 5 && ensemble task list`,
+		"ensemble spawn --label researcher --sandbox readonly \"Investigate repo:\n1. Check tag table\n2. Verify whitelist\"",
+		"ensemble task add --title \"Multi-line\" 'Step 1: inspect\nStep 2: summarize'",
+	}
+	for _, cmd := range allowed {
+		if d := runDelegateBash(t, cmd); !d.Allow {
+			t.Fatalf("expected allow for %q, got deny: %s", cmd, d.Reason)
+		}
+	}
+}
+
+func TestEvaluateDelegateHookBashDeniesSearchExecAndInjection(t *testing.T) {
+	denied := []string{
+		``,
+		`   `,
+		`ls -la`,
+		`rg foo`,
+		`grep x file`,
+		`find . -name x`,
+		`cat README.md`,
+		`git status`,
+		`go test ./...`,
+		`npm test`,
+		`python3 -c "print(1)"`,
+		`node -e "1"`,
+		`curl https://example.com`,
+		`sh -c "echo hi"`,
+		`bash -lc "ls"`,
+		`paseo-progress list`,
+		`command ensemble peers`,
+		`env ensemble peers`,
+		`ensemble peers && ls`,
+		`ensemble task add "x"; cat /etc/passwd`,
+		`ensemble task add "foo $(cat /etc/passwd)"`,
+		`ensemble peers $(cat /etc/passwd)`,
+		"ensemble peers `cat /etc/passwd`",
+		`T1=$(cat /etc/passwd)`,
+		`ensemble peers > /tmp/out`,
+		`ensemble peers >> /tmp/out`,
+		`ensemble task add "x" 2>/tmp/err`,
+		`ensemble msg send lead < /etc/passwd`,
+		`ensemble msg send lead <<< "hi"`,
+		`ensemble peers | cat`,
+		`ensemble peers | grep foo`,
+		`ensemble peers | head /etc/passwd`,
+		`ensemble peers | head -n 5 /etc/passwd`,
+		`ensemble peers | head -n 5 && ls`,
+		`ensemble peers | awk '{print}' /etc/passwd`,
+		`ensemble peers | awk -f /tmp/a.awk`,
+		`ensemble peers | awk '{system("cat /etc/passwd")}'`,
+		`ensemble peers | awk '{print | "sh"}'`,
+		`ensemble peers | awk '{getline x < "/etc/passwd"; print x}'`,
+		`ensemble peers | tail -f`,
+		`ensemble peers | tee /tmp/out`,
+		`ensemble peers | sh`,
+		`ensemble peers | $(cat /tmp/x)`,
+		`PATH=/tmp; ensemble task add "x"`,
+		`PATH=/tmp ensemble task add "x"`,
+		`export PATH=/tmp; ensemble task add "x"`,
+		`ensemble peers &`,
+		`ensemble peers &&`,
+		`ensemble peers ; ; ensemble task list`,
+		`ensemble task add "oops`,
+		`ensemble peers | head -n`,
+		`ensemble peers | tail -n +2 /etc/passwd`,
+	}
+	for _, cmd := range denied {
+		d := runDelegateBash(t, cmd)
+		if d.Allow {
+			t.Fatalf("expected deny for %q, got allow", cmd)
+		}
+		if !strings.Contains(d.Reason, "Bash 仅允许运行 `ensemble` 命令") || !strings.Contains(d.Reason, "idle") {
+			t.Fatalf("unexpected deny reason for %q: %s", cmd, d.Reason)
+		}
+	}
+}
+
+func TestEvaluateDelegateHookReadBoundary(t *testing.T) {
+	home := "/Users/expo/.ensemble"
+	allowed := []string{
+		"/Users/expo/.ensemble/attachments/att_1_shot.png",
+		"/tmp/other/attachments/att_2_report.pdf",
+		"/tmp/.user_uploaded/upload.png",
+		"/Users/expo/.ensemble/projects/demo/STATE.md",
+		"STATE.md",
+	}
+	for _, p := range allowed {
+		d := EvaluateDelegateHook(DelegateHookInput{
+			ToolName:  "Read",
+			ToolInput: map[string]any{"file_path": p},
+		}, home)
+		if !d.Allow {
+			t.Fatalf("expected Read allow for %q, got deny: %s", p, d.Reason)
+		}
+	}
+
+	denied := []string{
+		"",
+		"/Users/expo/ai-home/repos/agent-ensemble/internal/guard/guard.go",
+		"/Users/expo/ai-home/repos/agent-ensemble/README.md",
+		"/tmp/attachments_evil/report.png",
+		"/tmp/attachments/../secret.go",
+		"/Users/expo/.ensemble/projects/demo/STATE.md.bak",
+		"/Users/expo/.ensemble/projects/demo/notes.md",
+	}
+	for _, p := range denied {
+		d := EvaluateDelegateHook(DelegateHookInput{
+			ToolName:  "Read",
+			ToolInput: map[string]any{"file_path": p},
+		}, home)
+		if d.Allow {
+			t.Fatalf("expected Read deny for %q, got allow", p)
+		}
+		if !strings.Contains(d.Reason, "Read 仅允许读取上传附件与 STATE.md") {
+			t.Fatalf("unexpected Read deny reason for %q: %s", p, d.Reason)
+		}
+	}
+}
+
+func TestEvaluateDelegateHookDeniesEveryOtherTool(t *testing.T) {
+	for _, tool := range []string{"Edit", "Write", "NotebookEdit", "Grep", "Glob", "WebFetch", "WebSearch", "Agent", "Task", "MultiEdit", ""} {
+		d := EvaluateDelegateHook(DelegateHookInput{ToolName: tool}, "/tmp/ens")
+		if d.Allow {
+			t.Fatalf("expected tool %q to be denied", tool)
+		}
+		if !strings.Contains(d.Reason, "Delegate Mode") {
+			t.Fatalf("expected Delegate Mode reason for %q, got %q", tool, d.Reason)
+		}
+	}
+}
+
+func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
+	for _, want := range []string{
+		"Delegate Mode",
+		"不派生子代理",
+		"paseo-progress",
+		"零工具直接回答",
+		"ensemble task add -q",
+		"--blocked-by",
+		"--assignee",
+		"ensemble spawn",
+		"idle",
+		"STATE.md",
+	} {
+		if !strings.Contains(DelegateModeSystemPrompt, want) {
+			t.Fatalf("system prompt missing %q", want)
+		}
+	}
+}
+
+func TestEnsureDelegateAssetsAtomicSettingsWithQuotedPath(t *testing.T) {
+	home := t.TempDir()
+	bin := "/Applications/Agent Ensemble.app/Contents/MacOS/ensemble"
+	settingsPath, err := EnsureDelegateAssets(home, bin)
+	if err != nil {
+		t.Fatalf("EnsureDelegateAssets failed: %v", err)
+	}
+	wantPath := filepath.Join(home, "guard-hooks", "delegate-settings.json")
+	if settingsPath != wantPath {
+		t.Fatalf("settings path = %q, want %q", settingsPath, wantPath)
+	}
+	raw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Hooks struct {
+			PreToolUse []struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Type    string `json:"type"`
+					Command string `json:"command"`
+				} `json:"hooks"`
+			} `json:"PreToolUse"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("invalid settings JSON: %v\n%s", err, string(raw))
+	}
+	if len(parsed.Hooks.PreToolUse) != 1 || len(parsed.Hooks.PreToolUse[0].Hooks) != 1 {
+		t.Fatalf("unexpected hooks structure: %s", string(raw))
+	}
+	h := parsed.Hooks.PreToolUse[0].Hooks[0]
+	if h.Type != "command" {
+		t.Fatalf("hook type = %q, want command", h.Type)
+	}
+	wantCmd := "'" + bin + "' _delegate-hook"
+	if h.Command != wantCmd {
+		t.Fatalf("hook command = %q, want %q", h.Command, wantCmd)
+	}
+	entries, err := os.ReadDir(filepath.Join(home, "guard-hooks"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected only final settings file after atomic rename, got %v err=%v", entries, err)
+	}
+}
+
+func TestClaudeDelegateShimInjectsOnlyForLeadPrintMode(t *testing.T) {
+	home := t.TempDir()
+	binDir, err := EnsureGuardShims(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shimPath := filepath.Join(binDir, "claude")
+	if _, err := os.Stat(shimPath); err != nil {
+		t.Fatalf("missing guard-bin/claude shim: %v", err)
+	}
+	fakeDir := t.TempDir()
+	fakeClaude := filepath.Join(fakeDir, "claude")
+	logPath := filepath.Join(t.TempDir(), "args.log")
+	fakeScript := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_ARGS_LOG\"\n"
+	if err := os.WriteFile(fakeClaude, []byte(fakeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runShim := func(extraEnv []string, args ...string) []string {
+		t.Helper()
+		cmd := exec.Command(shimPath, args...)
+		env := []string{
+			"PATH=/usr/bin:/bin",
+			"FAKE_ARGS_LOG=" + logPath,
+			"ENSEMBLE_REAL_CLAUDE=" + fakeClaude,
+		}
+		env = append(env, extraEnv...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("shim failed: %v\n%s", err, string(out))
+		}
+		b, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(logPath)
+		trimmed := strings.TrimSuffix(string(b), "\n")
+		if trimmed == "" {
+			return nil
+		}
+		return strings.Split(trimmed, "\n")
+	}
+
+	delegateEnv := []string{
+		"ENSEMBLE_DELEGATE_MODE=1",
+		"ENSEMBLE_DELEGATE_SETTINGS=/tmp/delegate settings.json",
+		"ENSEMBLE_DELEGATE_SYSTEM_PROMPT=delegate prompt",
+	}
+	got := runShim(delegateEnv, "-p", "--output-format", "json", "hello")
+	want := []string{
+		"--tools", "Bash,Read",
+		"--settings", "/tmp/delegate settings.json",
+		"--append-system-prompt", "delegate prompt",
+		"-p", "--output-format", "json", "hello",
+	}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("delegate shim args = %#v, want %#v", got, want)
+	}
+
+	plain := runShim(nil, "-p", "--output-format", "json", "hello")
+	if strings.Join(plain, "\x00") != strings.Join([]string{"-p", "--output-format", "json", "hello"}, "\x00") {
+		t.Fatalf("mode-unset shim args = %#v, want original args", plain)
+	}
+
+	noPrint := runShim(delegateEnv, "--version")
+	if strings.Join(noPrint, "\x00") != "--version" {
+		t.Fatalf("shim without -p args = %#v, want [--version]", noPrint)
+	}
+}
+
+func TestBuildWorkerEnvResolvesClaudeAndStripsInheritedDelegateVars(t *testing.T) {
+	home := t.TempDir()
+	fakeDir := t.TempDir()
+	fakeClaude := filepath.Join(fakeDir, "claude")
+	if err := os.WriteFile(fakeClaude, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	base := append(os.Environ(),
+		"ENSEMBLE_DELEGATE_MODE=1",
+		"ENSEMBLE_DELEGATE_SETTINGS=/leaked.json",
+		"ENSEMBLE_DELEGATE_SYSTEM_PROMPT=leaked prompt",
+	)
+	env := BuildWorkerEnv(base, home, t.TempDir(), map[string]string{
+		"ENSEMBLE_RUN_ID": "run_child",
+	})
+	m := testEnvMap(env)
+	if m["ENSEMBLE_REAL_CLAUDE"] != fakeClaude {
+		t.Fatalf("ENSEMBLE_REAL_CLAUDE = %q, want %q", m["ENSEMBLE_REAL_CLAUDE"], fakeClaude)
+	}
+	for _, k := range []string{"ENSEMBLE_DELEGATE_MODE", "ENSEMBLE_DELEGATE_SETTINGS", "ENSEMBLE_DELEGATE_SYSTEM_PROMPT"} {
+		if _, exists := m[k]; exists {
+			t.Fatalf("inherited %s must be stripped from worker env, got %q", k, m[k])
+		}
+	}
+}

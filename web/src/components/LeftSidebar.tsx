@@ -284,6 +284,14 @@ function SortableWorkspaceItem({
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                     >
                       <StatusDot status={root.status} />
+                      {root.mode === "swarm" && (
+                        <span
+                          data-testid="swarm-badge"
+                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
+                        >
+                          蜂群
+                        </span>
+                      )}
                       {root.created_by?.startsWith("schedule:") && (
                         <span
                           data-testid="autopilot-session-badge"

@@ -1,12 +1,13 @@
-// [INPUT]: 依赖 react、motion/react、../lib/api、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
-// [OUTPUT]: 导出 CenterWorkspace 主对话与多轮协作工作台容器组件
-// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、多轮时间线、任务池、审批与差异落地
+// [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
+// [OUTPUT]: 导出 CenterWorkspace 主对话、内联附件渲染与多轮协作工作台容器组件
+// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、多轮时间线、附件缩略图、任务池、审批与差异落地
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowDown, ArrowUpLeft, Send, Terminal } from "lucide-react";
+import { ArrowDown, ArrowUpLeft, FileText, Send, Terminal } from "lucide-react";
 
 import { api } from "../lib/api";
+import { extractAttachmentsFromPrompt } from "../lib/attachments";
 import {
   collectTeamRuns,
   isManagedWorktree,
@@ -319,6 +320,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                 const isLast = idx === turns.length - 1;
                 const turnToks =
                   (t.input_tokens || 0) + (t.output_tokens || 0);
+                const parsedPrompt = extractAttachmentsFromPrompt(t.prompt || "");
 
                 return (
                   <React.Fragment key={t.seq || idx}>
@@ -353,9 +355,56 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         <span>·</span>
                         <span>{curRun.sandbox_mode || "worktree"}</span>
                       </div>
-                      <div className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[var(--foreground)]">
-                        {t.prompt}
-                      </div>
+                      {parsedPrompt.cleanText && (
+                        <div className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[var(--foreground)]">
+                          {parsedPrompt.cleanText}
+                        </div>
+                      )}
+                      {parsedPrompt.attachments.length > 0 && (
+                        <div
+                          data-testid="turn-attachments"
+                          className="mt-2 flex flex-wrap items-start gap-2"
+                        >
+                          {parsedPrompt.attachments.map((att, attIdx) =>
+                            att.kind === "image" ? (
+                              <a
+                                key={`${att.url}-${attIdx}`}
+                                href={att.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={`${att.name} · ${att.meta}`}
+                                data-testid="turn-attachment-image-link"
+                                className="block overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] transition-colors hover:border-[var(--border-strong)]"
+                              >
+                                <img
+                                  src={att.url}
+                                  alt={att.name}
+                                  data-testid="turn-attachment-image"
+                                  className="h-20 w-20 object-cover"
+                                />
+                              </a>
+                            ) : (
+                              <a
+                                key={`${att.url}-${attIdx}`}
+                                href={att.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={att.path}
+                                data-testid="turn-attachment-file"
+                                className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-[11.5px] text-[var(--foreground)] transition-colors hover:border-[var(--border-strong)]"
+                              >
+                                <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--subtle-foreground)]" />
+                                <span className="max-w-[220px] truncate">
+                                  {att.name}
+                                </span>
+                                <span className="shrink-0 text-[10.5px] text-[var(--subtle-foreground)]">
+                                  {att.meta}
+                                </span>
+                              </a>
+                            ),
+                          )}
+                        </div>
+                      )}
                       {isFirst && curRun.verify_cmd && (
                         <div className="mt-2 inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--subtle-foreground)]">
                           <Terminal className="h-3 w-3" />

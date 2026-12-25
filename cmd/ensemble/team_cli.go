@@ -93,6 +93,8 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		blockedBy := fs.String("blocked-by", "", "comma-separated dependency task IDs")
 		assignee := fs.String("assignee", "", "optional target peer label or run ID (e.g. verifier)")
 		prio := fs.Int("priority", 50, "task priority (higher claimed first)")
+		quiet := fs.Bool("quiet", false, "print only the created task ID")
+		quietShort := fs.Bool("q", false, "print only the created task ID (shorthand)")
 		_ = fs.Parse(rest)
 
 		rootID := resolveActiveRootID(ctx, st, *rootFlag)
@@ -105,7 +107,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 			tTitle = trimLine(body, 96)
 		}
 		if tTitle == "" {
-			fatal("usage: ensemble task add [--title \"...\"] [--blocked-by task_a,task_b] \"<details>\"")
+			fatal("usage: ensemble task add [-q|--quiet] [--title \"...\"] [--blocked-by task_a,task_b] \"<details>\"")
 		}
 		var deps []string
 		for _, d := range strings.Split(*blockedBy, ",") {
@@ -135,7 +137,11 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 			fatal("%v", err)
 		}
 		daemon.NotifyDaemonSocket(st.HomeDir())
-		fmt.Printf("%s\t[%s]\t%s\n", t.ID, t.Status, t.Title)
+		if *quiet || *quietShort {
+			fmt.Println(t.ID)
+		} else {
+			fmt.Printf("%s\t[%s]\t%s\n", t.ID, t.Status, t.Title)
+		}
 
 	case "list", "ls":
 		fs := flag.NewFlagSet("task list", flag.ExitOnError)
@@ -519,4 +525,77 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 		return
 	}
 	cmdSpawn(ctx, st, "team", args)
+}
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(v string) error {
+	if s := strings.TrimSpace(v); s != "" {
+		*m = append(*m, s)
+	}
+	return nil
+}
+
+func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("swarm", flag.ExitOnError)
+	projRef := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
+	workers := fs.Int("workers", 3, "number of equal leaderless peer workers (2..16)")
+	label := fs.String("label", "", "optional swarm label")
+	sandboxMode := fs.String("sandbox", "", "sandbox mode override (worktree|isolated|readonly|orbstack|none)")
+	agentCLI := fs.String("agent", "", "agent CLI override")
+	model := fs.String("model", "", "model override")
+	verifyCmd := fs.String("verify", "", "objective test oracle command")
+	waitFlag := fs.Bool("wait", false, "wait until swarm completes")
+	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout when --wait is set")
+	asJSON := fs.Bool("json", false, "output JSON")
+	var taskFlags multiStringFlag
+	fs.Var(&taskFlags, "task", "seed shared lock task (repeatable)")
+	var attachFlags multiStringFlag
+	fs.Var(&attachFlags, "attach", "attach local image/file path (repeatable, max 25MB each)")
+	_ = fs.Parse(args)
+
+	goal := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if len(attachFlags) > 0 {
+		enriched, aerr := appendCLIAttachments(st.HomeDir(), goal, attachFlags)
+		if aerr != nil {
+			fatal("%v", aerr)
+		}
+		goal = enriched
+	}
+	proj, err := resolveProject(ctx, st, *projRef)
+	if err != nil {
+		fatal("%v", err)
+	}
+	root, peers, tasks, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID:   proj.ID,
+		Label:       *label,
+		Goal:        goal,
+		Workers:     *workers,
+		Tasks:       taskFlags,
+		SandboxMode: store.SandboxMode(*sandboxMode),
+		AgentCLI:    *agentCLI,
+		Model:       *model,
+		VerifyCmd:   *verifyCmd,
+		CreatedBy:   "human",
+	})
+	if err != nil {
+		fatal("create swarm: %v", err)
+	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
+	if *asJSON {
+		b, _ := json.MarshalIndent(map[string]any{
+			"root":    root,
+			"workers": peers,
+			"tasks":   tasks,
+		}, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("Started leaderless swarm %s (%d equal peers, %d seeded tasks, 0 Lead tokens)\n", root.ID, len(peers), len(tasks))
+	}
+	if *waitFlag {
+		if _, err := waitForRuns(ctx, st, []string{root.ID}, *timeout); err != nil {
+			fatal("%v", err)
+		}
+	}
 }

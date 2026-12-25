@@ -1,11 +1,12 @@
 // [INPUT]: 依赖浏览器 fetch API 与 ../types 全量后端响应契约类型
-// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）
+// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、uploadAttachment、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）
 // [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误提取与 Slim 概览请求头注入
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   Approval,
   ApprovalMode,
   ApprovalStatus,
+  AttachmentMeta,
   DiffReport,
   LiveLogResponse,
   OverviewData,
@@ -44,6 +45,15 @@ export const api = {
   getRun: (id: string) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}`),
 
+  uploadAttachment: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return requestJSON<AttachmentMeta>("/api/attachments", {
+      method: "POST",
+      body: form,
+    });
+  },
+
   createProject: (payload: {
     name: string;
     path: string;
@@ -61,6 +71,8 @@ export const api = {
     project_id: string;
     mode: RunMode;
     goal: string;
+    workers?: number;
+    tasks?: string[];
     agent_cli?: string;
     model?: string;
     sandbox_mode?: SandboxMode;

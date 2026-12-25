@@ -4,9 +4,9 @@ parent: ../AGENTS.md
 members:
   ApprovalCard.tsx: Auto / 手动安全审批门禁决策与审计展示卡片
   AutopilotPanel.tsx: 工作区零 Token Git 传感与定时巡航配置面板（含一键预设模板、日预算熔断与启停删）
-  CenterWorkspace.tsx: 工作台中央主视图，承载选中会话按需 Gzip 懒加载、多轮对话流与直接发信弹窗
+  CenterWorkspace.tsx: 工作台中央主视图，承载选中会话按需 Gzip 懒加载、多轮对话流、内联附件缩略图与直接发信弹窗
   CommandPalette.tsx: 全局 ⌘K 命令面板浮层，支持工作区、会话、视图模式与系统动作秒级跳转
-  ComposerBar.tsx: 底部会话组长对话、新建独立会话与子成员定向插话输入栏（含模型/沙盒选择、验收配置与 IME 守卫）
+  ComposerBar.tsx: 底部会话组长对话、新建独立会话、子成员定向插话与多模态附件上传输入栏（含模型/沙盒选择、验收配置、粘贴拖拽与 IME 守卫）
   KanbanBoardView.tsx: 按运行状态分列并支持 @dnd-kit 拖拽流转的状态看板视图
   LeftSidebar.tsx: 左侧工作区列表（置顶与拖拽排序）、可折叠/可一键隐藏子智能体的团队会话树与预算计量栏
   LiveStreamCard.tsx: 活跃会话实时工具流与标准输出折叠观察卡片

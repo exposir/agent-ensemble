@@ -268,10 +268,10 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 		return
 	}
 
-	// Case 2: Teammate run (Depth > 0)
+	// Case 2: Teammate / Swarm peer worker (Depth > 0)
 	rootID := d.store.ResolveRootRunID(ctx, run.ID)
 	root, rerr := d.store.GetRun(ctx, rootID)
-	if rerr != nil || (root.Mode != store.RunModeTeam && root.Mode != store.RunModeChief) || root.Status.IsTerminal() || len(latest.Turns) >= d.maxTeamTurns() {
+	if rerr != nil || (root.Mode != store.RunModeTeam && root.Mode != store.RunModeChief && root.Mode != store.RunModeSwarm) || root.Status.IsTerminal() || len(latest.Turns) >= d.maxTeamTurns() {
 		d.markDone(ctx, proj.ID, run.ID, lease, resp)
 		return
 	}
@@ -413,6 +413,10 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 		//     while teammates/tasks are still active (or when a fresh human/schedule follow-up opens
 		//     a new wave); non-urgent findings buffer into ONE post-quiescence synthesis turn (Pass 3).
 		for _, p := range peers {
+			if p.Depth == 0 && p.Mode == store.RunModeSwarm {
+				// Virtual 0-Lead swarm anchor never runs an LLM turn.
+				continue
+			}
 			peerCap := d.maxTurnsForRun(p)
 			if p.Status != store.RunIdle {
 				continue
@@ -538,6 +542,39 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			continue
 		}
 
+		// Leaderless Peer Swarm (Anthropic 16-Claude pattern): zero Lead LLM turns.
+		// Once all peer workers settle and either all tasks are complete or no eligible idle worker remains,
+		// synthesize a zero-token host scoreboard directly from completed team_tasks & peer metrics and close!
+		if freshRoot.Mode == store.RunModeSwarm {
+			if d.store.HasUndeliveredWakeableMailWithCaps(ctx, root.ID, 0, maxTurns, true) {
+				continue
+			}
+			openNow, inProgNow, _, _ := d.store.CountTeamTasksByStatus(ctx, root.ID)
+			if inProgNow > 0 || d.hasActiveTeammates(ctx, root.ID) {
+				continue
+			}
+			freshPeers, _ := d.store.ListTeamPeers(ctx, root.ID)
+			hasEligibleWorker := false
+			for _, p := range freshPeers {
+				if p.Depth > 0 && p.Status == store.RunIdle && len(p.Turns) < maxTurns {
+					hasEligibleWorker = true
+					break
+				}
+			}
+			if openNow > 0 && hasEligibleWorker {
+				continue
+			}
+			freshTasks, _ := d.store.ListTeamTasks(ctx, root.ID)
+			summary := formatSwarmHostSummary(freshPeers, freshTasks)
+			if closed, err := d.store.FinalizeRootIfNoUnreadMail(ctx, root.ID, freshRoot.WorktreePath, freshRoot.BranchName, summary, 0, true, true); err == nil && closed {
+				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
+				for _, p := range freshPeers {
+					d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Leaderless swarm %s converged (0 Lead tokens)", root.ID))
+				}
+			}
+			continue
+		}
+
 		// Evaluate turn-cap safety ceiling BEFORE remaining-task continue so capped teams never livelock,
 		// while preserving any fresh unread human/schedule follow-up atomically in the close transaction.
 		rootMaxTurns := d.maxTurnsForRun(freshRoot)
@@ -651,10 +688,71 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					fmt.Fprintf(&qBuf, "- [#%d %s] %s%s: %s\n", m.Seq, m.Kind, from, to, truncateRunes(m.Body, 360))
 				}
 			}
-			qBuf.WriteString("\n\nAll teammates are now idle and all shared tasks have finished. Synthesize the final verified answer for the user, record any durable decision (`ensemble decide-team` or `STATE.md`), run final verification if code changed, and close the team (`ensemble team close`).")
+			qBuf.WriteString("\n\nAll teammates are now idle and all shared tasks have finished. Synthesize the final verified answer for the user, record any durable decision via `ensemble decide-team` (delegate any remaining file edits or STATE.md updates to a teammate), and close the team (`ensemble team close`).")
 			return qBuf.String()
 		}); werr == nil {
 			d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Team quiesced; woke lead "+root.ID+" for single-pass synthesis")
 		}
 	}
+}
+
+func formatSwarmHostSummary(peers []store.Run, tasks []store.TeamTask) string {
+	var (
+		b            strings.Builder
+		doneTasks    int
+		failedTasks  int
+		openTasks    int
+		totalCostUSD float64
+		workerCount  int
+	)
+	peerNames := make(map[string]string, len(peers))
+	for _, p := range peers {
+		peerNames[p.ID] = peerDisplayName(p)
+		if p.Depth > 0 {
+			workerCount++
+			totalCostUSD += p.CostUSD
+		}
+	}
+	for _, t := range tasks {
+		switch t.Status {
+		case store.TaskDone:
+			doneTasks++
+		case store.TaskFailed:
+			failedTasks++
+		default:
+			openTasks++
+		}
+	}
+	fmt.Fprintf(&b, "## 无组长蜂群自动汇总（0 Lead Token）\n\n")
+	fmt.Fprintf(&b, "- **平级工蜂**：%d 名（合计开销 `$%.4f`）\n", workerCount, totalCostUSD)
+	fmt.Fprintf(&b, "- **共享任务板**：完成 `%d` · 失败 `%d` · 剩余 `%d`\n", doneTasks, failedTasks, openTasks)
+	if len(tasks) > 0 {
+		b.WriteString("\n### 任务产出清单\n")
+		for _, t := range tasks {
+			owner := peerNames[t.OwnerRunID]
+			if owner == "" {
+				owner = t.OwnerRunID
+			}
+			if owner != "" {
+				owner = " · " + owner
+			}
+			res := strings.TrimSpace(t.Result)
+			if res != "" {
+				res = " — " + truncateRunes(strings.ReplaceAll(res, "\n", " "), 220)
+			}
+			fmt.Fprintf(&b, "- [%s] **%s**%s%s\n", t.Status, t.Title, owner, res)
+		}
+	}
+	b.WriteString("\n### 工蜂摘要\n")
+	for _, p := range peers {
+		if p.Depth == 0 {
+			continue
+		}
+		outHead := truncateRunes(strings.ReplaceAll(strings.TrimSpace(p.Output), "\n", " "), 180)
+		if outHead == "" && p.LastError != "" {
+			outHead = "error: " + truncateRunes(p.LastError, 140)
+		}
+		fmt.Fprintf(&b, "- `%s` [%s, %d轮, $%.4f]: %s\n", peerDisplayName(p), p.Status, len(p.Turns), p.CostUSD, outHead)
+	}
+	return strings.TrimSpace(b.String())
 }

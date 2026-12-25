@@ -246,7 +246,7 @@ export function TopBar({
                 title="快速切换平级团队成员"
                 options={teamPeers.map((m) => ({
                   value: m.id,
-                  label: `${m.depth === 0 ? "组长 · " : ""}${m.label || m.id}`,
+                  label: `${m.depth === 0 ? (m.mode === "swarm" ? "蜂群 · " : "组长 · ") : ""}${m.label || m.id}`,
                   sub: `${statusLabel(m.status)} · ${m.turns?.length || 1} 轮`,
                 }))}
                 onChange={(id) => selectRun(id)}
@@ -255,6 +255,9 @@ export function TopBar({
               <span className="truncate text-[12.5px] font-medium text-[var(--foreground)]">
                 {curRun.label || curRun.id}
               </span>
+            )}
+            {curRun.mode === "swarm" && (
+              <Badge tone="green">无组长蜂群</Badge>
             )}
             {(curRun.mode === "team" || curRun.mode === "chief") &&
               teamPeers.length <= 1 && (

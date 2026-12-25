@@ -28,8 +28,17 @@ func cmdSteer(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("steer", flag.ExitOnError)
 	waitFlag := fs.Bool("wait", false, "block until steered turn completes")
 	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout")
+	var attachFlags multiStringFlag
+	fs.Var(&attachFlags, "attach", "attach local image/file path (repeatable, max 25MB each)")
 	_ = fs.Parse(args[1:])
 	msg := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if len(attachFlags) > 0 {
+		enriched, aerr := appendCLIAttachments(st.HomeDir(), msg, attachFlags)
+		if aerr != nil {
+			fatal("%v", aerr)
+		}
+		msg = enriched
+	}
 	if msg == "" {
 		fatal("steer message is required")
 	}
@@ -60,13 +69,22 @@ func cmdSteer(ctx context.Context, st *store.Store, args []string) {
 func cmdWait(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("wait", flag.ExitOnError)
 	timeout := fs.Duration("timeout", 30*time.Minute, "max wait duration")
+	teamFlag := fs.Bool("team", false, "wait until entire team converges (all teammates settled & tasks closed)")
 	asJSON := fs.Bool("json", false, "output JSON array")
 	_ = fs.Parse(args)
 	ids := fs.Args()
 	if len(ids) == 0 {
-		fatal("usage: ensemble wait [--timeout 30m] <run_id...>")
+		fatal("usage: ensemble wait [--team] [--timeout 30m] <run_id...>")
 	}
-	res, err := waitForRuns(ctx, st, ids, *timeout)
+	var (
+		res []store.Run
+		err error
+	)
+	if *teamFlag {
+		res, err = waitForTeamRuns(ctx, st, ids, *timeout)
+	} else {
+		res, err = waitForRuns(ctx, st, ids, *timeout)
+	}
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -77,16 +95,46 @@ func cmdWait(ctx context.Context, st *store.Store, args []string) {
 	}
 	failed := false
 	for _, r := range res {
-		fmt.Printf("=== %s [%s] (%dms) ===\n%s\n", r.ID, r.Status, r.DurationMS, r.Output)
-		if r.LastError != "" {
-			fmt.Printf("error: %s\n", r.LastError)
+		fmt.Printf("=== %s [%s] (%dms) ===\n%s\n", r.ID, r.Status, r.DurationMS, latestTurnOutput(r))
+		if errTxt := runErrorSnippet(r); errTxt != "" {
+			fmt.Printf("error: %s\n", errTxt)
 		}
-		if r.Status != store.RunDone {
+		if r.Status != store.RunDone && r.Status != store.RunIdle {
 			failed = true
 		}
 	}
 	if failed {
 		os.Exit(2)
+	}
+}
+
+func waitForTeamRuns(ctx context.Context, st *store.Store, ids []string, timeout time.Duration) ([]store.Run, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		out := make([]store.Run, 0, len(ids))
+		allDone := true
+		for _, id := range ids {
+			rootID := st.ResolveRootRunID(ctx, id)
+			r, err := st.GetRun(ctx, rootID)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+			if !r.Status.IsTerminal() {
+				allDone = false
+			}
+		}
+		if allDone {
+			return out, nil
+		}
+		if time.Now().After(deadline) {
+			return out, fmt.Errorf("timed out waiting for team runs %v", ids)
+		}
+		select {
+		case <-ctx.Done():
+			return out, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 }
 

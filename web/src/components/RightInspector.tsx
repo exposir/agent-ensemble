@@ -10,7 +10,6 @@ import {
   FileText,
   ListChecks,
   MessageSquareMore,
-  Network,
   Pause,
   Play,
   Radar,
@@ -50,7 +49,6 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
   const rightTab = useEnsembleStore((s) => s.rightTab);
   const setRightTab = useEnsembleStore((s) => s.setRightTab);
-  const setViewMode = useEnsembleStore((s) => s.setViewMode);
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
   const selectRun = useEnsembleStore((s) => s.selectRun);
@@ -305,7 +303,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       <div className="flex-1 overflow-y-auto p-3">
         {rightTab === "progress" && (
           <div className="space-y-4">
-            {/* Family Topology Tree Card + 1-click jump to Infinite Canvas */}
+            {/* Family Topology Tree Card */}
             <section className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
               <div className="mb-2 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -316,19 +314,11 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                     </span>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setViewMode("topology")}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--foreground)] transition-colors hover:border-[var(--blue)] hover:text-[var(--blue)]"
-                >
-                  <Network className="h-3 w-3 text-[var(--blue)]" />
-                  无限拓扑图
-                </button>
               </div>
 
               {familySteps.length === 0 ? (
                 <p className="text-[12px] text-[var(--subtle-foreground)]">
-                  选择左侧任务查看主控与派生队友拓扑，或点右上角进入全局无限画布。
+                  选择左侧任务查看主控与派生队友拓扑。
                 </p>
               ) : (
                 <>

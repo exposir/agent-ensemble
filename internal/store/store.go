@@ -525,8 +525,8 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) (Project, error) {
 	if p.MaxDepth <= 0 {
 		p.MaxDepth = 2
 	}
-	if p.MaxBudgetUSD <= 0 {
-		p.MaxBudgetUSD = 20.0
+	if p.MaxBudgetUSD < 0 {
+		p.MaxBudgetUSD = 0
 	}
 
 	existing, err := s.GetProjectByName(ctx, p.Name)

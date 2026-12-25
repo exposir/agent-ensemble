@@ -3,9 +3,11 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -745,5 +747,172 @@ func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
 	posts, _ := st.ListTeamPosts(ctx, schedRun.ID)
 	if len(posts) != 1 || posts[0].FromRun != "human" || posts[0].ToRun != schedRun.ID {
 		t.Fatalf("expected 1 queued human mailbox post on %s, got %+v", schedRun.ID, posts)
+	}
+
+	// 5. POST /api/runs with mode=swarm creates 0-Lead anchor + N equal peer workers + seeded tasks!
+	swRes, err := http.Post(ts.URL+"/api/runs", "application/json",
+		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","mode":"swarm","workers":3,"sandbox_mode":"readonly","goal":"- Audit store\n- Audit daemon"}`))
+	if err != nil || swRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/runs swarm failed: resp=%v err=%v", swRes, err)
+	}
+	var swRoot store.Run
+	_ = json.NewDecoder(swRes.Body).Decode(&swRoot)
+	swRes.Body.Close()
+	if swRoot.Mode != store.RunModeSwarm || swRoot.Status != store.RunIdle {
+		t.Fatalf("expected swarm virtual root idle, got %+v", swRoot)
+	}
+	swPeers, _ := st.ListTeamPeers(ctx, swRoot.ID)
+	swTasks, _ := st.ListTeamTasks(ctx, swRoot.ID)
+	if len(swPeers) != 4 || len(swTasks) != 2 {
+		t.Fatalf("expected 1 anchor + 3 equal workers (4 peers) and 2 seeded tasks, got peers=%d tasks=%d", len(swPeers), len(swTasks))
+	}
+}
+
+func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := NewServer(st, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Multipart image upload (1x1 valid PNG bytes)
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+	}
+	var mpBuf bytes.Buffer
+	mw := multipart.NewWriter(&mpBuf)
+	fw, err := mw.CreateFormFile("file", "UI 截图.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fw.Write(pngBytes)
+	_ = mw.Close()
+
+	res, err := http.Post(ts.URL+"/api/attachments", mw.FormDataContentType(), &mpBuf)
+	if err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("multipart POST /api/attachments failed: resp=%v err=%v", res, err)
+	}
+	var meta1 attachmentMeta
+	_ = json.NewDecoder(res.Body).Decode(&meta1)
+	res.Body.Close()
+	if !meta1.IsImage || meta1.MimeType != "image/png" || meta1.Size != int64(len(pngBytes)) || !strings.HasPrefix(meta1.URL, "/api/attachments/att_") {
+		t.Fatalf("unexpected multipart attachment metadata: %+v", meta1)
+	}
+	if _, err := os.Stat(meta1.Path); err != nil {
+		t.Fatalf("expected attachment persisted on disk at %s: %v", meta1.Path, err)
+	}
+
+	// 2. GET /api/attachments/<stored_name> returns exact bytes + image/png + nosniff
+	getRes, err := http.Get(ts.URL + meta1.URL)
+	if err != nil || getRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s failed: resp=%v err=%v", meta1.URL, getRes, err)
+	}
+	gotBytes, _ := io.ReadAll(getRes.Body)
+	getRes.Body.Close()
+	if !bytes.Equal(gotBytes, pngBytes) || !strings.HasPrefix(getRes.Header.Get("Content-Type"), "image/png") || getRes.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("unexpected attachment GET response: len=%d ct=%q nosniff=%q", len(gotBytes), getRes.Header.Get("Content-Type"), getRes.Header.Get("X-Content-Type-Options"))
+	}
+
+	// 3. JSON data-URL base64 upload (non-image markdown doc)
+	docContent := "# Architecture Spec\nMultimodal test"
+	b64 := "data:text/markdown;base64," + base64.StdEncoding.EncodeToString([]byte(docContent))
+	res2, err := http.Post(ts.URL+"/api/attachments", "application/json",
+		bytes.NewBufferString(`{"name":"spec.md","data_base64":"`+b64+`"}`))
+	if err != nil || res2.StatusCode != http.StatusCreated {
+		t.Fatalf("JSON base64 POST /api/attachments failed: resp=%v err=%v", res2, err)
+	}
+	var meta2 attachmentMeta
+	_ = json.NewDecoder(res2.Body).Decode(&meta2)
+	res2.Body.Close()
+	if meta2.IsImage || !strings.HasSuffix(meta2.StoredName, ".md") {
+		t.Fatalf("unexpected JSON doc attachment metadata: %+v", meta2)
+	}
+
+	// 4. Path traversal attempts MUST be blocked with 404!
+	for _, bad := range []string{"/api/attachments/..%2Fensemble.db", "/api/attachments/sub/file.png", "/api/attachments/.."} {
+		badRes, err := http.Get(ts.URL + bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badRes.Body.Close()
+		if badRes.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 for traversal path %q, got %d", bad, badRes.StatusCode)
+		}
+	}
+
+	// 5. Method guards, empty/bad payloads, extensionless PNG magic sniff, long CJK filename sanitization, and HEAD!
+	if gRes, err := http.Get(ts.URL + "/api/attachments"); err != nil || gRes.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /api/attachments, got resp=%v err=%v", gRes, err)
+	}
+	if pRes, err := http.Post(ts.URL+meta1.URL, "application/json", nil); err != nil || pRes.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /api/attachments/<file>, got resp=%v err=%v", pRes, err)
+	}
+	if hRes, err := http.Head(ts.URL + meta1.URL); err != nil || hRes.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on HEAD %s, got resp=%v err=%v", meta1.URL, hRes, err)
+	}
+	if emptyRes, err := http.Post(ts.URL+"/api/attachments", "application/json", bytes.NewBufferString(`{"name":"empty.txt","data_base64":""}`)); err != nil || emptyRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty attachment, got resp=%v err=%v", emptyRes, err)
+	}
+	if badB64Res, err := http.Post(ts.URL+"/api/attachments", "application/json", bytes.NewBufferString(`{"name":"bad.png","data_base64":"!!!not-base64!!!"}`)); err != nil || badB64Res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid base64, got resp=%v err=%v", badB64Res, err)
+	}
+	// Extensionless PNG bytes with hostile path & >90-rune name -> sanitized & auto-suffixed .png
+	longHostile := "../../" + strings.Repeat("截图测试", 25) + " ?*<>|"
+	var mpLong bytes.Buffer
+	mwLong := multipart.NewWriter(&mpLong)
+	fwLong, _ := mwLong.CreateFormFile("file", longHostile)
+	_, _ = fwLong.Write(pngBytes)
+	_ = mwLong.Close()
+	longRes, err := http.Post(ts.URL+"/api/attachments", mwLong.FormDataContentType(), &mpLong)
+	if err != nil || longRes.StatusCode != http.StatusCreated {
+		t.Fatalf("long hostile filename upload failed: resp=%v err=%v", longRes, err)
+	}
+	var longMeta attachmentMeta
+	_ = json.NewDecoder(longRes.Body).Decode(&longMeta)
+	longRes.Body.Close()
+	if !longMeta.IsImage || !strings.HasSuffix(longMeta.StoredName, ".png") || strings.Contains(longMeta.StoredName, "..") || strings.Contains(longMeta.StoredName, "/") {
+		t.Fatalf("expected sanitized .png stored name, got %+v", longMeta)
+	}
+
+	// 6. Oversize (>25MB) payload rejected with 413 Request Entity Too Large
+	tooBig := bytes.Repeat([]byte("A"), (25<<20)+64)
+	var mpBig bytes.Buffer
+	mwBig := multipart.NewWriter(&mpBig)
+	fwBig, _ := mwBig.CreateFormFile("file", "huge.bin")
+	_, _ = fwBig.Write(tooBig)
+	_ = mwBig.Close()
+	bigRes, err := http.Post(ts.URL+"/api/attachments", mwBig.FormDataContentType(), &mpBig)
+	if err != nil || bigRes.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on >25MB upload, got resp=%v err=%v", bigRes, err)
+	}
+	bigRes.Body.Close()
+
+	// 7. Autopilot schedule with target_mode=swarm triggers a 0-Lead 3-worker swarm via POST /api/schedules/{id}/run!
+	proj, _ := st.UpsertProject(context.Background(), store.Project{Name: "sw-sched", Path: t.TempDir(), SandboxMode: store.SandboxNone})
+	scRes, err := http.Post(ts.URL+"/api/schedules", "application/json",
+		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","name":"nightly-swarm","interval_sec":3600,"trigger_mode":"timer","target_mode":"swarm","sandbox_mode":"readonly","goal":"- Sweep A\n- Sweep B"}`))
+	if err != nil || scRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST swarm schedule failed: resp=%v err=%v", scRes, err)
+	}
+	var scSwarm store.Schedule
+	_ = json.NewDecoder(scRes.Body).Decode(&scSwarm)
+	scRes.Body.Close()
+	trigRes, err := http.Post(ts.URL+"/api/schedules/"+scSwarm.ID+"/run", "application/json", nil)
+	if err != nil || trigRes.StatusCode != http.StatusCreated {
+		t.Fatalf("trigger swarm schedule failed: resp=%v err=%v", trigRes, err)
+	}
+	var trigRoot store.Run
+	_ = json.NewDecoder(trigRes.Body).Decode(&trigRoot)
+	trigRes.Body.Close()
+	swPeers, _ := st.ListTeamPeers(context.Background(), trigRoot.ID)
+	if trigRoot.Mode != store.RunModeSwarm || trigRoot.Status != store.RunIdle || len(swPeers) != 4 {
+		t.Fatalf("expected 0-Lead swarm + 3 workers from schedule trigger, got root=%s(%s) peers=%d", trigRoot.Mode, trigRoot.Status, len(swPeers))
 	}
 }

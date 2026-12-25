@@ -792,4 +792,103 @@ func TestCrossRepoChiefDelegationCLIAndAuditPost(t *testing.T) {
 	if !foundAudit {
 		t.Fatalf("expected cross-repo audit post referencing %s on caller board, got %+v", subChief.ID, posts)
 	}
+
+	// CLI `ensemble swarm` creates 0-Lead virtual anchor + N equal workers + seeded tasks!
+	runMain([]string{
+		"--home", homeDir,
+		"swarm", "--project", "agent-peer",
+		"--workers", "2",
+		"--sandbox", "readonly",
+		"--task", "Audit IPC protocol",
+		"--task", "Audit process reaper",
+		"--json",
+		"Leaderless peer audit",
+	})
+	peerRuns, _ := st.ListRuns(ctx, subProj.ID, "", 20)
+	var swarmRoot *store.Run
+	for i := range peerRuns {
+		if peerRuns[i].Depth == 0 && peerRuns[i].Mode == store.RunModeSwarm {
+			swarmRoot = &peerRuns[i]
+			break
+		}
+	}
+	if swarmRoot == nil || swarmRoot.Status != store.RunIdle {
+		t.Fatalf("expected leaderless swarm anchor created via CLI, got %+v", swarmRoot)
+	}
+	swPeers, _ := st.ListTeamPeers(ctx, swarmRoot.ID)
+	swTasks, _ := st.ListTeamTasks(ctx, swarmRoot.ID)
+	if len(swPeers) != 3 || len(swTasks) != 2 {
+		t.Fatalf("expected 1 anchor + 2 workers & 2 seeded tasks, got peers=%d tasks=%d", len(swPeers), len(swTasks))
+	}
+}
+
+func TestAutopilotScheduleCLIGitChangeChiefRunAndDelete(t *testing.T) {
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	git := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "e2e@local")
+	git("config", "user.name", "E2E")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# autoapp\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", ".")
+	git("commit", "-m", "initial")
+
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "autoapp", "--path", repoDir, "--sandbox", "worktree"})
+
+	runMain([]string{
+		"--home", homeDir,
+		"schedule", "add",
+		"--project", "autoapp",
+		"--name", "commit-audit",
+		"--trigger", "git_change",
+		"--target", "chief",
+		"--every", "15m",
+		"--daily-budget", "12.5",
+		"--sandbox", "worktree",
+		"Audit newly landed commits for concurrency regressions",
+	})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	scs, err := st.ListSchedules(ctx)
+	if err != nil || len(scs) != 1 {
+		t.Fatalf("expected 1 autopilot schedule, got %d err=%v", len(scs), err)
+	}
+	sc := scs[0]
+	if sc.TriggerMode != store.TriggerGitChange || sc.TargetMode != store.RunModeChief || sc.DailyBudgetUSD != 12.5 || sc.IntervalSec != 900 || sc.SandboxMode != store.SandboxWorktree {
+		t.Fatalf("unexpected autopilot schedule fields: %+v", sc)
+	}
+	if len(sc.LastSeenSHA) < 7 {
+		t.Fatalf("expected git_change schedule add to baseline repo HEAD SHA, got %q", sc.LastSeenSHA)
+	}
+	if sc.Goal != "Audit newly landed commits for concurrency regressions" {
+		t.Fatalf("expected positional schedule goal, got %q", sc.Goal)
+	}
+
+	runMain([]string{"--home", homeDir, "schedule", "run", sc.ID})
+	proj, _ := st.GetProject(ctx, "autoapp")
+	chief, err := st.GetProjectChief(ctx, proj.ID)
+	if err != nil || chief.Mode != store.RunModeChief || !strings.Contains(chief.Goal, "Audit newly landed commits") {
+		t.Fatalf("expected schedule run --target chief to dispatch to standing project chief, got %+v err=%v", chief, err)
+	}
+
+	runMain([]string{"--home", homeDir, "schedule", "delete", sc.ID})
+	after, _ := st.ListSchedules(ctx)
+	if len(after) != 0 {
+		t.Fatalf("expected schedule delete to remove %s, remaining=%+v", sc.ID, after)
+	}
 }

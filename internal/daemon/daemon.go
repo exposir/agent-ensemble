@@ -446,6 +446,16 @@ func (d *Daemon) processDueSchedules(ctx context.Context) {
 		switch sc.TargetMode {
 		case store.RunModeChief:
 			r, _, _, rerr = d.store.DispatchToProjectChief(ctx, proj.ID, prompt, "", "", sc.SandboxMode, sc.VerifyCmd)
+		case store.RunModeSwarm:
+			r, _, _, rerr = d.store.CreateSwarm(ctx, store.SwarmRequest{
+				ProjectID:   sc.ProjectID,
+				Label:       "巡航蜂群 · " + sc.Name,
+				Goal:        prompt,
+				Workers:     3,
+				SandboxMode: sc.SandboxMode,
+				VerifyCmd:   sc.VerifyCmd,
+				CreatedBy:   "schedule:" + sc.ID,
+			})
 		case store.RunModeTeam, "":
 			r, _, _, rerr = d.store.DispatchToScheduleLead(ctx, sc, prompt)
 		default:
@@ -519,6 +529,13 @@ func (d *Daemon) dispatchPendingRuns(ctx context.Context) {
 	}
 }
 
+func isTeamQuiescenceSynthesisTurn(r store.Run) bool {
+	if len(r.Turns) == 0 {
+		return false
+	}
+	return r.Turns[len(r.Turns)-1].CreatedBy == "team-quiesced"
+}
+
 func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	proj, err := d.store.GetProject(ctx, run.ProjectID)
 	if err != nil {
@@ -533,20 +550,24 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		MaxBudgetUSD:   proj.MaxBudgetUSD,
 	}
 
-	// Hard outer wall 1: budget ceiling.
-	if err := policy.CheckBudget(proj.BudgetUsedUSD); err != nil {
-		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", err.Error(), 0, 0)
-		_, _ = d.store.CreateApproval(ctx, store.Approval{
-			ProjectID:   proj.ID,
-			RunID:       run.ID,
-			Category:    "budget_limit",
-			Title:       fmt.Sprintf("Budget ceiling reached for %s ($%.2f)", proj.Name, proj.MaxBudgetUSD),
-			Context:     fmt.Sprintf("Run %s paused before launch: %v", run.ID, err),
-			Options:     []string{"A (Recommended): Keep paused and review spend", "B: Increase project max_budget"},
-			Recommended: "A",
-		})
-		d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: err.Error()})
-		return
+	// Hard outer wall 1: per-session budget ceiling (0 = unlimited).
+	// Never block the Lead's final post-quiescence synthesis turn so already-completed teammate work always converges.
+	if policy.MaxBudgetUSD > 0 && !isTeamQuiescenceSynthesisTurn(run) {
+		sessionSpend := d.store.TeamSpendUSD(ctx, run.ID)
+		if err := policy.CheckBudget(sessionSpend); err != nil {
+			_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", err.Error(), 0, 0)
+			_, _ = d.store.CreateApproval(ctx, store.Approval{
+				ProjectID:   proj.ID,
+				RunID:       run.ID,
+				Category:    "budget_limit",
+				Title:       fmt.Sprintf("Session budget ceiling reached for %s ($%.2f)", proj.Name, proj.MaxBudgetUSD),
+				Context:     fmt.Sprintf("Run %s paused before launch: %v", run.ID, err),
+				Options:     []string{"A (Recommended): Keep paused and review spend", "B: Increase or disable project per-session max_budget"},
+				Recommended: "A",
+			})
+			d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: err.Error()})
+			return
+		}
 	}
 
 	// Hard outer wall 2: depth limit.
@@ -572,7 +593,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	baseRef := "HEAD"
 	if run.Depth > 0 {
 		rootID := d.store.ResolveRootRunID(ctx, run.ID)
-		if root, rerr := d.store.GetRun(ctx, rootID); rerr == nil && root.ProjectID == run.ProjectID && (root.Mode == store.RunModeTeam || root.Mode == store.RunModeChief) {
+		if root, rerr := d.store.GetRun(ctx, rootID); rerr == nil && root.ProjectID == run.ProjectID && (root.Mode == store.RunModeTeam || root.Mode == store.RunModeChief || root.Mode == store.RunModeSwarm) {
 			switch mode {
 			case "", store.SandboxWorktree, store.SandboxNone:
 				sandboxID = root.ID

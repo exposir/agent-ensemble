@@ -155,6 +155,7 @@ interface EnsembleState {
   searchQuery: string;
   boardFilter: string;
   runMode: RunMode;
+  swarmWorkers: number;
   agentCli: string;
   model: string;
   sandboxMode: SandboxMode;
@@ -180,6 +181,7 @@ interface EnsembleState {
   setSearchQuery: (q: string) => void;
   setBoardFilter: (q: string) => void;
   setRunMode: (m: RunMode) => void;
+  setSwarmWorkers: (n: number) => void;
   setAgentCli: (a: string) => void;
   setModel: (m: string) => void;
   setSandboxMode: (s: SandboxMode) => void;
@@ -403,6 +405,7 @@ export const useEnsembleStore = create<EnsembleState>()(
       searchQuery: "",
       boardFilter: "",
       runMode: "team",
+      swarmWorkers: 3,
       agentCli: "",
       model: "group/deepseek1214",
       sandboxMode: "",
@@ -476,6 +479,7 @@ export const useEnsembleStore = create<EnsembleState>()(
       setSearchQuery: (searchQuery) => set({ searchQuery }),
       setBoardFilter: (boardFilter) => set({ boardFilter }),
       setRunMode: (runMode) => set({ runMode }),
+      setSwarmWorkers: (swarmWorkers) => set({ swarmWorkers }),
       setAgentCli: (agentCli) => set({ agentCli }),
       setModel: (model) => set({ model }),
       setSandboxMode: (sandboxMode) => set({ sandboxMode }),
@@ -497,6 +501,7 @@ export const useEnsembleStore = create<EnsembleState>()(
         hideSubagents: s.hideSubagents,
         expandedRunTeams: s.expandedRunTeams,
         runMode: s.runMode,
+        swarmWorkers: s.swarmWorkers,
         model: s.model,
       }),
     },

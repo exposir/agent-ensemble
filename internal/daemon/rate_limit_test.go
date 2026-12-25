@@ -1036,3 +1036,214 @@ func TestP0P1MailboxWaveResetCappedTeammateNoLivelockAndConcurrentScheduleDispat
 		t.Fatalf("expected RunDone after clean finalize, got %s", doneLin.Status)
 	}
 }
+
+type leaderlessSwarmRunner struct {
+	st          *store.Store
+	leadCalls   atomic.Int32
+	workerCalls atomic.Int32
+}
+
+func (r *leaderlessSwarmRunner) Name() string { return "leaderless-swarm" }
+
+func (r *leaderlessSwarmRunner) Run(ctx context.Context, req runner.Request) (runner.Response, error) {
+	if req.Run.Depth == 0 {
+		r.leadCalls.Add(1)
+		return runner.Response{}, errors.New("swarm virtual root anchor MUST NEVER be dispatched to an LLM")
+	}
+	r.workerCalls.Add(1)
+	rootID := req.RootRunID
+	claimed, err := r.st.ClaimTeamTask(ctx, rootID, req.Run.ID, "")
+	if err != nil || claimed == nil {
+		return runner.Response{Output: "no remaining tasks; yielding idle"}, nil
+	}
+	_, _ = r.st.CompleteTeamTask(ctx, claimed.ID, store.TaskDone, "verified by "+req.Run.Label)
+	return runner.Response{
+		Output:   "completed " + claimed.Title,
+		CostUSD:  0.05,
+		Duration: 5 * time.Millisecond,
+	}, nil
+}
+
+func TestLeaderlessPeerSwarmSelfClaimZeroLeadTokensAndHostAutoSummary(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:         "swarm-proj",
+		Path:         t.TempDir(),
+		SandboxMode:  store.SandboxNone,
+		MaxParallel:  6,
+		MaxDepth:     2,
+		MaxBudgetUSD: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root, workers, tasks, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID:   proj.ID,
+		Goal:        "- Fix parser edge case\n- Fix lexer unicode\n- Fix codegen spill\n- Fix linker reloc",
+		Workers:     3,
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Mode != store.RunModeSwarm || root.Status != store.RunIdle || len(workers) != 3 || len(tasks) != 4 {
+		t.Fatalf("unexpected CreateSwarm result: root=%s(%s) workers=%d tasks=%d", root.Mode, root.Status, len(workers), len(tasks))
+	}
+
+	sr := &leaderlessSwarmRunner{st: st}
+	d := New(st, sr, Config{
+		PollInterval:  20 * time.Millisecond,
+		MaxGlobal:     6,
+		LaunchSpacing: -1,
+	}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(ctx) }()
+	d.Notify()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := st.GetRun(ctx, root.ID)
+		if got.Status == store.RunDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	finalRoot, _ := st.GetRun(ctx, root.ID)
+	if finalRoot.Status != store.RunDone {
+		t.Fatalf("expected leaderless swarm root auto-closed to RunDone, got %s", finalRoot.Status)
+	}
+	if sr.leadCalls.Load() != 0 {
+		t.Fatalf("expected ZERO Lead LLM calls in leaderless swarm, got %d", sr.leadCalls.Load())
+	}
+	if !strings.Contains(finalRoot.Output, "无组长蜂群自动汇总（0 Lead Token）") || !strings.Contains(finalRoot.Output, "完成 `4`") {
+		t.Fatalf("expected zero-token host scoreboard summary in root output, got:\n%s", finalRoot.Output)
+	}
+
+	// Follow-up steer on a finished swarm injects Task #5 + broadcasts to peers and auto-converges again with 0 Lead tokens!
+	if _, queued, err := st.SteerOrQueueRun(ctx, root.ID, "human", "Fix optimizer pass #5"); err != nil || !queued {
+		t.Fatalf("swarm follow-up steer failed: queued=%v err=%v", queued, err)
+	}
+	d.Notify()
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := st.GetRun(ctx, root.ID)
+		_, _, doneCnt, _ := st.CountTeamTasksByStatus(ctx, root.ID)
+		if got.Status == store.RunDone && doneCnt == 5 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	after2, _ := st.GetRun(ctx, root.ID)
+	_, _, doneAfter, _ := st.CountTeamTasksByStatus(ctx, root.ID)
+	if after2.Status != store.RunDone || doneAfter != 5 || sr.leadCalls.Load() != 0 {
+		t.Fatalf("expected swarm follow-up Task #5 completed & auto-closed with 0 Lead calls, got status=%s done=%d leadCalls=%d", after2.Status, doneAfter, sr.leadCalls.Load())
+	}
+}
+
+func TestSwarmBoundaryClampingNumberedTasksCapExhaustionAndAutopilotTrigger(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:         "swarm-edge",
+		Path:         t.TempDir(),
+		SandboxMode:  store.SandboxNone,
+		MaxParallel:  6,
+		MaxDepth:     2,
+		MaxBudgetUSD: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Validation & worker clamping (0->3, 1->2, 99->16) + numbered list extraction + dedup.
+	if _, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{ProjectID: proj.ID}); err == nil {
+		t.Fatal("expected CreateSwarm with empty goal & tasks to fail")
+	}
+	_, wDefault, tNumbered, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID: proj.ID,
+		Workers:   0,
+		Goal:      "1. Audit A\n2. Audit B\n3) Audit C\n4) Audit A",
+	})
+	if err != nil || len(wDefault) != 3 || len(tNumbered) != 3 {
+		t.Fatalf("expected default 3 workers & 3 deduplicated numbered tasks, got w=%d t=%d err=%v", len(wDefault), len(tNumbered), err)
+	}
+	_, wMin, _, err := st.CreateSwarm(ctx, store.SwarmRequest{ProjectID: proj.ID, Workers: 1, Goal: "Min clamp"})
+	if err != nil || len(wMin) != 2 {
+		t.Fatalf("expected Workers=1 clamped to 2, got %d err=%v", len(wMin), err)
+	}
+	_, wMax, _, err := st.CreateSwarm(ctx, store.SwarmRequest{ProjectID: proj.ID, Workers: 99, Goal: "Max clamp"})
+	if err != nil || len(wMax) != 16 {
+		t.Fatalf("expected Workers=99 clamped to 16, got %d err=%v", len(wMax), err)
+	}
+
+	// 2. Cap exhaustion: if all swarm workers hit maxTeamTurns while an open task remains,
+	//    Pass 3 MUST close cleanly with host scoreboard instead of livelocking forever!
+	capRoot, capWorkers, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID: proj.ID,
+		Workers:   2,
+		Tasks:     []string{"Unfinished leftover task"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, w := range capWorkers {
+		// Simulate worker having reached maxTeamTurns=2 and settled to idle.
+		_ = st.UpdateRunStatus(ctx, w.ID, store.RunIdle, "", "", "did turn 1", "", 0.01, 10)
+		_, _ = st.SteerRunByActor(ctx, w.ID, "task-board", "turn 2")
+		_ = st.UpdateRunStatus(ctx, w.ID, store.RunIdle, "", "", "did turn 2", "", 0.01, 10)
+	}
+	d := New(st, runner.NewShellRunner(), Config{PollInterval: 50 * time.Millisecond, MaxGlobal: 4, MaxTeamTurns: 2, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
+	d.processTeamEvents(ctx)
+	closedCap, _ := st.GetRun(ctx, capRoot.ID)
+	if closedCap.Status != store.RunDone || !strings.Contains(closedCap.Output, "剩余 `1`") {
+		t.Fatalf("expected capped swarm closed cleanly with leftover scoreboard, got status=%s out=%q", closedCap.Status, closedCap.Output)
+	}
+
+	// 3. Daemon processDueSchedules with TargetMode=RunModeSwarm creates 0-Lead swarm root + 3 workers!
+	sc, err := st.CreateSchedule(ctx, store.Schedule{
+		ProjectID:   proj.ID,
+		Name:        "timer-swarm",
+		Goal:        "- Check A\n- Check B",
+		IntervalSec: 60,
+		TriggerMode: store.TriggerTimer,
+		TargetMode:  store.RunModeSwarm,
+		SandboxMode: store.SandboxNone,
+		Enabled:     true,
+		NextRunAt:   now.Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.processDueSchedules(ctx)
+	allRuns, _ := st.ListRuns(ctx, proj.ID, "", 50)
+	var foundSchedSwarm *store.Run
+	for i := range allRuns {
+		if allRuns[i].Depth == 0 && allRuns[i].Mode == store.RunModeSwarm && allRuns[i].CreatedBy == "schedule:"+sc.ID {
+			foundSchedSwarm = &allRuns[i]
+			break
+		}
+	}
+	if foundSchedSwarm == nil || foundSchedSwarm.Status != store.RunIdle {
+		t.Fatalf("expected processDueSchedules to spawn 0-Lead swarm anchor, got %+v", foundSchedSwarm)
+	}
+	schedPeers, _ := st.ListTeamPeers(ctx, foundSchedSwarm.ID)
+	if len(schedPeers) != 4 {
+		t.Fatalf("expected 1 anchor + 3 workers from autopilot swarm, got %d", len(schedPeers))
+	}
+}

@@ -662,6 +662,16 @@ func (s *Server) handleScheduleAction(w http.ResponseWriter, r *http.Request) {
 		switch sc.TargetMode {
 		case store.RunModeChief:
 			out, _, _, rerr = s.store.DispatchToProjectChief(r.Context(), sc.ProjectID, sc.Goal, "", "", sc.SandboxMode, sc.VerifyCmd)
+		case store.RunModeSwarm:
+			out, _, _, rerr = s.store.CreateSwarm(r.Context(), store.SwarmRequest{
+				ProjectID:   sc.ProjectID,
+				Label:       "巡航蜂群 · " + sc.Name,
+				Goal:        sc.Goal,
+				Workers:     3,
+				SandboxMode: sc.SandboxMode,
+				VerifyCmd:   sc.VerifyCmd,
+				CreatedBy:   "schedule:" + sc.ID,
+			})
 		case store.RunModeTeam, "":
 			out, _, _, rerr = s.store.DispatchToScheduleLead(r.Context(), sc, sc.Goal)
 		default:

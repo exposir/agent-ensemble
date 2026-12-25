@@ -42,6 +42,27 @@ func (s *Store) ListTeamPeers(ctx context.Context, rootRunID string) ([]Run, err
 	return out, rows.Err()
 }
 
+// TeamSpendUSD sums total USD spend across a single root session and all its descendants
+// on the read pool so budget enforcement is scoped per-session rather than lifetime per-project.
+func (s *Store) TeamSpendUSD(ctx context.Context, runID string) float64 {
+	if strings.TrimSpace(runID) == "" {
+		return 0
+	}
+	rootID := s.ResolveRootRunID(ctx, runID)
+	if rootID == "" {
+		return 0
+	}
+	var total float64
+	_ = s.rdb.QueryRowContext(ctx, `
+		WITH RECURSIVE team_tree(id) AS (
+			SELECT ?
+			UNION ALL
+			SELECT r.id FROM runs r JOIN team_tree t ON r.parent_run_id = t.id
+		)
+		SELECT COALESCE(SUM(cost_usd), 0) FROM runs WHERE id IN (SELECT id FROM team_tree)`, rootID).Scan(&total)
+	return total
+}
+
 func (s *Store) ResolveTeamPeer(ctx context.Context, rootRunID, ref string) (Run, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -70,7 +91,7 @@ func (s *Store) ResolveTeamPeer(ctx context.Context, rootRunID, ref string) (Run
 func (s *Store) ListActiveTeamRoots(ctx context.Context) ([]Run, error) {
 	rows, err := s.rdb.QueryContext(ctx, `
 		SELECT `+runSelectCols+` FROM runs
-		WHERE depth=0 AND mode IN ('team','chief') AND status NOT IN ('done','failed','cancelled')
+		WHERE depth=0 AND mode IN ('team','chief','swarm') AND status NOT IN ('done','failed','cancelled')
 		ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err

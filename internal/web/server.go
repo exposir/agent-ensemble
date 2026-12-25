@@ -9,6 +9,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -82,6 +83,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/state", s.handleStateFile)
 	s.mux.HandleFunc("/api/schedules", s.handleSchedules)
 	s.mux.HandleFunc("/api/schedules/", s.handleScheduleAction)
+	s.mux.HandleFunc("/api/attachments", s.handleAttachments)
+	s.mux.HandleFunc("/api/attachments/", s.handleAttachmentFile)
 	s.mux.HandleFunc("/api/events", s.handleSSE)
 }
 
@@ -289,13 +292,67 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
-		var run store.Run
-		if err := json.NewDecoder(r.Body).Decode(&run); err != nil {
+		var req struct {
+			store.Run
+			Workers int      `json:"workers"`
+			Tasks   []string `json:"tasks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		run := req.Run
 		if p, err := s.store.GetProject(ctx, run.ProjectID); err == nil {
 			run.ProjectID = p.ID
+		}
+		if run.Mode == store.RunModeSwarm {
+			root, workers, seededTasks, err := s.store.CreateSwarm(ctx, store.SwarmRequest{
+				ProjectID:   run.ProjectID,
+				Label:       run.Label,
+				Goal:        run.Goal,
+				Workers:     req.Workers,
+				Tasks:       req.Tasks,
+				SandboxMode: run.SandboxMode,
+				AgentCLI:    run.AgentCLI,
+				Model:       run.Model,
+				VerifyCmd:   run.VerifyCmd,
+				CreatedBy:   run.CreatedBy,
+			})
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			slimRoot := store.CompactRunForOverview(root)
+			s.publishEvent(daemon.Event{
+				Type:      "run.created",
+				ProjectID: root.ProjectID,
+				RefID:     root.ID,
+				Message:   fmt.Sprintf("Started leaderless swarm %s (%d peers)", root.ID, len(workers)),
+				Run:       &slimRoot,
+			})
+			for i := range workers {
+				slimW := store.CompactRunForOverview(workers[i])
+				s.publishEvent(daemon.Event{
+					Type:      "run.created",
+					ProjectID: workers[i].ProjectID,
+					RefID:     workers[i].ID,
+					Message:   "Queued swarm peer " + workers[i].Label,
+					Run:       &slimW,
+				})
+			}
+			for i := range seededTasks {
+				tCopy := seededTasks[i]
+				s.publishEvent(daemon.Event{
+					Type:      "task.updated",
+					ProjectID: root.ProjectID,
+					RefID:     tCopy.ID,
+					Message:   "Seeded swarm task " + tCopy.Title,
+					Task:      &tCopy,
+				})
+			}
+			s.notifyDaemon()
+			writeJSON(w, http.StatusCreated, root)
+			return
 		}
 		out, err := s.store.CreateRun(ctx, run)
 		if err != nil {

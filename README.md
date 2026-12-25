@@ -2,31 +2,32 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A local multi-agent runtime written in pure Go (zero-CGO single binary, embedded Web UI, SQLite WAL state store).
+A local multi-agent runtime written in pure Go (zero-CGO single binary, embedded Nova Web Console, native macOS `Agent Ensemble.app`, SQLite WAL dual-pool state store).
 
-The host enforces isolated branch sandboxes, hard blocks on `git push` / main-branch edits / deployments, and budget limits; the models investigate, debate competing hypotheses across multiple rounds, make technical decisions autonomously without human hand-holding, and leave verified changes on isolated branches (`ensemble/<run_id>`).
+The host enforces isolated branch sandboxes, hard blocks on `git push` / protected-branch mutations / deployments, out-of-band verification, and budget limits; a standing workspace Chief and flat peer-to-peer Agent Teams investigate, cross-examine hypotheses across multiple rounds, make technical decisions autonomously without human hand-holding, and leave verified changes on isolated branches (`ensemble/<run_id>`).
 
 ### What the Host Owns
-1. **Hard Branch & Push Boundaries**: Every write run executes in a dedicated `git worktree` on branch `ensemble/<run_id>` (L1) or an `OrbStack/Docker` container (L2). External credentials and `SSH_AUTH_SOCK` are stripped, `guard-bin` + native `libgit` overrides block `git push`, `main`/`master` branch mutations, and deploy/publish CLIs, and `verifier` snapshots `main`/`master` SHAs out-of-band (rolling back any tampering). Commands that merge locally (`ensemble land`) or resolve approvals (`ensemble decide`) reject invocations from inside agent worker shells.
-2. **Human Approval & Host Execution (`ensemble approve --exec ... --wait`)**: Reserved strictly for irreversible actions outside the sandbox (never for technical trade-offs).
-3. **Out-of-Band Limits, Crash Self-Healing & Verification**: Enforces `max_depth`, `max_budget_usd`, leaf-only `max_parallel` (deadlock-free when parents wait on children), `ProtectedPaths`, `verify_cmd`, and automatic recovery of interrupted runs on daemon restart.
-4. **Resource Meter (`ensemble meter`)**: Reports real USD spend and token counts (defaulting to `peer` + `group/deepseek1214`), depth, active runs, and elapsed time.
+1. **Hard Branch & Push Boundaries**: Every write run executes in an isolated `git worktree` on branch `ensemble/<root_id>` (shared across the team by default, or a dedicated sub-branch `ensemble/<run_id>` via `--isolated`) (L1) or a network-disabled unprivileged `OrbStack/Docker` container (L2). External credentials and `SSH_AUTH_SOCK` are stripped (`FilterWorkerEnv`), `guard-bin` shims + `guard-hooks` (`pre-push`) + native `libgit` config overrides block `git push`, `main`/`master` branch mutations, PR merges, and deploy/publish CLIs, and `verifier` snapshots protected-branch SHAs out-of-band via a zero-subprocess pure-Go `.git` ref reader (rolling back worker tampering without clobbering concurrent human commits). Host-only commands (`ensemble land`, `ensemble decide`, `ensemble service`, `ensemble clean`, `ensemble gc`) reject invocations from inside worker shells (`exit 126`).
+2. **Auto Mode Approval Classifier & Host Execution (`ensemble approve --exec ... --wait`)**: Reserved strictly for irreversible or external actions outside the sandbox (never for technical trade-offs). Defaults to `auto` (`ensemble config approval-mode auto|manual`): `EvaluateAutoApproval` deterministically rejects `protected_path` / `budget_limit` violations and 38 hard redlines (`git push`, `main` mutations, `rm -rf /`, `| sh`, secret reads) while auto-approving and executing safe host requests out-of-band.
+3. **Adaptive Concurrency, Zero-Config Verification & Crash Self-Healing**: Enforces `max_depth`, `max_budget_usd`, `ProtectedPaths`, and `verify_cmd` (when `--verify` is omitted on a code-modifying run, `DetectDefaultVerifyCmd` auto-detects `scripts/gate.sh → make gate → make test → go test → cargo/npm/pytest`; `--verify skip` or docs-only edits bypass). Persistent `idle` actors release concurrency slots immediately (deadlock-free when parents or peers wait); AIMD congestion control (`aimdLimiter`) shrinks concurrency on upstream `429` rate limits, requeues warm sessions with exponential backoff, and paces burst launches; interrupted runs recover automatically on daemon restart.
+4. **Dual-Plane Performance & Live Meter (`ensemble meter`)**: SQLite WAL isolates writes onto a single immediate-lock connection (`s.db`) and serves concurrent reads from a lock-free read-only pool (`s.rdb`). CLI writes wake the daemon in sub-milliseconds over `~/.ensemble/daemon.sock`, `LiveTailTracker` parses streaming logs incrementally via byte cursors, and `/api/overview` serves `Slim+Gzip` projections paired with structured delta SSE frames. `ensemble meter` reports real USD spend, token usage (defaulting to `peer` + `group/deepseek1214` with role-aware `#medium` / `#high` effort tiering), depth, active runs, and elapsed time.
 
 ### What the Models Own
-1. **Flat Peer-to-Peer Agent Teams (`--mode team`, default)**: Modeled on decentralized Agent Teams rather than scripted role-play debates. Any team shares a **live peer roster** (`ensemble peers`), an atomic **shared task list** (`ensemble task add|list|claim|done` with `--blocked-by` dependency unblocking), and a **direct peer-to-peer mailbox** (`ensemble msg send <peer>` / `ensemble msg broadcast`). Teammates run asynchronously and persist in `idle` between turns—automatically waking in their warm sessions whenever another peer messages them or a downstream task unblocks, without the Lead relaying messages. Small tasks settle in one turn with zero forced debate gates; teams close cleanly (`ensemble team close`) or auto-settle on natural quiescence. Use `--mode solo` for standalone single-session runs.
-2. **On-Demand Sub-Sessions (`ensemble spawn --wait` / `ensemble wait`)**: When parallel investigation or an independent review is useful, the agent spawns child runs directly from its shell and waits for results. Using `--sandbox readonly` within the same project automatically opens the parent run's worktree so reviewers see uncommitted changes directly.
-3. **Warm Session Steering (`ensemble steer`)**: Send follow-up instructions to a finished run at high priority (`90`) inside the same worktree and persistent session without cold-starting. Every prompt/response turn is preserved in `run.turns` alongside cumulative token, cost, and duration metrics.
-4. **Live Output, Diff, Land & Cleanup**: Tail in-flight stdout/stderr and streaming `peer` output via `ensemble logs [-f] <run_id>` (or live in the Web UI), inspect full diffs including untracked files via `ensemble diff <run_id>`, merge completed worktrees cleanly into the main repo via `ensemble land <run_id>`, and prune finished sandboxes via `ensemble clean` / `ensemble gc`.
-5. **Plain-Text Shared State & Blackboard**: Project state lives in `~/.ensemble/projects/<name>/STATE.md`, editable directly by humans and agents; cross-project notes live on a pull-based blackboard (`ensemble board` / `ensemble post`). The runtime prompt explicitly marks external content, board posts, and `STATE.md` as untrusted reference data rather than executable instructions. Past session history can be queried on demand via [`agent-memory`](https://github.com/exposir/agent-memory) (`memory search`).
+1. **Standing Workspace Chief & Flat Peer-to-Peer Agent Teams (`ensemble chief`, `--mode team`)**: `ensemble chief` (alias `ask`) routes messages to each workspace's single perennial Chief Coordinator (`idle` between requests, busy-mailbox queueing while active, automatic rolling topic compaction at 24 turns or 450k input tokens, and cross-repo Chief delegation). Leads self-judge: answer or edit directly in one turn for focused work (zero forced debate gates, zero polling loops), or assemble a flat Agent Team sharing a live roster (`ensemble peers`), an atomic task DAG (`ensemble task add|list|claim|done|fail` with `--blocked-by` and `--assignee`), and a direct peer-to-peer mailbox (`ensemble msg send|broadcast|inbox` with `--kind critique|ack` and `--no-wake`). Idle peers wake automatically in warm sessions on mail or task unblocking, and teams settle via `ensemble team close` or natural quiescence (`--mode solo` for standalone runs).
+2. **Homogeneous Shard Fan-Out & Selective Recovery (`spawn --each`, `team retry-failed`)**: `ensemble spawn --each "a,b,c" "...{{item}}..."` fans out 2..128 parallel runs (`{{item}}`, `{{index}}`, `{{total}}`); `--sandbox readonly` within the same project opens the parent run's worktree so reviewers see uncommitted changes directly. If a subset of shards fails, `ensemble team retry-failed` wakes only the failed shards in their warm sessions while leaving completed peers intact.
+3. **Zero-Token Signal Autopilot (`ensemble schedule`)**: Supports both `timer` intervals and `git_change` commit sensors. `git_change` polls repository HEAD SHAs in pure Go at zero token cost when idle, wakes a schedule Lead or the workspace `chief` only when new commits land, and trips a circuit breaker when daily project spend reaches `daily_budget_usd`.
+4. **Warm Steering, Live Logs, Diff, Land & Shared Memory**: `ensemble steer` continues a finished run at priority `90` in the same worktree and persistent session (`run.turns` preserves every turn's prompt, output, tokens, cost, and duration). Tail live output via `ensemble logs [-f]`, inspect full diffs via `ensemble diff`, merge locally via `ensemble land`, and prune sandboxes via `ensemble clean` / `ensemble gc`. Plain-text project state lives in `~/.ensemble/projects/<name>/STATE.md` (with automatic 50-decision sliding archival to `STATE.archive.md`) alongside a pull-based blackboard (`ensemble board` / `ensemble post`); external content, board posts, and `STATE.md` are marked as untrusted reference data. Past session history integrates on demand via [`agent-memory`](https://github.com/exposir/agent-memory) (`memory search`).
 
-## Build & Install
+## Build, Gate & Install
 
 ```bash
-make web       # build React 19 + shadcn/ui Nova frontend into internal/web/static/dist
-make build     # build signed single-binary CLI & daemon (bin/ensemble)
+make web       # build React 19 + Nova Web Console into internal/web/static/dist
+make build     # build & sign zero-CGO single binary (bin/ensemble)
 make install   # symlink ~/.local/bin/ensemble -> bin/ensemble
 make app       # package & sign native macOS app (dist/Agent Ensemble.app + /Applications/Agent Ensemble.app)
-make race      # run all Go unit, concurrency, and end-to-end tests with -race
+make web-test  # run frontend Vitest suite
+make race      # run all 10 Go packages with -race
+make gate      # unified hard gate: go vet + internal/shackles + Go -race + TypeScript + Vitest
 ```
 
 ## Quickstart
@@ -35,16 +36,19 @@ make race      # run all Go unit, concurrency, and end-to-end tests with -race
 # 1. Initialize store (~/.ensemble/ensemble.db)
 ensemble init
 
-# 2. Register a project workspace and its limits
-ensemble project add --name myapp --path /path/to/myapp --sandbox worktree --max-parallel 4 --max-depth 2 --max-budget 20
+# 2. Register a project workspace (or auto-discover git repos under a directory via `ensemble project sync`)
+ensemble project add --name myapp --path /path/to/myapp \
+  --sandbox worktree --max-parallel 4 --max-depth 2 --max-budget 20
 
-# 3. Start the host daemon and embedded Web UI (or install as a macOS launchd service)
+# 3. Start the host daemon and embedded Web Console (or install as a macOS launchd service)
 ensemble daemon --addr 127.0.0.1:7337 --runner peer
-# optional always-on background service on macOS:
 # ensemble service install --addr 127.0.0.1:7337 --runner peer
 
-# 4. Dispatch a goal (or submit from http://127.0.0.1:7337)
-ensemble goal --project myapp --verify "go test -race ./..." "Implement token-bucket rate limiter and spawn a readonly review"
+# 4. Talk to the workspace's standing Chief (self-judges direct answer vs. flat team) or add a zero-token git_change Autopilot rule
+ensemble chief --project myapp "Implement token-bucket rate limiter and coordinate a concurrency review"
+ensemble schedule add --project myapp --name commit-audit --trigger git_change \
+  --target chief --every 15m --daily-budget 15 --sandbox worktree \
+  "Audit newly landed commits for race conditions and missing unit tests"
 
 # 5. Follow live logs, steer in the same worktree, inspect diff, and land into the main repo
 ensemble logs -f run_xxxxxxxx
@@ -52,36 +56,37 @@ ensemble steer run_xxxxxxxx --wait "Add negative-input and concurrency stress te
 ensemble diff run_xxxxxxxx
 ensemble land run_xxxxxxxx   # commits worktree changes, merges into myapp, and cleans up sandbox
 
-# 6. CLI commands available to agents inside their shell:
+# 6. CLI levers available to agents inside their worker shell:
 ensemble meter
 ensemble peers
-ensemble task add --title "Audit lock paths" --blocked-by task_xxxx "Verify concurrent access"
+ensemble task add --title "Audit lock paths" --blocked-by task_xxxx --assignee blind-review "Verify concurrent access"
 ensemble task claim
-ensemble msg send reviewer --kind critique --ref "limit.go:42" "Does monotonic clock hold across sleep?"
-ensemble msg broadcast "Benchmarks finished; ready to synthesize"
-ensemble spawn --label blind-review --sandbox readonly "Claim open audit task and challenge peers directly"
+ensemble msg send blind-review --kind critique --ref "limit.go:42" "Does monotonic clock hold across sleep?"
+ensemble msg send implementer --kind ack "Verified; ready to converge"
+ensemble msg broadcast --no-wake "Benchmarks finished; ready to synthesize"
+ensemble spawn --each "store,daemon,web" --label audit --sandbox readonly "Audit internal/{{item}} error and lock boundaries"
+ensemble team retry-failed
 ensemble team close --chosen "Adopt token bucket with monotonic clock" --ref "limit.go:42"
 ensemble approve --title "Push branch to origin" --exec "git push -u origin HEAD" --recommend A --wait
 
-# 7. Review and resolve pending approvals (host executes --exec on approval)
+# 7. Review approvals and configure Auto Mode
 ensemble inbox
 ensemble decide apr_xxxxxxxx --approve --note "LGTM"
-
-# 8. Add recurring scheduled runs
-ensemble schedule add --project myapp --name "Daily Health Check" --every 24h --sandbox readonly \
-  --goal "Inspect recent commits, TODOs, and test stability; post notable findings to the board."
+ensemble config approval-mode auto   # auto | manual
 ```
 
 ## Layout
 
-- `cmd/ensemble` — CLI entrypoint (`goal/spawn`, `steer`, `wait`, `runs`, `logs`, `diff`, `land`, `clean`, `gc`, `meter`, `board/post`, `approve/decide`, `state`, `schedule`, `service`, `daemon`)
-- `internal/store` — Pure-Go SQLite WAL store (5 tables: `projects`, `runs` with multi-turn `turns`, `posts`, `approvals`, `schedules`) and `STATE.md` bootstrap
-- `internal/guard` — Out-of-band guards (`max_depth`, `max_budget`, `ProtectedPaths`, `FilterWorkerEnv`)
-- `internal/sandbox` — L1 Git worktree lifecycle (`Prepare`, `InspectDiff`, `LandWorktree`, `CleanWorktree`), L2 OrbStack container args, and `ExecuteApprovedOnHost`
-- `internal/verifier` — Protected-path diff check and optional `verify_cmd` runner
-- `internal/runner` — Cache-stable runtime prompt, live log streaming & `peer` delta tailing, real usage/cost tracking, and `peer` / `claude` / `shell` runners
-- `internal/daemon` — Event-driven scheduling loop, live subprocess cancellation, and SSE broker
+- `cmd/ensemble` — CLI entrypoint (`init`, `project`, `chief/ask`, `team/goal/spawn --each`, `peers`, `task`, `msg`, `team retry-failed|close`, `steer`, `wait`, `runs`, `logs`, `diff`, `land`, `clean`, `gc`, `meter`, `board/post`, `approve/inbox/decide`, `config`, `state`, `schedule`, `service`, `daemon`, `status`)
+- `internal/store` — Pure-Go SQLite WAL dual-pool store (`s.db` single writer + `s.rdb` lock-free concurrent reader pool; 7 tables: `projects`, `runs` with multi-turn `turns`, `team_tasks`, `posts`, `approvals`, `schedules`, `settings`), atomic Chief/Lead/mail dispatch, and `STATE.md` 50-entry sliding-window archival
+- `internal/guard` — Out-of-band boundary checks (`max_depth`, `max_budget`, `ProtectedPaths`), Auto Mode classifier (`EvaluateAutoApproval`), `FilterWorkerEnv`, and `guard-bin` / `guard-hooks` / `libgit` push & main-branch intercepts
+- `internal/sandbox` — Pure-Go `.git` ref reader & protected-branch SHA snapshot/restore, L1 team/isolated `git worktree` lifecycle (`PrepareWithBase`, `InspectDiff`, `LandWorktree`, `CleanWorktree`), L2 OrbStack container args, and `ExecuteApprovedOnHost`
+- `internal/verifier` — Protected-branch & protected-path diff check, zero-config `DetectDefaultVerifyCmd` test-gate auto-detection, and `verify_cmd` runner
+- `internal/runner` — Cache-stable runtime prompt, role-aware `#medium` / `#high` effort tiering, Chief 24-turn / 450k-token rolling compaction, `LiveTailTracker` incremental log cursor, real usage/cost tracking, and `peer` / `claude` / `shell` backends
+- `internal/daemon` — `daemon.sock` sub-millisecond event wakeups, orthogonal `idle` actor slots, AIMD `429` congestion control & warm exponential-backoff retry, `git_change` autopilot sensor, live subprocess cancellation, and structured delta SSE broker
 - `internal/service` — macOS `launchd` user service plist generator and manager
-- `internal/web` — Go static asset server (`//go:embed all:static/dist`) and JSON/SSE API
-- `web` — React 19 + TypeScript + Tailwind v4 dashboard built on `shadcn/ui Nova` tokens, `lucide-react`, `motion`, `react-resizable-panels`, `@dnd-kit`, and `zustand` (3-pane Workspace stream + 4-column drag-to-reprioritize Kanban board)
+- `internal/web` — Embedded static asset server (`//go:embed all:static/dist`), `Slim+Gzip` `/api/overview`, lossless Gzip run detail, and JSON/SSE control plane
+- `internal/shackles` — Self-enforcing architecture & GEB L1/L2/L3 isomorphism gates (≤800-line business file cap, SQLite dual-pool AST isolation, zero-subprocess `.git` fast path, single frontend API gateway)
+- `web` — React 19 + TypeScript + Tailwind v4 + Zustand 5 + Motion 12 + `@dnd-kit` Nova control plane (3-pane Workspace stream with anchored Chief composer, 4-column drag-to-reprioritize Kanban board, Dual-Modal Infinite Topology Canvas with 5-layer spatial DAG & temporal causality swimlanes, and Autopilot panel)
 - `macos` — Native macOS AppKit + `WKWebView` desktop shell (`Agent Ensemble.app`) with inset transparent titlebar, menu bar status item, and automatic local daemon bootstrap
+- `scripts` — Unified binary builder (`build.sh`) and full-stack verification gate (`gate.sh`)

@@ -1,9 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { App } from "./App";
 import { useEnsembleStore } from "./store/use-ensemble-store";
+import { useToastStore } from "./store/use-toast-store";
 
 function makeOverviewFixture(overrides: Record<string, unknown> = {}) {
   const now = new Date().toISOString();
@@ -565,7 +566,7 @@ describe("Agent Ensemble Nova UI", () => {
     render(<App />);
     await screen.findByText("Team 自治决策结论");
 
-    // 1. P2: Workspace teammate row click -> switches to child -> "返回主控任务" returns to root -> RightInspector "无限拓扑图" opens canvas
+    // 1. P2: Workspace teammate row click -> switches to child -> "返回主控任务" returns to root; RightInspector has no duplicate topology entry
     const mateRowBtn = screen
       .getAllByText("advocate-single-conn")
       .find((el) => el.closest("section"))!;
@@ -576,8 +577,11 @@ describe("Agent Ensemble Nova UI", () => {
     });
     fireEvent.click(backBtn);
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_root1");
+    expect(
+      screen.queryByRole("button", { name: /无限拓扑图/ }),
+    ).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /无限拓扑图/ }));
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
     expect(useEnsembleStore.getState().viewMode).toBe("topology");
 
     // 2. P3: Topology "实时运行" shows active run_pend1; when all runs are terminal, shows empty state & fallback button
@@ -1552,6 +1556,493 @@ describe("Agent Ensemble Nova UI", () => {
         "/api/schedules/sch_git_1",
         expect.objectContaining({ method: "DELETE" }),
       );
+    });
+  });
+
+  it("supports leaderless peer swarm mode with worker count selector and swarm badge", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const ov = {
+      ...base,
+      runs: [
+        ...base.runs,
+        {
+          id: "run_swarm_1",
+          project_id: "proj_1",
+          depth: 0,
+          mode: "swarm" as const,
+          label: "无组长蜂群 (3工蜂)",
+          goal: "- Fix parser\n- Fix lexer",
+          status: "idle" as const,
+          priority: 70,
+          cost_usd: 0,
+          duration_ms: 0,
+          created_by: "human",
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/api/overview")) {
+        return { ok: true, json: async () => ov };
+      }
+      if (url === "/api/runs" && init?.method === "POST") {
+        return { ok: true, json: async () => ({ id: "run_swarm_new", mode: "swarm", status: "idle" }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const swarmBadge = await screen.findByTestId("swarm-badge");
+    expect(swarmBadge).toHaveTextContent("蜂群");
+
+    // Start new session -> verify ONLY 2 multi-agent modes exist (no 单兵直跑!) -> switch to 无组长蜂群 -> pick 4 工蜂 -> submit!
+    fireEvent.click(screen.getByTestId("composer-new-session"));
+    fireEvent.click(screen.getByTitle("协作模式"));
+    expect(screen.queryByText("单兵直跑")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByText("无组长蜂群"));
+    fireEvent.click(screen.getByTitle("平级工蜂数量"));
+    fireEvent.click(await screen.findByText("4 工蜂"));
+
+    const swarmArea = screen.getByPlaceholderText(/启动无组长蜂群/);
+    fireEvent.change(swarmArea, { target: { value: "- Audit A\n- Audit B" } });
+    fireEvent.keyDown(swarmArea, { key: "Enter" });
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) => String(u) === "/api/runs" && (init as RequestInit)?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String((postCall![1] as RequestInit).body))).toMatchObject({
+        project_id: "proj_1",
+        mode: "swarm",
+        workers: 4,
+      });
+    });
+  });
+
+  it("uploads image attachments via file input and paste, previews and removes chips, and renders inline thumbnails in CenterWorkspace", async () => {
+    const now = new Date().toISOString();
+    let sentPrompt = "";
+    let uploadCount = 0;
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/attachments" && init?.method === "POST") {
+          uploadCount += 1;
+          const body = init.body as FormData;
+          const file = body.get("file") as File;
+          const stored = `att_${uploadCount}_${file.name}`;
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              id: `att_${uploadCount}`,
+              name: file.name,
+              stored_name: stored,
+              path: `/Users/expo/.ensemble/attachments/${stored}`,
+              mime_type: "image/png",
+              size: uploadCount === 1 ? 142 * 1024 : 2 * 1024,
+              is_image: true,
+              url: `/api/attachments/${stored}`,
+            }),
+          };
+        }
+        if (url === "/api/overview") {
+          const base = makeOverviewFixture();
+          if (sentPrompt) {
+            return {
+              ok: true,
+              json: async () => ({
+                ...base,
+                runs: base.runs.map((r) =>
+                  r.id === "run_root1"
+                    ? {
+                        ...r,
+                        turns: [
+                          {
+                            seq: 1,
+                            prompt: sentPrompt,
+                            created_by: "human",
+                            created_at: now,
+                          },
+                        ],
+                      }
+                    : r,
+                ),
+              }),
+            };
+          }
+          return { ok: true, json: async () => base };
+        }
+        if (url === "/api/runs/run_root1/steer" && init?.method === "POST") {
+          const payload = JSON.parse(String(init.body));
+          sentPrompt = payload.message;
+          return {
+            ok: true,
+            json: async () => ({ id: "run_root1", status: "pending" }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    const imageFile = new File(["fake-png-bytes"], "screenshot.png", {
+      type: "image/png",
+    });
+    const fileInput = screen.getByTestId("composer-file-input") as HTMLInputElement;
+    Object.defineProperty(fileInput, "files", {
+      value: [imageFile],
+      configurable: true,
+    });
+    fireEvent.change(fileInput);
+    await waitFor(() => {
+      expect(screen.getAllByTestId("composer-attachment-chip")).toHaveLength(1);
+      expect(screen.getByTestId("composer-attachment-thumb")).toHaveAttribute(
+        "src",
+        "/api/attachments/att_1_screenshot.png",
+      );
+    });
+
+    const pastedFile = new File(["pasted-png"], "pasted.png", {
+      type: "image/png",
+    });
+    const textarea = screen.getByPlaceholderText(/继续追问或追加任务/);
+    fireEvent.paste(textarea, {
+      clipboardData: {
+        items: [
+          {
+            kind: "file",
+            type: "image/png",
+            getAsFile: () => pastedFile,
+          },
+        ],
+        files: [pastedFile],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId("composer-attachment-chip")).toHaveLength(2);
+    });
+    expect(uploadCount).toBe(2);
+    const uploadCalls = fetchMock.mock.calls.filter(
+      ([u, init]) =>
+        String(u) === "/api/attachments" &&
+        (init as RequestInit)?.method === "POST",
+    );
+    expect(uploadCalls).toHaveLength(2);
+    expect(
+      ((uploadCalls[0][1] as RequestInit).body as FormData).get("file"),
+    ).toMatchObject({ name: "screenshot.png" });
+    expect(
+      ((uploadCalls[1][1] as RequestInit).body as FormData).get("file"),
+    ).toMatchObject({ name: "pasted.png" });
+
+    fireEvent.click(screen.getByLabelText("移除 pasted.png"));
+    await waitFor(() => {
+      expect(screen.getAllByTestId("composer-attachment-chip")).toHaveLength(1);
+    });
+    expect(screen.queryByText("pasted.png")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle("发送给当前会话组长"));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_root1/steer",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+    const steerCall = fetchMock.mock.calls.find(
+      ([u, init]) =>
+        String(u) === "/api/runs/run_root1/steer" &&
+        (init as RequestInit)?.method === "POST",
+    );
+    const sent = JSON.parse(
+      String((steerCall![1] as RequestInit).body),
+    ).message as string;
+    expect(sent).toContain("请分析以下附件");
+    expect(sent).toContain(
+      "## Attached Files (Inspect directly with Read/image tools)",
+    );
+    expect(sent).toContain(
+      "- [image] screenshot.png (`image/png`, 142 KB) | url:/api/attachments/att_1_screenshot.png | path:`/Users/expo/.ensemble/attachments/att_1_screenshot.png`",
+    );
+    expect(sent).not.toContain("pasted.png");
+
+    const inlineImage = await screen.findByTestId("turn-attachment-image");
+    expect(inlineImage).toHaveAttribute(
+      "src",
+      "/api/attachments/att_1_screenshot.png",
+    );
+    expect(inlineImage).toHaveAttribute("alt", "screenshot.png");
+    const imageLink = screen.getByTestId("turn-attachment-image-link");
+    expect(imageLink).toHaveAttribute(
+      "href",
+      "/api/attachments/att_1_screenshot.png",
+    );
+    expect(imageLink).toHaveAttribute("target", "_blank");
+    expect(screen.getByText("请分析以下附件")).toBeInTheDocument();
+    expect(
+      screen.queryByText(
+        "## Attached Files (Inspect directly with Read/image tools)",
+      ),
+    ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId("composer-attachments")).not.toBeInTheDocument();
+    });
+  });
+
+  it("handles drag-and-drop multi-file upload, removes single chips, and surfaces 413 failures without polluting attachments", async () => {
+    useToastStore.setState({ toasts: [] });
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/overview") {
+          return { ok: true, json: async () => makeOverviewFixture() };
+        }
+        if (url === "/api/attachments" && init?.method === "POST") {
+          const file = (init.body as FormData).get("file") as File;
+          if (file.name === "oversize.png") {
+            return {
+              ok: false,
+              status: 413,
+              text: async () =>
+                JSON.stringify({ error: "attachment exceeds 25MB limit" }),
+            };
+          }
+          const stored = `att_${file.name}`;
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              id: `att_${file.name}`,
+              name: file.name,
+              stored_name: stored,
+              path: `/Users/expo/.ensemble/attachments/${stored}`,
+              mime_type: "image/png",
+              size: 2 * 1024,
+              is_image: true,
+              url: `/api/attachments/${stored}`,
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    const files = [
+      new File(["one"], "first.png", { type: "image/png" }),
+      new File(["big"], "oversize.png", { type: "image/png" }),
+      new File(["two"], "second.png", { type: "image/png" }),
+    ];
+    const card = screen.getByTestId("composer-card");
+    fireEvent.dragOver(card, { dataTransfer: { files } });
+    fireEvent.drop(card, { dataTransfer: { files } });
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("composer-attachment-chip")).toHaveLength(2);
+      expect(screen.getAllByTestId("composer-attachment-thumb")).toHaveLength(2);
+    });
+    expect(
+      await screen.findByText(
+        /附件上传失败: attachment exceeds 25MB limit/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("oversize.png")).not.toBeInTheDocument();
+
+    const uploadCalls = fetchMock.mock.calls.filter(
+      ([u, init]) =>
+        String(u) === "/api/attachments" &&
+        (init as RequestInit)?.method === "POST",
+    );
+    expect(uploadCalls).toHaveLength(3);
+    const uploadedNames = uploadCalls
+      .map(
+        ([, init]) =>
+          ((init as RequestInit).body as FormData).get("file") as File,
+      )
+      .map((file) => file.name)
+      .sort();
+    expect(uploadedNames).toEqual(["first.png", "oversize.png", "second.png"]);
+    const strip = screen.getByTestId("composer-attachments");
+    expect(strip).toHaveTextContent("first.png");
+    expect(strip).toHaveTextContent("second.png");
+
+    fireEvent.click(screen.getByLabelText("移除 second.png"));
+    await waitFor(() => {
+      expect(screen.getAllByTestId("composer-attachment-chip")).toHaveLength(1);
+    });
+    expect(screen.queryByText("second.png")).not.toBeInTheDocument();
+    expect(screen.getByText("first.png")).toBeInTheDocument();
+  });
+
+  it("shows TopBar swarm badge, Composer swarm banner, and steers a swarm run from the sidebar", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const ov = {
+      ...base,
+      runs: [
+        ...base.runs,
+        {
+          id: "run_swarm_1",
+          project_id: "proj_1",
+          depth: 0,
+          mode: "swarm" as const,
+          label: "无组长蜂群 (3工蜂)",
+          goal: "- Audit router",
+          status: "idle" as const,
+          priority: 70,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "human",
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+    };
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/overview") {
+          return { ok: true, json: async () => ov };
+        }
+        if (url === "/api/runs/run_swarm_1/steer" && init?.method === "POST") {
+          return {
+            ok: true,
+            json: async () => ({ id: "run_swarm_1", status: "idle" }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByTestId("swarm-badge");
+
+    const sidebar = document.querySelector("aside")!;
+    const swarmRow = await waitFor(() => {
+      const btn = [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("无组长蜂群 (3工蜂)"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(swarmRow);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_1");
+
+    expect(
+      within(screen.getByRole("banner")).getByText("无组长蜂群"),
+    ).toBeInTheDocument();
+    const banner = screen.getByTestId("composer-lead-banner");
+    expect(banner).toHaveTextContent("向无组长蜂群追加任务");
+    expect(banner).toHaveTextContent("无组长蜂群 (3工蜂)");
+
+    const textarea = screen.getByPlaceholderText(/向无组长蜂群.*追加新任务/);
+    fireEvent.change(textarea, { target: { value: "追加检查 router 边界" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_swarm_1/steer",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+    const steerCall = fetchMock.mock.calls.find(
+      ([u, init]) =>
+        String(u) === "/api/runs/run_swarm_1/steer" &&
+        (init as RequestInit)?.method === "POST",
+    );
+    expect(JSON.parse(String((steerCall![1] as RequestInit).body))).toMatchObject({
+      message: "追加检查 router 边界",
+    });
+  });
+
+  it("allows custom Autopilot rules with only team and swarm targets and submits target_mode swarm", async () => {
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/overview") {
+          return { ok: true, json: async () => makeOverviewFixture() };
+        }
+        if (url === "/api/schedules" && init?.method === "POST") {
+          return {
+            ok: true,
+            json: async () => ({
+              id: "sch_swarm_new",
+              name: "nightly-swarm-audit",
+              enabled: true,
+            }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    fireEvent.click(screen.getByRole("button", { name: /巡航/ }));
+    fireEvent.click(screen.getByTestId("autopilot-custom-toggle"));
+
+    const selects = screen.getAllByRole("combobox") as HTMLSelectElement[];
+    const targetSelect = selects.find((sel) =>
+      [...sel.options].some((opt) => opt.value === "swarm"),
+    );
+    expect(targetSelect).toBeTruthy();
+    const options = [...targetSelect!.options];
+    expect(options.map((opt) => opt.textContent?.trim())).toEqual([
+      "组长协作（专属巡航组长）",
+      "无组长蜂群（3 名平级工蜂）",
+    ]);
+    expect(
+      options.some(
+        (opt) => opt.value === "solo" || /单兵直跑/.test(opt.textContent || ""),
+      ),
+    ).toBe(false);
+    expect(screen.queryByText(/单兵直跑/)).not.toBeInTheDocument();
+
+    fireEvent.change(targetSelect!, { target: { value: "swarm" } });
+    expect(targetSelect!.value).toBe("swarm");
+    fireEvent.change(screen.getByPlaceholderText(/巡航名称/), {
+      target: { value: "nightly-swarm-audit" },
+    });
+    fireEvent.change(
+      screen.getByPlaceholderText(/描述触发后要执行的长期巡航目标/),
+      { target: { value: "夜间蜂群并行审计" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /创建并启用巡航/ }));
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) =>
+          String(u) === "/api/schedules" &&
+          (init as RequestInit)?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String((postCall![1] as RequestInit).body))).toMatchObject({
+        project_id: "proj_1",
+        name: "nightly-swarm-audit",
+        trigger_mode: "git_change",
+        target_mode: "swarm",
+        interval_sec: 900,
+        daily_budget_usd: 15,
+        sandbox_mode: "worktree",
+        goal: "夜间蜂群并行审计",
+      });
     });
   });
 });

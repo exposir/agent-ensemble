@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store、internal/daemon、internal/guard、internal/runner、internal/sandbox、internal/web 与信号监听库
-// [OUTPUT]: 提供黑板通信、Auto/手动审批网关、STATE.md、定时调度与守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
+// [OUTPUT]: 提供黑板通信、Auto/手动审批网关、STATE.md、定时与信号巡航调度及守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
 // [POS]: cmd/ensemble 的协作治理与宿主服务入口，负责启动 HTTP/SSE 控制平面与后台 Daemon 主循环
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -339,44 +339,68 @@ func cmdState(ctx context.Context, st *store.Store, args []string) {
 
 func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 	if len(args) == 0 {
-		fatal("usage: ensemble schedule <add|list|enable|disable|run>")
+		fatal("usage: ensemble schedule <add|list|enable|disable|run|delete>")
 	}
 	switch args[0] {
 	case "add":
 		fs := flag.NewFlagSet("schedule add", flag.ExitOnError)
 		projName := fs.String("project", "", "project name or ID")
 		name := fs.String("name", "", "schedule name")
-		every := fs.Duration("every", time.Hour, "run interval (min 1m)")
+		every := fs.Duration("every", time.Hour, "poll/run interval (min 1m)")
+		trigger := fs.String("trigger", string(store.TriggerTimer), "trigger mode (timer|git_change)")
+		target := fs.String("target", string(store.RunModeTeam), "target dispatch mode (team|chief|solo)")
+		dailyBudget := fs.Float64("daily-budget", 0, "daily USD budget cap (0 = unlimited)")
 		label := fs.String("label", "", "optional label")
 		sb := fs.String("sandbox", "readonly", "sandbox mode")
-		goal := fs.String("goal", "", "recurring goal")
+		goal := fs.String("goal", "", "recurring goal (or trailing positional text)")
 		verify := fs.String("verify", "", "optional verify command")
 		_ = fs.Parse(args[1:])
+		if *goal == "" && fs.NArg() > 0 {
+			*goal = strings.Join(fs.Args(), " ")
+		}
+		targetMode := store.RunMode(strings.ToLower(strings.TrimSpace(*target)))
+		if targetMode == "" {
+			targetMode = store.RunModeTeam
+		}
+		if targetMode != store.RunModeTeam && targetMode != store.RunModeChief && targetMode != store.RunModeSolo {
+			fatal("invalid schedule target %q (expected team|chief|solo)", *target)
+		}
 		proj, err := resolveProject(ctx, st, *projName)
 		if err != nil {
 			fatal("%v", err)
 		}
+		trig := store.ScheduleTrigger(strings.ToLower(strings.TrimSpace(*trigger)))
+		var lastSHA string
+		if trig == store.TriggerGitChange {
+			lastSHA = sandbox.ReadRepoHeadSHA(proj.Path)
+		}
 		sc, err := st.CreateSchedule(ctx, store.Schedule{
-			ProjectID:   proj.ID,
-			Name:        *name,
-			IntervalSec: int(every.Seconds()),
-			Label:       *label,
-			SandboxMode: store.SandboxMode(*sb),
-			Goal:        *goal,
-			VerifyCmd:   *verify,
+			ProjectID:      proj.ID,
+			Name:           *name,
+			IntervalSec:    int(every.Seconds()),
+			Label:          *label,
+			SandboxMode:    store.SandboxMode(*sb),
+			TriggerMode:    trig,
+			LastSeenSHA:    lastSHA,
+			TargetMode:     targetMode,
+			DailyBudgetUSD: *dailyBudget,
+			Goal:           *goal,
+			VerifyCmd:      *verify,
 		})
 		if err != nil {
 			fatal("%v", err)
 		}
-		fmt.Printf("Created schedule %s (%s) every %ds next=%s\n", sc.ID, sc.Name, sc.IntervalSec, sc.NextRunAt.Format(time.RFC3339))
+		daemon.NotifyDaemonSocket(st.HomeDir())
+		fmt.Printf("Created schedule %s (%s) trigger=%s target=%s every=%ds budget=$%.2f next=%s\n",
+			sc.ID, sc.Name, sc.TriggerMode, sc.TargetMode, sc.IntervalSec, sc.DailyBudgetUSD, sc.NextRunAt.Format(time.RFC3339))
 	case "list":
 		list, err := st.ListSchedules(ctx)
 		if err != nil {
 			fatal("%v", err)
 		}
 		for _, sc := range list {
-			fmt.Printf("%-13s enabled=%-5v every=%-6ds next=%s  %s\n",
-				sc.ID, sc.Enabled, sc.IntervalSec, sc.NextRunAt.Format(time.RFC3339), sc.Name)
+			fmt.Printf("%-13s enabled=%-5v trigger=%-10s target=%-5s every=%-6ds budget=$%-6.2f next=%s  %s\n",
+				sc.ID, sc.Enabled, sc.TriggerMode, sc.TargetMode, sc.IntervalSec, sc.DailyBudgetUSD, sc.NextRunAt.Format(time.RFC3339), sc.Name)
 		}
 	case "enable", "disable":
 		if len(args) < 2 {
@@ -386,6 +410,14 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 			fatal("%v", err)
 		}
 		fmt.Printf("Schedule %s %sd\n", args[1], args[0])
+	case "delete", "rm":
+		if len(args) < 2 {
+			fatal("usage: ensemble schedule delete <schedule_id>")
+		}
+		if err := st.DeleteSchedule(ctx, args[1]); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Deleted schedule %s\n", args[1])
 	case "run":
 		if len(args) < 2 {
 			fatal("usage: ensemble schedule run <schedule_id>")
@@ -394,15 +426,24 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
-		r, err := st.CreateRun(ctx, store.Run{
-			ProjectID:   sc.ProjectID,
-			Label:       "manual:" + sc.Name,
-			Goal:        sc.Goal,
-			SandboxMode: sc.SandboxMode,
-			VerifyCmd:   sc.VerifyCmd,
-			Priority:    60,
-			CreatedBy:   "schedule:" + sc.ID,
-		})
+		var r store.Run
+		switch sc.TargetMode {
+		case store.RunModeChief:
+			r, _, _, err = st.DispatchToProjectChief(ctx, sc.ProjectID, sc.Goal, "", "", sc.SandboxMode, sc.VerifyCmd)
+		case store.RunModeTeam, "":
+			r, _, _, err = st.DispatchToScheduleLead(ctx, sc, sc.Goal)
+		default:
+			r, err = st.CreateRun(ctx, store.Run{
+				ProjectID:   sc.ProjectID,
+				Mode:        sc.TargetMode,
+				Label:       "manual:" + sc.Name,
+				Goal:        sc.Goal,
+				SandboxMode: sc.SandboxMode,
+				VerifyCmd:   sc.VerifyCmd,
+				Priority:    60,
+				CreatedBy:   "schedule:" + sc.ID,
+			})
+		}
 		if err != nil {
 			fatal("%v", err)
 		}

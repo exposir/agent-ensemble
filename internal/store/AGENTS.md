@@ -4,7 +4,7 @@ parent: ../../AGENTS.md
 members:
   board_approvals.go: 共享黑板消息、审批网关、定时调度存储及单 SQL 标量聚合（GetMeter / Stats）
   runs.go: 会话与多轮状态机 CRUD、概览摘要裁剪 CompactRunForOverview 与并发抢占 ClaimNextRun
-  session_dispatch.go: 会话组长、Chief 与巡航规则单事务原子创建/热唤醒/忙时入箱路由层
+  session_dispatch.go: 会话组长、无组长平级蜂群（CreateSwarm）、Chief 与巡航规则单事务原子派发层
   store.go: SQLite WAL 单写连接池与并发无锁只读连接池初始化、Schema 迁移、Project 存储及 STATE.md 滑动窗口归档
   store_test.go: 存储层并发抢占、任务依赖解锁、信箱原子唤醒、静默收敛与 UTF-8 裁剪单测套件
   team.go: 共享任务池（team_tasks）依赖 DAG 增删查、失效依赖传播与无饥饿原子认领

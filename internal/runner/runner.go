@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store 领域模型、本机 peer/claude/sh 子进程执行器与标准库 os/exec、encoding/json
-// [OUTPUT]: 导出 Runner 接口、PeerRunner/ClaudeRunner/ShellRunner、IsRateLimitError 限流分类器、DefaultEffortForRun 角色分层推理器与 ReadLiveLog
+// [OUTPUT]: 导出 Runner 接口、PeerRunner/ClaudeRunner/ShellRunner、IsRateLimitError 限流分类器、IsDelegateLead 判定器、DefaultEffortForRun 角色分层推理器与 ReadLiveLog
 // [POS]: internal/runner 的智能体执行适配器，注入自治契约环境变量、按角色分配推理强度并流式落盘日志
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package runner
@@ -180,6 +180,48 @@ func splitModelAndEffort(spec string) (model, effort string) {
 	return spec, ""
 }
 
+// IsDelegateLead reports whether the run is a root Session Lead (team/chief at depth 0)
+// that must orchestrate teammates rather than inspect code or edit files directly.
+func IsDelegateLead(r store.Run) bool {
+	if r.Depth != 0 {
+		return false
+	}
+	mode := effectiveMode(r)
+	return mode == store.RunModeTeam || mode == store.RunModeChief
+}
+
+func resolveEnsembleBin() string {
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if strings.Contains(strings.ToLower(filepath.Base(exe)), "ensemble") {
+			return exe
+		}
+	}
+	if bin, err := exec.LookPath("ensemble"); err == nil && bin != "" {
+		return bin
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return exe
+	}
+	return "ensemble"
+}
+
+func delegateSettingsFor(req Request) string {
+	settingsPath, _ := guard.EnsureDelegateAssets(req.HomeDir, resolveEnsembleBin())
+	return settingsPath
+}
+
+func delegateClaudeArgs(req Request) []string {
+	if !IsDelegateLead(req.Run) {
+		return nil
+	}
+	args := []string{"--tools", "Bash,Read"}
+	if sp := delegateSettingsFor(req); sp != "" {
+		args = append(args, "--settings", sp)
+	}
+	args = append(args, "--append-system-prompt", guard.DelegateModeSystemPrompt)
+	return args
+}
+
 func workerEnv(req Request) []string {
 	rootID := strings.TrimSpace(req.RootRunID)
 	if rootID == "" {
@@ -194,6 +236,11 @@ func workerEnv(req Request) []string {
 		"ENSEMBLE_RUN_ID":      req.Run.ID,
 		"ENSEMBLE_ROOT_RUN_ID": rootID,
 		"ENSEMBLE_DEPTH":       strconv.Itoa(req.Run.Depth),
+	}
+	if IsDelegateLead(req.Run) {
+		extra["ENSEMBLE_DELEGATE_MODE"] = "1"
+		extra["ENSEMBLE_DELEGATE_SETTINGS"] = delegateSettingsFor(req)
+		extra["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"] = guard.DelegateModeSystemPrompt
 	}
 	// Avoid macOS headless launchd TCC kernel hang on ~/OrbStack Network Volume mounts
 	// by letting claude-magpie.sh use its local docker.sock key reader when unset.
@@ -598,7 +645,8 @@ func ParseClaudeJSON(raw string) (text string, costUSD float64, inTok, outTok in
 
 func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	args := []string{"-p", "--output-format", "json", "--permission-mode", "auto"}
+	args := delegateClaudeArgs(req)
+	args = append(args, "-p", "--output-format", "json", "--permission-mode", "auto")
 	isSteer := len(req.Run.Turns) > 1
 	if isSteer {
 		args = append(args, "--continue")

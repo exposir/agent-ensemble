@@ -17,6 +17,7 @@ type RunMode string
 const (
 	RunModeChief RunMode = "chief"
 	RunModeTeam  RunMode = "team"
+	RunModeSwarm RunMode = "swarm"
 	RunModeSolo  RunMode = "solo"
 )
 

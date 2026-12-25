@@ -95,9 +95,31 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		WorkDir: "/tmp/wt/run_chief",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_chief", Depth: 0, MaxDepth: 3, MaxParallel: 4, MaxBudgetUSD: 50},
 	})
-	for _, want := range []string{"Session Lead", "Zero Polling", "**Direct**", "**Team**", "Cross-Repo"} {
+	for _, want := range []string{"Session Lead (Chief Engineer — Delegate Mode)", "Delegate, do NOT grind solo", "first principles", "yield to `idle`", "ensemble team --project", "Physical Delegate Mode", "ensemble task add -q"} {
 		if !strings.Contains(chiefCard, want) {
 			t.Fatalf("chief runtime card missing %q:\n%s", want, chiefCard)
+		}
+	}
+	if strings.Contains(chiefCard, "1–2 fast recon checks") {
+		t.Fatalf("chief runtime card must not allow Lead recon checks:\n%s", chiefCard)
+	}
+	if strings.Contains(chiefCard, "Read/edit `STATE.md` directly") {
+		t.Fatalf("chief runtime card must not ask a write-less Lead to edit STATE.md:\n%s", chiefCard)
+	}
+
+	swarmWorkerCard := BuildRuntimeCard(Request{
+		HomeDir: "/tmp/ens",
+		Project: store.Project{Name: "demo", SandboxMode: store.SandboxWorktree},
+		Run:     store.Run{ID: "run_sw_1", ParentRunID: "run_sw_root", Depth: 1, Mode: store.RunModeSwarm, Label: "peer-1", Goal: "Fix failing tests"},
+		WorkDir: "/tmp/wt/run_sw_root",
+		Meter:   store.Meter{ProjectName: "demo", RunID: "run_sw_1", Depth: 1, MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
+	})
+	if len(swarmWorkerCard) > 4400 {
+		t.Fatalf("swarm worker runtime card should stay lean, got %d chars", len(swarmWorkerCard))
+	}
+	for _, want := range []string{"Leaderless Peer Swarm", "NO team lead", "ensemble task claim", "Zero Polling"} {
+		if !strings.Contains(swarmWorkerCard, want) {
+			t.Fatalf("swarm worker card missing %q:\n%s", want, swarmWorkerCard)
 		}
 	}
 
@@ -219,6 +241,107 @@ func TestP2P3ShellRunnerProcessGroupCancelSteerHeadersAndLiveLog(t *testing.T) {
 		if !strings.Contains(got, tc.want) || !strings.Contains(got, "turn 2 payload") || !strings.Contains(got, "go test ./...") {
 			t.Fatalf("BuildSteerPrompt(%q) missing expected sections:\n%s", tc.actor, got)
 		}
+	}
+}
+
+func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
+	cases := []struct {
+		name string
+		run  store.Run
+		want bool
+	}{
+		{"team root", store.Run{Depth: 0, Mode: store.RunModeTeam}, true},
+		{"chief root", store.Run{Depth: 0, Mode: store.RunModeChief}, true},
+		{"implicit team root", store.Run{Depth: 0}, true},
+		{"team child", store.Run{Depth: 1, Mode: store.RunModeTeam}, false},
+		{"team grandchild", store.Run{Depth: 2, Mode: store.RunModeChief}, false},
+		{"swarm root", store.Run{Depth: 0, Mode: store.RunModeSwarm}, false},
+		{"swarm worker", store.Run{Depth: 1, Mode: store.RunModeSwarm}, false},
+		{"solo root", store.Run{Depth: 0, Mode: store.RunModeSolo}, false},
+	}
+	for _, tc := range cases {
+		if got := IsDelegateLead(tc.run); got != tc.want {
+			t.Fatalf("%s: IsDelegateLead = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	home := t.TempDir()
+	projectDir := t.TempDir()
+	t.Setenv("ENSEMBLE_DELEGATE_MODE", "1")
+	toMap := func(env []string) map[string]string {
+		out := make(map[string]string, len(env))
+		for _, kv := range env {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				out[k] = v
+			}
+		}
+		return out
+	}
+
+	leadReq := Request{
+		HomeDir: home,
+		Project: store.Project{Name: "demo", Path: projectDir},
+		Run:     store.Run{ID: "run_lead", Depth: 0, Mode: store.RunModeTeam},
+		WorkDir: projectDir,
+	}
+	leadEnv := toMap(workerEnv(leadReq))
+	if leadEnv["ENSEMBLE_DELEGATE_MODE"] != "1" {
+		t.Fatalf("lead missing ENSEMBLE_DELEGATE_MODE=1: %q", leadEnv["ENSEMBLE_DELEGATE_MODE"])
+	}
+	settingsPath := filepath.Join(home, "guard-hooks", "delegate-settings.json")
+	if leadEnv["ENSEMBLE_DELEGATE_SETTINGS"] != settingsPath {
+		t.Fatalf("lead settings path = %q, want %q", leadEnv["ENSEMBLE_DELEGATE_SETTINGS"], settingsPath)
+	}
+	settingsRaw, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("expected delegate settings file: %v", err)
+	}
+	if !strings.Contains(string(settingsRaw), "_delegate-hook") {
+		t.Fatalf("delegate settings missing hook command:\n%s", string(settingsRaw))
+	}
+	if !strings.Contains(leadEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "paseo-progress") ||
+		!strings.Contains(leadEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "Delegate Mode") {
+		t.Fatalf("lead system prompt not injected as expected: %q", leadEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"])
+	}
+
+	childReq := Request{
+		HomeDir: home,
+		Project: store.Project{Name: "demo", Path: projectDir},
+		Run:     store.Run{ID: "run_child", ParentRunID: "run_lead", Depth: 1, Mode: store.RunModeTeam},
+		WorkDir: projectDir,
+	}
+	childEnv := toMap(workerEnv(childReq))
+	if _, exists := childEnv["ENSEMBLE_DELEGATE_MODE"]; exists {
+		t.Fatalf("teammate must not receive delegate mode, got %q", childEnv["ENSEMBLE_DELEGATE_MODE"])
+	}
+	if _, exists := childEnv["ENSEMBLE_DELEGATE_SETTINGS"]; exists {
+		t.Fatalf("teammate must not receive delegate settings, got %q", childEnv["ENSEMBLE_DELEGATE_SETTINGS"])
+	}
+
+	swarmReq := Request{
+		HomeDir: home,
+		Project: store.Project{Name: "demo", Path: projectDir},
+		Run:     store.Run{ID: "run_swarm", Depth: 0, Mode: store.RunModeSwarm},
+		WorkDir: projectDir,
+	}
+	swarmEnv := toMap(workerEnv(swarmReq))
+	if _, exists := swarmEnv["ENSEMBLE_DELEGATE_MODE"]; exists {
+		t.Fatalf("swarm must not receive delegate mode, got %q", swarmEnv["ENSEMBLE_DELEGATE_MODE"])
+	}
+
+	leadFlags := delegateClaudeArgs(leadReq)
+	if strings.Join(leadFlags, "|") != strings.Join([]string{
+		"--tools", "Bash,Read",
+		"--settings", settingsPath,
+		"--append-system-prompt", leadEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"],
+	}, "|") {
+		t.Fatalf("delegateClaudeArgs lead = %#v", leadFlags)
+	}
+	if got := delegateClaudeArgs(childReq); len(got) != 0 {
+		t.Fatalf("teammate delegateClaudeArgs must be empty, got %#v", got)
+	}
+	if got := delegateClaudeArgs(swarmReq); len(got) != 0 {
+		t.Fatalf("swarm delegateClaudeArgs must be empty, got %#v", got)
 	}
 }
 

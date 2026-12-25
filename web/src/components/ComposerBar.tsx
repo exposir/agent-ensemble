@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
-// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话与子成员定向插话输入栏组件
-// [POS]: web/src/components 的主指令输入器，检视子成员时默认锚定当前会话组长，显式点击才插话干预子成员
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
+// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话、子成员定向插话与多模态附件上传输入栏组件
+// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -9,21 +9,39 @@ import {
   Bot,
   CornerDownRight,
   Cpu,
+  FileText,
   GitBranch,
+  Hexagon,
   LoaderCircle,
+  Paperclip,
   Plus,
   Terminal,
-  User,
   Users,
   X,
 } from "lucide-react";
 
 import { api } from "../lib/api";
+import { appendAttachmentsToPrompt, fmtFileSize } from "../lib/attachments";
 import { cn, resolveRootRun } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
-import type { Project, Run, RunMode, SandboxMode } from "../types";
+import type {
+  AttachmentMeta,
+  Project,
+  Run,
+  RunMode,
+  SandboxMode,
+} from "../types";
 import { NovaSelect } from "./ui/NovaSelect";
+
+interface PendingAttachment {
+  localId: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  status: "uploading" | "ready";
+  meta?: AttachmentMeta;
+}
 
 export function ComposerBar({
   curRun,
@@ -45,6 +63,8 @@ export function ComposerBar({
   const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
   const runMode = useEnsembleStore((s) => s.runMode);
   const setRunMode = useEnsembleStore((s) => s.setRunMode);
+  const swarmWorkers = useEnsembleStore((s) => s.swarmWorkers);
+  const setSwarmWorkers = useEnsembleStore((s) => s.setSwarmWorkers);
   const agentCli = useEnsembleStore((s) => s.agentCli);
   const setAgentCli = useEnsembleStore((s) => s.setAgentCli);
   const model = useEnsembleStore((s) => s.model);
@@ -59,14 +79,18 @@ export function ComposerBar({
 
   const [promptText, setPromptText] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [dragActive, setDragActive] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadSeqRef = useRef(0);
 
   const rootRun = useMemo(
     () => resolveRootRun(overviewRuns, curRun),
     [overviewRuns, curRun],
   );
-  // Normalize any legacy persisted "chief" mode cleanly to unified "team" (Session Lead).
-  const normalizedRunMode: RunMode = runMode === "solo" ? "solo" : "team";
+  // Normalize any legacy persisted "chief" or "solo" mode cleanly to our 2 multi-agent paradigms.
+  const normalizedRunMode: RunMode = runMode === "swarm" ? "swarm" : "team";
   const isChildView = Boolean(curRun && curRun.depth > 0);
   const isIntervenePeer = Boolean(isChildView && composerMode === "steer");
   const isSessionLead = Boolean(
@@ -77,6 +101,17 @@ export function ComposerBar({
   const targetLeadRun = isIntervenePeer ? curRun : rootRun || curRun;
   const hasText = promptText.trim().length > 0;
   const hasVerify = Boolean(verifyCmd.trim());
+  const readyAttachments = useMemo(
+    () =>
+      attachments.flatMap((item) =>
+        item.status === "ready" && item.meta ? [item.meta] : [],
+      ),
+    [attachments],
+  );
+  const uploadingAttachments = attachments.some(
+    (item) => item.status === "uploading",
+  );
+  const canSend = (hasText || readyAttachments.length > 0) && !uploadingAttachments;
 
   // Accept one-click starter prompt from empty state
   useEffect(() => {
@@ -96,8 +131,18 @@ export function ComposerBar({
 
   const modeOptions = useMemo(
     () => [
-      { value: "team", label: "组长协作", sub: "每会话独立组长 · 简单事直答，大活自动拉队并支持多轮追问" },
-      { value: "solo", label: "单兵直跑", sub: "单会话轻量直出，不拆小队" },
+      { value: "team", label: "组长协作", sub: "Claude Agent Teams · 入口主将轻侦察、自由编排派队并汇总收口" },
+      { value: "swarm", label: "无组长蜂群", sub: "Anthropic 16-Claude 范式 · 0 组长，N 名平级工蜂抢锁自组织清队列" },
+    ],
+    [],
+  );
+
+  const workerOptions = useMemo(
+    () => [
+      { value: "2", label: "2 工蜂", sub: "轻量双路并行自组织" },
+      { value: "3", label: "3 工蜂", sub: "默认三路均衡吞吐" },
+      { value: "4", label: "4 工蜂", sub: "四路高并发清队列" },
+      { value: "6", label: "6 工蜂", sub: "大规模批量攻坚" },
     ],
     [],
   );
@@ -135,16 +180,119 @@ export function ComposerBar({
 
   const normalizedAgentValue = agentCli === "claude" ? "" : agentCli;
 
+  const uploadFiles = async (files: File[]) => {
+    const incoming = files.filter(Boolean);
+    if (!incoming.length) return;
+    const drafts = incoming.map((file) => {
+      uploadSeqRef.current += 1;
+      const seq = uploadSeqRef.current;
+      return {
+        localId: `att_local_${seq}`,
+        file,
+        name: file.name || `attachment_${seq}`,
+      };
+    });
+    setAttachments((prev) => [
+      ...prev,
+      ...drafts.map(({ localId, file, name }) => ({
+        localId,
+        name,
+        size: file.size,
+        mimeType: file.type,
+        status: "uploading" as const,
+      })),
+    ]);
+    await Promise.all(
+      drafts.map(async ({ localId, file }) => {
+        try {
+          const meta = await api.uploadAttachment(file);
+          setAttachments((prev) =>
+            prev.map((item) =>
+              item.localId === localId
+                ? { ...item, status: "ready", meta }
+                : item,
+            ),
+          );
+        } catch (err) {
+          setAttachments((prev) =>
+            prev.filter((item) => item.localId !== localId),
+          );
+          pushToast(`附件上传失败: ${(err as Error).message}`, "red");
+        }
+      }),
+    );
+  };
+
+  const removeAttachment = (localId: string) => {
+    setAttachments((prev) => prev.filter((item) => item.localId !== localId));
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (files.length) void uploadFiles(files);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const cd =
+      e.clipboardData ||
+      (e.nativeEvent as ClipboardEvent | undefined)?.clipboardData;
+    if (!cd) return;
+    const files: File[] = [];
+    if (cd.items && cd.items.length) {
+      for (const item of Array.from(cd.items)) {
+        if (item.kind === "file") {
+          const file = item.getAsFile?.();
+          if (file) files.push(file);
+        }
+      }
+    }
+    if (!files.length && cd.files?.length) {
+      files.push(...Array.from(cd.files));
+    }
+    if (files.length) {
+      e.preventDefault();
+      void uploadFiles(files);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!dragActive) setDragActive(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLFormElement>) => {
+    const next = e.relatedTarget as Node | null;
+    if (!next || !e.currentTarget.contains(next)) {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setDragActive(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length) void uploadFiles(files);
+  };
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    const text = promptText.trim();
-    if (!text || submitting) return;
+    const trimmedText = promptText.trim();
+    if (submitting) return;
+    if (uploadingAttachments) {
+      pushToast("附件仍在上传中，请稍候", "amber");
+      return;
+    }
+    if (!trimmedText && readyAttachments.length === 0) return;
+    const baseText = trimmedText || "请分析以下附件";
+    const text = appendAttachmentsToPrompt(baseText, readyAttachments);
 
     setSubmitting(true);
     try {
       if ((isIntervenePeer || isSessionLead) && targetLeadRun) {
         await api.steerRun(targetLeadRun.id, text);
         setPromptText("");
+        setAttachments([]);
         pushToast(
           isIntervenePeer
             ? `已向子成员 ${targetLeadRun.label || targetLeadRun.id} 发送插话指令`
@@ -161,6 +309,7 @@ export function ComposerBar({
           project_id: curProj.id,
           mode: normalizedRunMode,
           goal: text,
+          workers: normalizedRunMode === "swarm" ? swarmWorkers : undefined,
           agent_cli: agentCli || undefined,
           model: model || undefined,
           sandbox_mode: sandboxMode || undefined,
@@ -168,12 +317,13 @@ export function ComposerBar({
             verifyOpen && verifyCmd.trim() ? verifyCmd.trim() : undefined,
         });
         setPromptText("");
+        setAttachments([]);
         setVerifyCmd("");
         selectRun(created.id);
         pushToast(
-          normalizedRunMode === "team"
-            ? `已在 ${curProj.name} 启动新会话组长`
-            : `已在 ${curProj.name} 启动单兵任务`,
+          normalizedRunMode === "swarm"
+            ? `已在 ${curProj.name} 启动无组长蜂群（${swarmWorkers} 名平级工蜂 · 0 组长 Token）`
+            : `已在 ${curProj.name} 启动新会话组长`,
           "green",
         );
         onRefresh();
@@ -189,8 +339,24 @@ export function ComposerBar({
     <div className="shrink-0 bg-[var(--background)] px-5 pt-2 pb-3.5">
       <form
         onSubmit={handleSubmit}
-        className="mx-auto max-w-[780px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-3.5 pt-2.5 pb-2 shadow-[0_6px_24px_rgba(0,0,0,0.22)] transition-colors focus-within:border-[var(--subtle-foreground)]"
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        data-testid="composer-card"
+        className={cn(
+          "mx-auto max-w-[780px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-3.5 pt-2.5 pb-2 shadow-[0_6px_24px_rgba(0,0,0,0.22)] transition-colors focus-within:border-[var(--subtle-foreground)]",
+          dragActive &&
+            "border-[var(--green)] shadow-[0_0_0_3px_var(--green-bg)]",
+        )}
       >
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          data-testid="composer-file-input"
+          className="hidden"
+          onChange={handleFileInputChange}
+        />
         {curRun && (
           <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 text-[11px]">
             <div className="flex min-w-0 items-center gap-1.5 text-[var(--subtle-foreground)]">
@@ -206,15 +372,31 @@ export function ComposerBar({
                 </>
               ) : isSessionLead && targetLeadRun ? (
                 <>
-                  <Users className="h-3 w-3 shrink-0 text-[var(--blue)]" />
+                  {targetLeadRun.mode === "swarm" ? (
+                    <Hexagon className="h-3 w-3 shrink-0 text-[var(--green)]" />
+                  ) : (
+                    <Users className="h-3 w-3 shrink-0 text-[var(--blue)]" />
+                  )}
                   <span className="truncate" data-testid="composer-lead-banner">
-                    发给当前会话组长{" "}
-                    <span className="font-medium text-[var(--foreground)]">
-                      {targetLeadRun.label || targetLeadRun.id}
-                    </span>
-                    {isChildView
-                      ? `（正在检视 ${curRun.label || curRun.id}，对话仍默认归口本会话组长）`
-                      : "（独立分支与热上下文 · 自动直答或按需拉队）"}
+                    {targetLeadRun.mode === "swarm" ? (
+                      <>
+                        向无组长蜂群追加任务{" "}
+                        <span className="font-medium text-[var(--foreground)]">
+                          {targetLeadRun.label || targetLeadRun.id}
+                        </span>
+                        （0 组长 · 直接写入任务板并广播唤醒平级工蜂）
+                      </>
+                    ) : (
+                      <>
+                        发给当前会话组长{" "}
+                        <span className="font-medium text-[var(--foreground)]">
+                          {targetLeadRun.label || targetLeadRun.id}
+                        </span>
+                        {isChildView
+                          ? `（正在检视 ${curRun.label || curRun.id}，对话仍默认归口本会话组长）`
+                          : "（独立分支与热上下文 · 自动直答或按需拉队）"}
+                      </>
+                    )}
                   </span>
                 </>
               ) : (
@@ -273,11 +455,64 @@ export function ComposerBar({
           </div>
         )}
 
+        {attachments.length > 0 && (
+          <div
+            data-testid="composer-attachments"
+            className="mb-2 flex flex-wrap items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] p-2"
+          >
+            {attachments.map((item) => (
+              <div
+                key={item.localId}
+                data-testid="composer-attachment-chip"
+                className="flex min-w-0 items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] py-1 pr-1 pl-2"
+              >
+                {item.status === "uploading" ? (
+                  <LoaderCircle className="h-4 w-4 shrink-0 animate-spin text-[var(--subtle-foreground)]" />
+                ) : item.meta?.is_image ? (
+                  <img
+                    src={item.meta.url}
+                    alt={item.meta.name}
+                    data-testid="composer-attachment-thumb"
+                    className="h-9 w-9 shrink-0 rounded-[var(--radius-sm)] object-cover"
+                  />
+                ) : (
+                  <FileText className="h-4 w-4 shrink-0 text-[var(--subtle-foreground)]" />
+                )}
+                <div className="min-w-0">
+                  <div
+                    className="max-w-[180px] truncate text-[11.5px] font-medium text-[var(--foreground)]"
+                    title={item.name}
+                  >
+                    {item.name}
+                  </div>
+                  <div className="text-[10.5px] text-[var(--subtle-foreground)]">
+                    {item.status === "uploading"
+                      ? "上传中…"
+                      : item.meta
+                        ? `${item.meta.mime_type}, ${fmtFileSize(item.meta.size)}`
+                        : fmtFileSize(item.size)}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  title={`移除 ${item.name}`}
+                  aria-label={`移除 ${item.name}`}
+                  onClick={() => removeAttachment(item.localId)}
+                  className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded text-[var(--subtle-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
         <textarea
           ref={textareaRef}
           rows={1}
           value={promptText}
           onChange={(e) => setPromptText(e.target.value)}
+          onPaste={handlePaste}
           onKeyDown={(e) => {
             if (
               e.key === "Enter" &&
@@ -292,8 +527,12 @@ export function ComposerBar({
             isIntervenePeer && curRun
               ? `向子成员 ${curRun.label || curRun.id} 追加纠偏或补充要求…`
               : isSessionLead && targetLeadRun
-                ? `向当前会话组长 ${targetLeadRun.label || targetLeadRun.id} 继续追问或追加任务…`
-                : `在 ${curProj?.name || "当前工作区"} 开启新会话（组长自动判断直答或拉小队）…`
+                ? targetLeadRun.mode === "swarm"
+                  ? `向无组长蜂群 ${targetLeadRun.label || targetLeadRun.id} 追加新任务或广播要求…`
+                  : `向当前会话组长 ${targetLeadRun.label || targetLeadRun.id} 继续追问或追加任务…`
+                : normalizedRunMode === "swarm"
+                  ? `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（支持多行 - 任务清单，${swarmWorkers} 名工蜂自抢锁并行清队列）…`
+                  : `在 ${curProj?.name || "当前工作区"} 开启新会话（组长自动判断直答或拉小队）…`
           }
           className="block max-h-[220px] min-h-[44px] w-full resize-none border-none bg-transparent px-0.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
         />
@@ -333,6 +572,20 @@ export function ComposerBar({
 
         <div className="mt-1.5 flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-0.5">
+            <button
+              type="button"
+              data-testid="composer-attach-btn"
+              title="上传图片或文件附件"
+              onClick={() => fileInputRef.current?.click()}
+              className={cn(
+                "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-md)] transition-colors",
+                attachments.length > 0
+                  ? "bg-[var(--green-bg)] text-[var(--green)]"
+                  : "text-[var(--subtle-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+              )}
+            >
+              <Paperclip className="h-3.5 w-3.5" />
+            </button>
             {isSessionLead || isIntervenePeer ? (
               <span className="truncate px-0.5 text-[11px] text-[var(--subtle-foreground)]">
                 {isIntervenePeer
@@ -350,14 +603,24 @@ export function ComposerBar({
                     setComposerMode("goal");
                   }}
                   icon={
-                    normalizedRunMode === "team" ? (
-                      <Users className="h-3.5 w-3.5" />
+                    normalizedRunMode === "swarm" ? (
+                      <Hexagon className="h-3.5 w-3.5 text-[var(--green)]" />
                     ) : (
-                      <User className="h-3.5 w-3.5" />
+                      <Users className="h-3.5 w-3.5" />
                     )
                   }
                   title="协作模式"
                 />
+
+                {normalizedRunMode === "swarm" && (
+                  <NovaSelect
+                    variant="ghost"
+                    value={String(swarmWorkers)}
+                    options={workerOptions}
+                    onChange={(v) => setSwarmWorkers(Number(v) || 3)}
+                    title="平级工蜂数量"
+                  />
+                )}
 
                 <span className="mx-0.5 h-3 w-px shrink-0 bg-[var(--border)]" />
 
@@ -410,7 +673,7 @@ export function ComposerBar({
 
           <button
             type="submit"
-            disabled={submitting || !hasText}
+            disabled={submitting || !canSend}
             title={
               isIntervenePeer
                 ? "发送定向插话指令"
@@ -420,7 +683,7 @@ export function ComposerBar({
             }
             className={cn(
               "grid h-7 w-7 shrink-0 place-items-center rounded-full transition-all",
-              hasText && !submitting
+              canSend && !submitting
                 ? "cursor-pointer bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm hover:opacity-90 active:scale-[0.94]"
                 : "cursor-not-allowed bg-[var(--surface-active)] text-[var(--subtle-foreground)]",
             )}

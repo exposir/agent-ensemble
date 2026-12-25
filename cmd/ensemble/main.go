@@ -38,6 +38,10 @@ func runMain(args []string) {
 		usage()
 		os.Exit(1)
 	}
+	if args[0] == "_delegate-hook" {
+		runDelegateHook(homeDir)
+		return
+	}
 
 	st, err := store.Open(homeDir)
 	if err != nil {
@@ -58,6 +62,8 @@ func runMain(args []string) {
 		cmdChief(ctx, st, rest)
 	case "goal", "spawn":
 		cmdSpawn(ctx, st, cmd, rest)
+	case "swarm":
+		cmdSwarm(ctx, st, rest)
 	case "team":
 		cmdTeamCommand(ctx, st, rest)
 	case "peers", "peer":
@@ -76,6 +82,10 @@ func runMain(args []string) {
 		cmdWait(ctx, st, rest)
 	case "runs", "run":
 		cmdRuns(ctx, st, rest)
+	case "ps":
+		cmdPS(ctx, st, rest)
+	case "show":
+		cmdShow(ctx, st, rest)
 	case "logs", "log":
 		cmdLogs(ctx, st, rest)
 	case "diff":
@@ -130,13 +140,17 @@ Workspace & Host:
   project add --name N --path DIR [flags]     Register/update workspace (defaults: peer + claude + group/deepseek1214)
   project sync [--root DIR]                   Auto-discover & register git repositories under DIR
   project list                                List registered workspaces
+  project set-budget <project> <usd>          [Human-only] Update a project's USD budget ceiling
   daemon [--addr 127.0.0.1:7337] [flags]      Start thin host loop + embedded Web UI
   service <install|uninstall|status|plist>    Manage macOS launchd background daemon
   status [--json]                             Show global overview
+  ps [--all] [--project P] [--json]           Grouped live session tree (active teams, tasks, spend, errors)
+  show [run_id] [--turns] [--json]            Print latest converged conclusion of a session (defaults to most recent)
 
 Live Runtime Levers (usable by both humans and live agents in shell):
   chief|ask [--project P] "<message>"         Route message to the workspace's single standing Chief Coordinator (auto-creates/wakes/queues)
   team|goal|spawn [--project P] "<goal>"      Queue an autonomous run (root defaults to flat peer-to-peer team; spawn is async by default)
+  swarm --project P --workers N "<mission>"   Start a 0-Lead leaderless peer swarm (Anthropic 16-Claude self-claiming pool)
   spawn --each "a,b,c" "...{{item}}..."       Homogeneous shard fan-out (expands {{item}} into N distinct parallel runs)
   peers [--root RUN] [--json]                 List live team roster (lead + persistent teammates & statuses)
   task add|list|claim|done|fail [flags]       Shared team task list with --blocked-by dependencies & atomic self-claiming
@@ -161,7 +175,7 @@ Live Runtime Levers (usable by both humans and live agents in shell):
   decide <apr_id> --approve|--reject [flags]  Resolve approval (executes --exec on host if approved)
   config approval-mode [auto|manual]          Get or set approval mode (default: auto, Claude Code Auto Mode)
   state [--project P]                         Print path and contents of native STATE.md
-  schedule add|list|enable|disable|run ...    Manage recurring autonomous goals
+  schedule add|list|enable|disable|run|delete  Manage timer or git_change autopilot schedules
 `)
 }
 
@@ -179,7 +193,7 @@ func requireHumanOperator(cmdName string) {
 
 func cmdProject(ctx context.Context, st *store.Store, args []string) {
 	if len(args) == 0 {
-		fatal("usage: ensemble project <add|sync|list>")
+		fatal("usage: ensemble project <add|sync|list|set-budget>")
 	}
 	switch args[0] {
 	case "add":
@@ -191,7 +205,7 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 		sb := fs.String("sandbox", "worktree", "sandbox mode (worktree|readonly|orbstack|none)")
 		maxPar := fs.Int("max-parallel", 4, "max concurrent runs")
 		maxDepth := fs.Int("max-depth", 2, "max recursive spawn depth")
-		maxBudget := fs.Float64("max-budget", 20.0, "max USD budget ceiling")
+		maxBudget := fs.Float64("max-budget", 0, "per-session USD budget ceiling (0 = unlimited)")
 		prot := fs.String("protect", "", "comma-separated protected paths")
 		_ = fs.Parse(args[1:])
 		if *name == "" {
@@ -226,7 +240,7 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 		agent := fs.String("agent", store.DefaultAgent, "default peer agent CLI for newly discovered repos")
 		model := fs.String("model", store.DefaultModel, "default model for newly discovered repos")
 		sb := fs.String("sandbox", "worktree", "default sandbox mode")
-		maxBudget := fs.Float64("max-budget", 20.0, "default max USD budget")
+		maxBudget := fs.Float64("max-budget", 0, "default per-session USD budget ceiling (0 = unlimited)")
 		_ = fs.Parse(args[1:])
 		absRoot, err := filepath.Abs(*root)
 		if err != nil {
@@ -274,9 +288,15 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 			fatal("%v", err)
 		}
 		for _, p := range list {
-			fmt.Printf("%-20s %-13s agent=%-7s model=%-20s sandbox=%-9s spend=$%.2f/$%.2f  %s\n",
-				p.Name, p.ID, p.DefaultAgent, p.DefaultModel, p.SandboxMode, p.BudgetUsedUSD, p.MaxBudgetUSD, p.Path)
+			limitStr := "unlimited"
+			if p.MaxBudgetUSD > 0 {
+				limitStr = fmt.Sprintf("$%.2f/session", p.MaxBudgetUSD)
+			}
+			fmt.Printf("%-20s %-13s agent=%-7s model=%-20s sandbox=%-9s spend=$%.2f (%s)  %s\n",
+				p.Name, p.ID, p.DefaultAgent, p.DefaultModel, p.SandboxMode, p.BudgetUsedUSD, limitStr, p.Path)
 		}
+	case "set-budget", "budget":
+		cmdProjectSetBudget(ctx, st, args[1:])
 	default:
 		fatal("unknown project subcommand: %s", args[0])
 	}
@@ -361,13 +381,22 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	deps := fs.String("depends-on", "", "comma-separated dependency run IDs")
 	waitFlag := fs.Bool("wait", false, "block until run completes and print its output")
 	timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout when --wait is set")
+	var attachFlags multiStringFlag
+	fs.Var(&attachFlags, "attach", "attach local image/file path (repeatable, max 25MB each)")
 	_ = fs.Parse(args)
 
 	if *goal == "" && fs.NArg() > 0 {
 		*goal = strings.Join(fs.Args(), " ")
 	}
+	if len(attachFlags) > 0 {
+		enriched, aerr := appendCLIAttachments(st.HomeDir(), *goal, attachFlags)
+		if aerr != nil {
+			fatal("%v", aerr)
+		}
+		*goal = enriched
+	}
 	if strings.TrimSpace(*goal) == "" {
-		fatal("usage: ensemble %s [--project P] [--label L] [--wait] \"<goal>\"", cmd)
+		fatal("usage: ensemble %s [--project P] [--label L] [--attach FILE] [--wait] \"<goal>\"", cmd)
 	}
 
 	proj, err := resolveProject(ctx, st, *projName)
@@ -411,8 +440,10 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	if err := policy.CheckDepth(depth); err != nil {
 		fatal("%v", err)
 	}
-	if err := policy.CheckBudget(proj.BudgetUsedUSD); err != nil {
-		fatal("%v", err)
+	if parentRunID != "" {
+		if err := policy.CheckBudget(st.TeamSpendUSD(ctx, parentRunID)); err != nil {
+			fatal("%v", err)
+		}
 	}
 
 	var depList []string
@@ -706,8 +737,9 @@ func cmdDecideTeam(ctx context.Context, st *store.Store, args []string) {
 
 func trimLine(s string, maxLen int) string {
 	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
-	if len(s) > maxLen {
-		return s[:maxLen] + "..."
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen]) + "..."
 	}
 	return s
 }
@@ -722,6 +754,11 @@ func resolveProject(ctx context.Context, st *store.Store, nameOrID string) (stor
 	}
 	if len(list) == 1 {
 		return list[0], nil
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if matched, ok := matchProjectByCWD(list, cwd); ok {
+			return matched, nil
+		}
 	}
 	return store.Project{}, fmt.Errorf("specify --project (found %d registered projects)", len(list))
 }

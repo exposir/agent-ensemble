@@ -93,18 +93,38 @@ func TestWorktreeIsolationVerifyAndBudgetBreaker(t *testing.T) {
 		t.Fatal("changes leaked into main repo instead of managed worktree")
 	}
 
-	// Second run should hit the $1.00 budget ceiling and create a human approval.
-	r2, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Goal: "Should stop on budget"})
+	// Child run inside the SAME team session should hit the $1.00 per-session budget ceiling and create an approval.
+	rChild, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: r1.ID, Depth: 1, Goal: "Should stop on session budget"})
 	d.Tick(ctx)
 	d.WaitIdle()
 
-	got2, _ := st.GetRun(ctx, r2.ID)
-	if got2.Status != store.RunFailed || !strings.Contains(got2.LastError, "budget ceiling") {
-		t.Fatalf("expected budget ceiling stop, got status=%s err=%q", got2.Status, got2.LastError)
+	gotChild, _ := st.GetRun(ctx, rChild.ID)
+	if gotChild.Status != store.RunFailed || !strings.Contains(gotChild.LastError, "budget ceiling") {
+		t.Fatalf("expected per-session budget ceiling stop on child, got status=%s err=%q", gotChild.Status, gotChild.LastError)
 	}
 	aprs, _ := st.ListApprovals(ctx, store.ApprovalPending, 10)
 	if len(aprs) != 1 || aprs[0].Category != "budget_limit" {
 		t.Fatalf("expected 1 budget_limit approval, got %+v", aprs)
+	}
+
+	// A brand-new independent session in the same project starts from $0 spend and must NOT be blocked by prior session spend.
+	r2, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Goal: "Fresh independent session", VerifyCmd: "test -f feature.txt"})
+	d.Tick(ctx)
+	d.WaitIdle()
+	got2, _ := st.GetRun(ctx, r2.ID)
+	if got2.Status != store.RunDone {
+		t.Fatalf("expected fresh independent session to succeed from $0 spend, got status=%s err=%q", got2.Status, got2.LastError)
+	}
+
+	// A post-quiescence Lead synthesis turn (created_by=team-quiesced) must NEVER be killed by budget ceiling.
+	if _, err := st.SteerRunByActor(ctx, r1.ID, "team-quiesced", "Synthesize verified findings"); err != nil {
+		t.Fatalf("steer team-quiesced: %v", err)
+	}
+	d.Tick(ctx)
+	d.WaitIdle()
+	gotSynth, _ := st.GetRun(ctx, r1.ID)
+	if gotSynth.Status != store.RunDone {
+		t.Fatalf("expected team-quiesced synthesis turn to bypass budget wall and finish, got status=%s err=%q", gotSynth.Status, gotSynth.LastError)
 	}
 }
 
