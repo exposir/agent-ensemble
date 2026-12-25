@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store 与标准库 encoding/json、flag、fmt、mime、net/http、os、path/filepath、sort、strconv、strings
-// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS、cmdShow、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
+// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow、cmdArchive、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
 // [POS]: cmd/ensemble 的远程终端视图与附件桥接层，支撑 Paseo/终端单命令查看团队进度、提取结论、挂载图片附件与调整预算上限
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -150,29 +150,113 @@ func buildPSTeams(ctx context.Context, st *store.Store, projFilter string) ([]ps
 	return out, nil
 }
 
+func buildArchivedPSTeams(ctx context.Context, st *store.Store, projFilter string, limit int) ([]psTeamSummary, error) {
+	projects, err := st.ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	projNames := make(map[string]string, len(projects))
+	var filterPID string
+	for _, p := range projects {
+		projNames[p.ID] = p.Name
+		if projFilter != "" && (p.ID == projFilter || p.Name == projFilter) {
+			filterPID = p.ID
+		}
+	}
+	if projFilter != "" && filterPID == "" {
+		return nil, fmt.Errorf("project %q not found", projFilter)
+	}
+	fetchLimit := 200
+	if limit > 0 && limit < fetchLimit {
+		fetchLimit = limit
+	}
+	roots, err := st.ListArchivedRuns(ctx, filterPID, fetchLimit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]psTeamSummary, 0, len(roots))
+	for _, root := range roots {
+		pName := projNames[root.ProjectID]
+		if pName == "" {
+			pName = root.ProjectID
+		}
+		g := psTeamSummary{Root: root, Project: pName}
+		peers, _ := st.ListTeamPeers(ctx, root.ID)
+		for _, p := range peers {
+			g.TotalUSD += p.CostUSD
+			if p.ID != root.ID {
+				g.Peers = append(g.Peers, p)
+			}
+		}
+		if tasks, terr := st.ListTeamTasks(ctx, root.ID); terr == nil {
+			g.Tasks = tasks
+			for _, t := range tasks {
+				if t.Status == store.TaskDone {
+					g.TasksDone++
+				}
+			}
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+func cmdArchive(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("archive", flag.ExitOnError)
+	unarchive := fs.Bool("unarchive", false, "restore an archived session back to the active list")
+	_ = fs.Parse(args)
+	id := strings.TrimSpace(fs.Arg(0))
+	if id == "" {
+		fatal("usage: ensemble archive [--unarchive] <run_id>")
+	}
+	archived := !*unarchive
+	affected, err := st.ArchiveRunFamily(ctx, id, archived)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if archived {
+		fmt.Printf("Archived session %s (%d runs; worktree/branch preserved). Restore with `ensemble archive --unarchive %s` or view with `ensemble ps --archived`.\n", id, affected, id)
+		return
+	}
+	fmt.Printf("Restored session %s (%d runs). View with `ensemble ps --all` or `ensemble show %s`.\n", id, affected, id)
+}
+
 func cmdPS(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("ps", flag.ExitOnError)
 	allFlag := fs.Bool("all", false, "include finished recent sessions")
+	archivedFlag := fs.Bool("archived", false, "show archived sessions pool")
 	projFilter := fs.String("project", "", "filter by project name or ID")
-	limit := fs.Int("limit", 10, "max sessions to display when --all is set")
+	limit := fs.Int("limit", 10, "max sessions to display when --all or --archived is set")
 	asJSON := fs.Bool("json", false, "output JSON")
 	_ = fs.Parse(args)
 
-	teams, err := buildPSTeams(ctx, st, strings.TrimSpace(*projFilter))
+	var (
+		teams []psTeamSummary
+		err   error
+	)
+	if *archivedFlag {
+		teams, err = buildArchivedPSTeams(ctx, st, strings.TrimSpace(*projFilter), *limit)
+	} else {
+		teams, err = buildPSTeams(ctx, st, strings.TrimSpace(*projFilter))
+	}
 	if err != nil {
 		fatal("%v", err)
 	}
 	var shown []psTeamSummary
 	activeCount := 0
-	for _, tm := range teams {
-		if tm.Active {
-			activeCount++
-		}
-		if *allFlag || tm.Active {
-			shown = append(shown, tm)
+	if *archivedFlag {
+		shown = teams
+	} else {
+		for _, tm := range teams {
+			if tm.Active {
+				activeCount++
+			}
+			if *allFlag || tm.Active {
+				shown = append(shown, tm)
+			}
 		}
 	}
-	if *allFlag && *limit > 0 && len(shown) > *limit {
+	if (*allFlag || *archivedFlag) && *limit > 0 && len(shown) > *limit {
 		shown = shown[:*limit]
 	}
 	if *asJSON {
@@ -181,10 +265,18 @@ func cmdPS(ctx context.Context, st *store.Store, args []string) {
 		return
 	}
 	if len(shown) == 0 {
-		fmt.Println("No active sessions. (Use `ensemble ps --all` to view recent completed sessions.)")
+		if *archivedFlag {
+			fmt.Println("No archived sessions. (Use `ensemble ps --all` to view active and recent sessions.)")
+			return
+		}
+		fmt.Println("No active sessions. (Use `ensemble ps --all` to view recent completed sessions, or `ensemble ps --archived` for archived sessions.)")
 		return
 	}
-	fmt.Printf("Sessions: %d shown (%d active)\n", len(shown), activeCount)
+	if *archivedFlag {
+		fmt.Printf("Archived sessions: %d shown\n", len(shown))
+	} else {
+		fmt.Printf("Sessions: %d shown (%d active)\n", len(shown), activeCount)
+	}
 	for _, tm := range shown {
 		mode := tm.Root.Mode
 		if mode == "" {

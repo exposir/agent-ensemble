@@ -2,6 +2,8 @@ module: internal/store/
 level: L2
 parent: ../../AGENTS.md
 members:
+  archive.go: 对话无损软归档存储层，单事务归档或恢复整族根会话并支持已归档根会话列表查询
+  archive_test.go: 软归档整族往返、活跃成员拒绝与 steer 自动解档单测套件
   board_approvals.go: 共享黑板消息、审批网关、定时调度存储及单 SQL 标量聚合（GetMeter / Stats）
   runs.go: 会话与多轮状态机 CRUD、概览摘要裁剪 CompactRunForOverview 与并发抢占 ClaimNextRun
   session_dispatch.go: 会话组长、无组长平级蜂群（CreateSwarm）、Chief 与巡航规则单事务原子派发层

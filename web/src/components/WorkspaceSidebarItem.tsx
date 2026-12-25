@@ -1,0 +1,390 @@
+// [INPUT]: 依赖 react、motion/react、@dnd-kit/sortable、lucide-react、../lib/utils、../types 与 ./ui/primitives
+// [OUTPUT]: 导出 SortableWorkspaceItem 工作区可拖拽会话树项组件与 formatRunRowTitle 标题格式化器
+// [POS]: web/src/components 左侧栏的工作区会话树渲染单元，支持子智能体折叠与终态根会话悬停软归档
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+import { useMemo } from "react";
+import { AnimatePresence, motion } from "motion/react";
+import { useSortable } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import {
+  Archive,
+  ChevronDown,
+  ChevronRight,
+  GripVertical,
+  Pin,
+  Radar,
+} from "lucide-react";
+
+import { cn, isTerminalStatus, relTime, runRootGoal } from "../lib/utils";
+import type { Project, Run } from "../types";
+import { StatusDot } from "./ui/primitives";
+
+interface RunTreeGroup {
+  root: Run;
+  descendants: Run[];
+}
+
+function buildRunTreeGroups(runs: Run[]): RunTreeGroup[] {
+  const byId = new Map<string, Run>();
+  for (const r of runs) byId.set(r.id, r);
+
+  const childrenByParent = new Map<string, Run[]>();
+  const roots: Run[] = [];
+  for (const r of runs) {
+    if (r.parent_run_id && byId.has(r.parent_run_id)) {
+      const arr = childrenByParent.get(r.parent_run_id);
+      if (arr) arr.push(r);
+      else childrenByParent.set(r.parent_run_id, [r]);
+    } else {
+      roots.push(r);
+    }
+  }
+
+  return roots.map((root) => {
+    const descendants: Run[] = [];
+    const seen = new Set<string>([root.id]);
+    const walk = (parentId: string) => {
+      for (const child of childrenByParent.get(parentId) || []) {
+        if (seen.has(child.id)) continue;
+        seen.add(child.id);
+        descendants.push(child);
+        walk(child.id);
+      }
+    };
+    walk(root.id);
+    return { root, descendants };
+  });
+}
+
+export function formatRunRowTitle(r: Run): string {
+  const baseGoal = runRootGoal(r);
+  const turnCnt =
+    Array.isArray(r.turns) && r.turns.length > 1
+      ? ` (${r.turns.length}轮)`
+      : "";
+  return (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
+}
+
+export function SortableWorkspaceItem({
+  project,
+  color,
+  runs,
+  autopilotCount,
+  pinned,
+  collapsed,
+  hideSubagents,
+  expandedRunTeams,
+  hasActiveSearch,
+  selectedProjId,
+  selectedRunId,
+  archivingId,
+  onSelectProject,
+  onToggleCollapse,
+  onTogglePin,
+  onSelectRun,
+  onSetTeamExpanded,
+  onArchiveRun,
+}: {
+  project: Project;
+  color: string;
+  runs: Run[];
+  autopilotCount: number;
+  pinned: boolean;
+  collapsed: boolean;
+  hideSubagents: boolean;
+  expandedRunTeams: Record<string, boolean>;
+  hasActiveSearch: boolean;
+  selectedProjId: string | null;
+  selectedRunId: string | null;
+  archivingId?: string | null;
+  onSelectProject: () => void;
+  onToggleCollapse: () => void;
+  onTogglePin: () => void;
+  onSelectRun: (id: string) => void;
+  onSetTeamExpanded: (rootRunId: string, expanded: boolean) => void;
+  onArchiveRun?: (root: Run) => void;
+}) {
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    transform,
+    transition,
+    isDragging,
+  } = useSortable({ id: project.id });
+
+  const style = {
+    transform: CSS.Transform.toString(transform),
+    transition,
+  };
+
+  const groups = useMemo(() => buildRunTreeGroups(runs), [runs]);
+  const hasRuns = groups.length > 0;
+  const isProjSelected = !selectedRunId && selectedProjId === project.id;
+
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={cn("mb-0.5", isDragging && "z-30 opacity-75")}
+    >
+      <div
+        className={cn(
+          "group flex h-7 items-center gap-1.5 rounded-[var(--radius-md)] px-1.5 text-[12.5px] font-medium transition-colors",
+          isProjSelected
+            ? "bg-[var(--surface-active)] text-[var(--foreground)]"
+            : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+        )}
+      >
+        <button
+          type="button"
+          {...attributes}
+          {...listeners}
+          title="拖拽调整工作区顺序"
+          className="grid h-5 w-4 shrink-0 cursor-grab place-items-center text-[var(--subtle-foreground)] opacity-0 transition-opacity group-hover:opacity-100 active:cursor-grabbing"
+        >
+          <GripVertical className="h-3 w-3" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            if (hasRuns) onToggleCollapse();
+            onSelectProject();
+          }}
+          title={`${project.name} (${project.default_agent || "claude"} · ${project.default_model || "group/deepseek1214"})`}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+        >
+          <span
+            style={{ backgroundColor: color }}
+            className="grid h-4 w-4 shrink-0 place-items-center rounded-[4px] text-[10px] font-bold text-white"
+          >
+            {(project.name || "?")[0].toUpperCase()}
+          </span>
+          <span className="min-w-0 flex-1 truncate">{project.name}</span>
+          {autopilotCount > 0 && (
+            <span
+              data-testid={`workspace-autopilot-${project.id}`}
+              title={`已开启 ${autopilotCount} 条常驻巡航`}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] text-[var(--green)]"
+            >
+              <Radar className="h-2.5 w-2.5" />
+              {autopilotCount}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onTogglePin();
+          }}
+          title={pinned ? "取消置顶" : "置顶工作区"}
+          className={cn(
+            "grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded-[4px] transition-opacity hover:bg-[var(--surface)]",
+            pinned
+              ? "text-[var(--amber)] opacity-100"
+              : "text-[var(--subtle-foreground)] opacity-0 group-hover:opacity-100",
+          )}
+        >
+          <Pin className="h-3 w-3" />
+        </button>
+
+        {hasRuns && (
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center text-[var(--subtle-foreground)]"
+          >
+            {collapsed ? (
+              <ChevronRight className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+      </div>
+
+      <AnimatePresence initial={false}>
+        {hasRuns && !collapsed && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.14 }}
+            className="mt-0.5 space-y-0.5 overflow-hidden pl-4"
+          >
+            {groups.map(({ root, descendants }) => {
+              const childCount = descendants.length;
+              const childSelected = descendants.some(
+                (c) => c.id === selectedRunId,
+              );
+              const teamLive =
+                !isTerminalStatus(root.status) ||
+                descendants.some((c) => !isTerminalStatus(c.status));
+              const explicit = expandedRunTeams[root.id];
+              const autoExpand =
+                hasActiveSearch ||
+                teamLive ||
+                selectedRunId === root.id ||
+                childSelected;
+              const isExpanded =
+                !hideSubagents &&
+                childCount > 0 &&
+                (explicit !== undefined ? explicit : autoExpand);
+              const rootActive =
+                selectedRunId === root.id ||
+                ((hideSubagents || !isExpanded) && childSelected);
+              const rootTitle = formatRunRowTitle(root);
+              const canArchive =
+                isTerminalStatus(root.status) &&
+                descendants.every((c) => isTerminalStatus(c.status));
+
+              return (
+                <div key={root.id} className="space-y-0.5">
+                  <div
+                    className={cn(
+                      "group/run flex h-7 w-full items-center gap-1 rounded-[var(--radius-md)] px-1.5 text-[12px] transition-colors",
+                      rootActive
+                        ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
+                        : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSelectRun(root.id)}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                    >
+                      <StatusDot status={root.status} />
+                      {root.mode === "swarm" && (
+                        <span
+                          data-testid="swarm-badge"
+                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
+                        >
+                          蜂群
+                        </span>
+                      )}
+                      {root.created_by?.startsWith("schedule:") && (
+                        <span
+                          data-testid="autopilot-session-badge"
+                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
+                        >
+                          巡航
+                        </span>
+                      )}
+                      <span className="min-w-0 flex-1 truncate">
+                        {rootTitle}
+                      </span>
+                    </button>
+
+                    {childCount > 0 &&
+                      (hideSubagents ? (
+                        <span
+                          title={`已隐藏 ${childCount} 个子智能体`}
+                          className="inline-flex h-4.5 shrink-0 items-center rounded bg-[var(--surface-elevated)] px-1 font-mono text-[9.5px] text-[var(--subtle-foreground)] tabular"
+                        >
+                          +{childCount}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={`toggle-team-${root.id}`}
+                          aria-label={
+                            isExpanded ? "折叠子智能体" : "展开子智能体"
+                          }
+                          title={
+                            isExpanded
+                              ? `折叠 ${childCount} 个子智能体`
+                              : `展开 ${childCount} 个子智能体`
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSetTeamExpanded(root.id, !isExpanded);
+                          }}
+                          className={cn(
+                            "inline-flex h-4.5 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 font-mono text-[9.5px] tabular transition-colors",
+                            isExpanded
+                              ? "bg-[var(--surface-elevated)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
+                              : "bg-[var(--surface)] text-[var(--subtle-foreground)] hover:bg-[var(--surface-elevated)] hover:text-[var(--foreground)]",
+                          )}
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-2.5 w-2.5" />
+                          ) : (
+                            <ChevronRight className="h-2.5 w-2.5" />
+                          )}
+                          <span>{childCount}</span>
+                        </button>
+                      ))}
+
+                    {canArchive && (
+                      <button
+                        type="button"
+                        data-testid={`archive-run-${root.id}`}
+                        title="归档会话"
+                        aria-label={`归档会话 ${root.id}`}
+                        disabled={archivingId === root.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onArchiveRun?.(root);
+                        }}
+                        className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded text-[var(--subtle-foreground)] opacity-0 transition-all hover:bg-[var(--surface)] hover:text-[var(--foreground)] focus-visible:opacity-100 group-hover/run:opacity-100 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Archive className="h-3 w-3" />
+                      </button>
+                    )}
+
+                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
+                      {relTime(root.updated_at || root.created_at)}
+                    </span>
+                  </div>
+
+                  <AnimatePresence initial={false}>
+                    {isExpanded && (
+                      <motion.div
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: "auto", opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{ duration: 0.13 }}
+                        className="ml-2.5 space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-1.5"
+                      >
+                        {descendants.map((c) => {
+                          const active = selectedRunId === c.id;
+                          return (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => onSelectRun(c.id)}
+                              style={{
+                                paddingLeft: `${8 + Math.max(0, c.depth - 1) * 10}px`,
+                              }}
+                              className={cn(
+                                "flex h-6.5 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] pr-1.5 text-left text-[11.5px] transition-all active:scale-[0.985]",
+                                active
+                                  ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
+                                  : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+                              )}
+                            >
+                              <StatusDot status={c.status} />
+                              <span className="min-w-0 flex-1 truncate">
+                                {formatRunRowTitle(c)}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-[var(--subtle-foreground)] tabular">
+                                {relTime(c.updated_at || c.created_at)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </div>
+              );
+            })}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}

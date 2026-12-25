@@ -189,3 +189,69 @@ func TestRemoteCLIPSAndShowAndSetBudgetAndWaitTeam(t *testing.T) {
 		t.Fatalf("waitForTeamRuns on done root failed: res=%+v err=%v", res, err)
 	}
 }
+
+func TestRemoteCLIArchiveAndPSArchivedPool(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "archive-ps", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRoot, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "active session",
+		Status: store.RunIdle,
+	})
+	doneRoot, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "finished session",
+		Status: store.RunDone,
+	})
+	child, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID, ParentRunID: doneRoot.ID, Depth: 1, Mode: store.RunModeSolo,
+		Label: "verifier", Goal: "verify finished session", Status: store.RunDone, CostUSD: 0.5,
+	})
+	if _, err := st.ArchiveRunFamily(ctx, doneRoot.ID, true); err != nil {
+		t.Fatal(err)
+	}
+
+	teams, err := buildPSTeams(ctx, st, "archive-ps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(teams) != 1 || teams[0].Root.ID != activeRoot.ID {
+		t.Fatalf("ps default must hide archived root, got %+v", teams)
+	}
+	archived, err := buildArchivedPSTeams(ctx, st, "archive-ps", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(archived) != 1 || archived[0].Root.ID != doneRoot.ID {
+		t.Fatalf("ps --archived must list archived root, got %+v", archived)
+	}
+	if len(archived[0].Peers) != 1 || archived[0].Peers[0].ID != child.ID || archived[0].TotalUSD != 0.5 {
+		t.Fatalf("archived summary lost peers/spend: %+v", archived[0])
+	}
+
+	cmdArchive(ctx, st, []string{"--unarchive", doneRoot.ID})
+	teams, _ = buildPSTeams(ctx, st, "archive-ps")
+	if len(teams) != 2 {
+		t.Fatalf("unarchive must return family to default ps, got %d groups", len(teams))
+	}
+	archived, _ = buildArchivedPSTeams(ctx, st, "archive-ps", 10)
+	if len(archived) != 0 {
+		t.Fatalf("unarchive must empty archived pool, got %+v", archived)
+	}
+
+	otherDone, _ := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "archive via CLI",
+		Status: store.RunDone,
+	})
+	cmdArchive(ctx, st, []string{otherDone.ID})
+	archived, _ = buildArchivedPSTeams(ctx, st, "archive-ps", 10)
+	if len(archived) != 1 || archived[0].Root.ID != otherDone.ID {
+		t.Fatalf("CLI archive must populate archived pool, got %+v", archived)
+	}
+}

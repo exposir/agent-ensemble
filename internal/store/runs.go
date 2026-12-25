@@ -66,27 +66,32 @@ func insertRunExec(ctx context.Context, exec sqlExecer, r Run) (Run, error) {
 		}}
 	}
 
+	archivedAt := ""
+	if r.ArchivedAt != nil {
+		archivedAt = formatTime(*r.ArchivedAt)
+	}
 	_, err := exec.ExecContext(ctx, `
-		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO runs(id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at, archived_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.ID, r.ProjectID, r.ParentRunID, r.Depth, string(r.Mode), r.Label, r.Goal, marshalJSON(r.Turns), string(r.SandboxMode),
 		r.AgentCLI, r.Model, string(r.Status), r.Priority, r.ClaimedBy, r.WorktreePath,
 		r.BranchName, r.VerifyCmd, marshalJSON(r.DependsOn), r.Output, r.LastError,
 		r.CostUSD, r.InputTokens, r.OutputTokens, r.DurationMS, r.CreatedBy, "", "", formatTime(r.CreatedAt), formatTime(r.UpdatedAt),
+		archivedAt,
 	)
 	return r, err
 }
 
-const runSelectCols = `id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at`
+const runSelectCols = `id, project_id, parent_run_id, depth, mode, label, goal, turns_json, sandbox_mode, agent_cli, model, status, priority, claimed_by, worktree_path, branch_name, verify_cmd, depends_on_json, output, last_error, cost_usd, input_tokens, output_tokens, duration_ms, created_by, started_at, finished_at, created_at, updated_at, archived_at`
 
 func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	var r Run
-	var runMode, turnsJSON, mode, status, depsJSON, started, finished, cr, up string
+	var runMode, turnsJSON, mode, status, depsJSON, started, finished, cr, up, archived string
 	if err := row.Scan(
 		&r.ID, &r.ProjectID, &r.ParentRunID, &r.Depth, &runMode, &r.Label, &r.Goal, &turnsJSON, &mode,
 		&r.AgentCLI, &r.Model, &status, &r.Priority, &r.ClaimedBy, &r.WorktreePath,
 		&r.BranchName, &r.VerifyCmd, &depsJSON, &r.Output, &r.LastError,
-		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up,
+		&r.CostUSD, &r.InputTokens, &r.OutputTokens, &r.DurationMS, &r.CreatedBy, &started, &finished, &cr, &up, &archived,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Run{}, ErrNotFound
@@ -111,6 +116,10 @@ func scanRun(row interface{ Scan(...any) error }) (Run, error) {
 	if finished != "" {
 		t := parseTime(finished)
 		r.FinishedAt = &t
+	}
+	if archived != "" {
+		t := parseTime(archived)
+		r.ArchivedAt = &t
 	}
 	r.CreatedAt = parseTime(cr)
 	r.UpdatedAt = parseTime(up)
@@ -172,7 +181,7 @@ func (s *Store) ListRuns(ctx context.Context, projectID string, status RunStatus
 	if limit <= 0 {
 		limit = 80
 	}
-	var clauses []string
+	clauses := []string{"(archived_at IS NULL OR archived_at = '')"}
 	var args []any
 	if projectID != "" {
 		clauses = append(clauses, "project_id=?")
@@ -182,10 +191,7 @@ func (s *Store) ListRuns(ctx context.Context, projectID string, status RunStatus
 		clauses = append(clauses, "status=?")
 		args = append(args, string(status))
 	}
-	q := `SELECT ` + runSelectCols + ` FROM runs`
-	if len(clauses) > 0 {
-		q += " WHERE " + strings.Join(clauses, " AND ")
-	}
+	q := `SELECT ` + runSelectCols + ` FROM runs WHERE ` + strings.Join(clauses, " AND ")
 	q += " ORDER BY created_at DESC LIMIT ?"
 	args = append(args, limit)
 
@@ -217,10 +223,11 @@ func (s *Store) ClaimNextRunExcluding(ctx context.Context, workerID string, excl
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at
+		SELECT r.id, r.project_id, r.parent_run_id, r.depth, r.mode, r.label, r.goal, r.turns_json, r.sandbox_mode, r.agent_cli, r.model, r.status, r.priority, r.claimed_by, r.worktree_path, r.branch_name, r.verify_cmd, r.depends_on_json, r.output, r.last_error, r.cost_usd, r.input_tokens, r.output_tokens, r.duration_ms, r.created_by, r.started_at, r.finished_at, r.created_at, r.updated_at, r.archived_at
 		FROM runs r
 		JOIN projects p ON p.id = r.project_id
 		WHERE r.status = 'pending'
+		  AND (r.archived_at IS NULL OR r.archived_at = '')
 		  AND (
 		    SELECT COUNT(*) FROM runs a
 		    WHERE a.project_id = r.project_id
@@ -416,6 +423,12 @@ func steerRunTx(ctx context.Context, tx *sql.Tx, r Run, actor, message string) (
 	}
 	origStatus := r.Status
 	now := time.Now().UTC()
+	if r.ArchivedAt != nil {
+		if err := unarchiveFamilyTx(ctx, tx, r.ID, formatTime(now)); err != nil {
+			return Run{}, err
+		}
+		r.ArchivedAt = nil
+	}
 	nextTurn := RunTurn{
 		Seq:       len(r.Turns) + 1,
 		Prompt:    message,
@@ -443,6 +456,7 @@ func steerRunTx(ctx context.Context, tx *sql.Tx, r Run, actor, message string) (
 	r.LastError = ""
 	r.FinishedAt = nil
 	r.UpdatedAt = now
+	r.ArchivedAt = nil
 	return r, nil
 }
 

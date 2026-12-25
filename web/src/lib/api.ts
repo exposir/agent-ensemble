@@ -1,5 +1,5 @@
 // [INPUT]: 依赖浏览器 fetch API 与 ../types 全量后端响应契约类型
-// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、uploadAttachment、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）
+// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、archiveRun、uploadAttachment、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）
 // [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误提取与 Slim 概览请求头注入
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
@@ -44,6 +44,16 @@ export const api = {
 
   getRun: (id: string) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}`),
+
+  archiveRun: (id: string, archived = true) =>
+    requestJSON<{ id: string; archived: boolean; affected: number }>(
+      `/api/runs/${encodeURIComponent(id)}/archive`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ archived }),
+      },
+    ),
 
   uploadAttachment: (file: File) => {
     const form = new FormData();

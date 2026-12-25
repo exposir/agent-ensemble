@@ -87,6 +87,7 @@ export interface Run {
   finished_at?: string;
   created_at: string;
   updated_at: string;
+  archived_at?: string;
 }
 
 export type PostKind =
@@ -186,6 +187,7 @@ export interface OverviewStats {
   total_posts: number;
   open_tasks: number;
   enabled_schedules: number;
+  archived_runs?: number;
   total_spend_usd: number;
 }
 
@@ -194,6 +196,7 @@ export interface OverviewData {
   stats: OverviewStats;
   projects: Project[];
   runs: Run[];
+  archived_runs?: Run[];
   approvals: Approval[];
   posts: Post[];
   schedules: Schedule[];

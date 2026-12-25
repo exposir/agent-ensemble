@@ -90,9 +90,11 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
-func (s *Store) HomeDir() string                { return s.homeDir }
-func (s *Store) DBPath() string                 { return filepath.Join(s.homeDir, "ensemble.db") }
-func (s *Store) RunLogPath(runID string) string { return filepath.Join(s.homeDir, "logs", runID+".log") }
+func (s *Store) HomeDir() string { return s.homeDir }
+func (s *Store) DBPath() string  { return filepath.Join(s.homeDir, "ensemble.db") }
+func (s *Store) RunLogPath(runID string) string {
+	return filepath.Join(s.homeDir, "logs", runID+".log")
+}
 
 func NewID(prefix string) string {
 	var b [4]byte
@@ -176,6 +178,7 @@ CREATE TABLE IF NOT EXISTS runs (
 	finished_at TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
+	archived_at TEXT NOT NULL DEFAULT '',
 	FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
@@ -277,6 +280,7 @@ CREATE TABLE IF NOT EXISTS settings (
 		`ALTER TABLE runs ADD COLUMN turns_json TEXT NOT NULL DEFAULT '[]'`,
 		`ALTER TABLE runs ADD COLUMN mode TEXT NOT NULL DEFAULT 'team'`,
 		`ALTER TABLE runs ADD COLUMN auto_steered INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE runs ADD COLUMN archived_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN from_run TEXT NOT NULL DEFAULT 'human'`,
 		`ALTER TABLE posts ADD COLUMN tag TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE posts ADD COLUMN ref TEXT NOT NULL DEFAULT ''`,
@@ -294,6 +298,7 @@ CREATE TABLE IF NOT EXISTS settings (
 		`ALTER TABLE schedules ADD COLUMN daily_budget_usd REAL NOT NULL DEFAULT 0`,
 		`CREATE INDEX IF NOT EXISTS idx_posts_root_run ON posts(root_run_id, seq ASC)`,
 		`CREATE INDEX IF NOT EXISTS idx_team_tasks_root ON team_tasks(root_run_id, status, priority DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_runs_archived_updated ON runs(archived_at, updated_at DESC)`,
 	} {
 		_, _ = s.db.Exec(stmt)
 	}

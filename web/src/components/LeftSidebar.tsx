@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、@dnd-kit/*、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/*
-// [OUTPUT]: 导出 LeftSidebar 左侧工作区与可折叠/可一键隐藏子智能体的团队会话树导航栏组件
-// [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体默认折叠、全局隐藏子智能体、全文过滤与预算计量栏
+// [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与已归档会话折叠区导航栏组件
+// [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤与预算计量栏
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -15,34 +15,25 @@ import {
 import {
   arrayMove,
   SortableContext,
-  useSortable,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { CSS } from "@dnd-kit/utilities";
 import {
+  Archive,
+  ArchiveRestore,
   ChevronDown,
   ChevronRight,
   EyeOff,
   FolderPlus,
   GitBranch,
-  GripVertical,
-  Pin,
-  Radar,
   Search,
   X,
 } from "lucide-react";
 
 import { api } from "../lib/api";
-import {
-  cn,
-  isTerminalStatus,
-  relTime,
-  runRootGoal,
-  WORKSPACE_COLORS,
-} from "../lib/utils";
+import { cn, relTime, runRootGoal, WORKSPACE_COLORS } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
-import type { Project, Run } from "../types";
+import type { Run } from "../types";
 import { DialogFrame } from "./ui/dialogs";
 import {
   Badge,
@@ -52,351 +43,25 @@ import {
   MicroLabel,
   StatusDot,
 } from "./ui/primitives";
+import {
+  SortableWorkspaceItem,
+  formatRunRowTitle,
+} from "./WorkspaceSidebarItem";
 
-interface RunTreeGroup {
-  root: Run;
-  descendants: Run[];
-}
-
-function buildRunTreeGroups(runs: Run[]): RunTreeGroup[] {
-  const byId = new Map<string, Run>();
-  for (const r of runs) byId.set(r.id, r);
-
-  const childrenByParent = new Map<string, Run[]>();
-  const roots: Run[] = [];
-  for (const r of runs) {
-    if (r.parent_run_id && byId.has(r.parent_run_id)) {
-      const arr = childrenByParent.get(r.parent_run_id);
-      if (arr) arr.push(r);
-      else childrenByParent.set(r.parent_run_id, [r]);
-    } else {
-      roots.push(r);
-    }
+function runFamilyContains(
+  runs: Run[],
+  selectedRunId: string | null,
+  rootId: string,
+): boolean {
+  if (!selectedRunId) return false;
+  if (selectedRunId === rootId) return true;
+  const byId = new Map(runs.map((r) => [r.id, r]));
+  let cur = byId.get(selectedRunId);
+  for (let hop = 0; hop < 8 && cur?.parent_run_id; hop += 1) {
+    if (cur.parent_run_id === rootId) return true;
+    cur = byId.get(cur.parent_run_id);
   }
-
-  return roots.map((root) => {
-    const descendants: Run[] = [];
-    const seen = new Set<string>([root.id]);
-    const walk = (parentId: string) => {
-      for (const child of childrenByParent.get(parentId) || []) {
-        if (seen.has(child.id)) continue;
-        seen.add(child.id);
-        descendants.push(child);
-        walk(child.id);
-      }
-    };
-    walk(root.id);
-    return { root, descendants };
-  });
-}
-
-function formatRunRowTitle(r: Run): string {
-  const baseGoal = runRootGoal(r);
-  const turnCnt =
-    Array.isArray(r.turns) && r.turns.length > 1
-      ? ` (${r.turns.length}轮)`
-      : "";
-  return (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
-}
-
-function SortableWorkspaceItem({
-  project,
-  color,
-  runs,
-  autopilotCount,
-  pinned,
-  collapsed,
-  hideSubagents,
-  expandedRunTeams,
-  hasActiveSearch,
-  selectedProjId,
-  selectedRunId,
-  onSelectProject,
-  onToggleCollapse,
-  onTogglePin,
-  onSelectRun,
-  onSetTeamExpanded,
-}: {
-  project: Project;
-  color: string;
-  runs: Run[];
-  autopilotCount: number;
-  pinned: boolean;
-  collapsed: boolean;
-  hideSubagents: boolean;
-  expandedRunTeams: Record<string, boolean>;
-  hasActiveSearch: boolean;
-  selectedProjId: string | null;
-  selectedRunId: string | null;
-  onSelectProject: () => void;
-  onToggleCollapse: () => void;
-  onTogglePin: () => void;
-  onSelectRun: (id: string) => void;
-  onSetTeamExpanded: (rootRunId: string, expanded: boolean) => void;
-}) {
-  const {
-    attributes,
-    listeners,
-    setNodeRef,
-    transform,
-    transition,
-    isDragging,
-  } = useSortable({ id: project.id });
-
-  const style = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-  };
-
-  const groups = useMemo(() => buildRunTreeGroups(runs), [runs]);
-  const hasRuns = groups.length > 0;
-  const isProjSelected = !selectedRunId && selectedProjId === project.id;
-
-  return (
-    <div
-      ref={setNodeRef}
-      style={style}
-      className={cn("mb-0.5", isDragging && "z-30 opacity-75")}
-    >
-      <div
-        className={cn(
-          "group flex h-7 items-center gap-1.5 rounded-[var(--radius-md)] px-1.5 text-[12.5px] font-medium transition-colors",
-          isProjSelected
-            ? "bg-[var(--surface-active)] text-[var(--foreground)]"
-            : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
-        )}
-      >
-        <button
-          type="button"
-          {...attributes}
-          {...listeners}
-          title="拖拽调整工作区顺序"
-          className="grid h-5 w-4 shrink-0 cursor-grab place-items-center text-[var(--subtle-foreground)] opacity-0 transition-opacity group-hover:opacity-100 active:cursor-grabbing"
-        >
-          <GripVertical className="h-3 w-3" />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            if (hasRuns) onToggleCollapse();
-            onSelectProject();
-          }}
-          title={`${project.name} (${project.default_agent || "claude"} · ${project.default_model || "group/deepseek1214"})`}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-        >
-          <span
-            style={{ backgroundColor: color }}
-            className="grid h-4 w-4 shrink-0 place-items-center rounded-[4px] text-[10px] font-bold text-white"
-          >
-            {(project.name || "?")[0].toUpperCase()}
-          </span>
-          <span className="min-w-0 flex-1 truncate">{project.name}</span>
-          {autopilotCount > 0 && (
-            <span
-              data-testid={`workspace-autopilot-${project.id}`}
-              title={`已开启 ${autopilotCount} 条常驻巡航`}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] text-[var(--green)]"
-            >
-              <Radar className="h-2.5 w-2.5" />
-              {autopilotCount}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onTogglePin();
-          }}
-          title={pinned ? "取消置顶" : "置顶工作区"}
-          className={cn(
-            "grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded-[4px] transition-opacity hover:bg-[var(--surface)]",
-            pinned
-              ? "text-[var(--amber)] opacity-100"
-              : "text-[var(--subtle-foreground)] opacity-0 group-hover:opacity-100",
-          )}
-        >
-          <Pin className="h-3 w-3" />
-        </button>
-
-        {hasRuns && (
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center text-[var(--subtle-foreground)]"
-          >
-            {collapsed ? (
-              <ChevronRight className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronDown className="h-3.5 w-3.5" />
-            )}
-          </button>
-        )}
-      </div>
-
-      <AnimatePresence initial={false}>
-        {hasRuns && !collapsed && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: "auto", opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.14 }}
-            className="mt-0.5 space-y-0.5 overflow-hidden pl-4"
-          >
-            {groups.map(({ root, descendants }) => {
-              const childCount = descendants.length;
-              const childSelected = descendants.some(
-                (c) => c.id === selectedRunId,
-              );
-              const teamLive =
-                !isTerminalStatus(root.status) ||
-                descendants.some((c) => !isTerminalStatus(c.status));
-              const explicit = expandedRunTeams[root.id];
-              const autoExpand =
-                hasActiveSearch ||
-                teamLive ||
-                selectedRunId === root.id ||
-                childSelected;
-              const isExpanded =
-                !hideSubagents &&
-                childCount > 0 &&
-                (explicit !== undefined ? explicit : autoExpand);
-              const rootActive =
-                selectedRunId === root.id ||
-                ((hideSubagents || !isExpanded) && childSelected);
-              const rootTitle = formatRunRowTitle(root);
-
-              return (
-                <div key={root.id} className="space-y-0.5">
-                  <div
-                    className={cn(
-                      "group/run flex h-7 w-full items-center gap-1 rounded-[var(--radius-md)] px-1.5 text-[12px] transition-colors",
-                      rootActive
-                        ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
-                        : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onSelectRun(root.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-                    >
-                      <StatusDot status={root.status} />
-                      {root.mode === "swarm" && (
-                        <span
-                          data-testid="swarm-badge"
-                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
-                        >
-                          蜂群
-                        </span>
-                      )}
-                      {root.created_by?.startsWith("schedule:") && (
-                        <span
-                          data-testid="autopilot-session-badge"
-                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
-                        >
-                          巡航
-                        </span>
-                      )}
-                      <span className="min-w-0 flex-1 truncate">
-                        {rootTitle}
-                      </span>
-                    </button>
-
-                    {childCount > 0 &&
-                      (hideSubagents ? (
-                        <span
-                          title={`已隐藏 ${childCount} 个子智能体`}
-                          className="inline-flex h-4.5 shrink-0 items-center rounded bg-[var(--surface-elevated)] px-1 font-mono text-[9.5px] text-[var(--subtle-foreground)] tabular"
-                        >
-                          +{childCount}
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          data-testid={`toggle-team-${root.id}`}
-                          aria-label={
-                            isExpanded ? "折叠子智能体" : "展开子智能体"
-                          }
-                          title={
-                            isExpanded
-                              ? `折叠 ${childCount} 个子智能体`
-                              : `展开 ${childCount} 个子智能体`
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSetTeamExpanded(root.id, !isExpanded);
-                          }}
-                          className={cn(
-                            "inline-flex h-4.5 shrink-0 cursor-pointer items-center gap-0.5 rounded px-1 font-mono text-[9.5px] tabular transition-colors",
-                            isExpanded
-                              ? "bg-[var(--surface-elevated)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-                              : "bg-[var(--surface)] text-[var(--subtle-foreground)] hover:bg-[var(--surface-elevated)] hover:text-[var(--foreground)]",
-                          )}
-                        >
-                          {isExpanded ? (
-                            <ChevronDown className="h-2.5 w-2.5" />
-                          ) : (
-                            <ChevronRight className="h-2.5 w-2.5" />
-                          )}
-                          <span>{childCount}</span>
-                        </button>
-                      ))}
-
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
-                      {relTime(root.updated_at || root.created_at)}
-                    </span>
-                  </div>
-
-                  <AnimatePresence initial={false}>
-                    {isExpanded && (
-                      <motion.div
-                        initial={{ height: 0, opacity: 0 }}
-                        animate={{ height: "auto", opacity: 1 }}
-                        exit={{ height: 0, opacity: 0 }}
-                        transition={{ duration: 0.13 }}
-                        className="ml-2.5 space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-1.5"
-                      >
-                        {descendants.map((c) => {
-                          const active = selectedRunId === c.id;
-                          return (
-                            <button
-                              key={c.id}
-                              type="button"
-                              onClick={() => onSelectRun(c.id)}
-                              style={{
-                                paddingLeft: `${8 + Math.max(0, c.depth - 1) * 10}px`,
-                              }}
-                              className={cn(
-                                "flex h-6.5 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] pr-1.5 text-left text-[11.5px] transition-all active:scale-[0.985]",
-                                active
-                                  ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
-                                  : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
-                              )}
-                            >
-                              <StatusDot status={c.status} />
-                              <span className="min-w-0 flex-1 truncate">
-                                {formatRunRowTitle(c)}
-                              </span>
-                              <span className="shrink-0 font-mono text-[10px] text-[var(--subtle-foreground)] tabular">
-                                {relTime(c.updated_at || c.created_at)}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-                </div>
-              );
-            })}
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
-  );
+  return false;
 }
 
 export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
@@ -404,6 +69,8 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("");
   const [adding, setAdding] = useState(false);
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [busyRunId, setBusyRunId] = useState<string | null>(null);
 
   const overview = useEnsembleStore((s) => s.overview);
   const searchQuery = useEnsembleStore((s) => s.searchQuery);
@@ -412,6 +79,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectProject = useEnsembleStore((s) => s.selectProject);
   const selectRun = useEnsembleStore((s) => s.selectRun);
+  const setViewMode = useEnsembleStore((s) => s.setViewMode);
   const setRightTab = useEnsembleStore((s) => s.setRightTab);
   const pinnedIds = useEnsembleStore((s) => s.pinnedProjectIds);
   const projectOrder = useEnsembleStore((s) => s.projectOrder);
@@ -434,16 +102,34 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     [overview.approvals],
   );
 
-  const hasAnySubagents = useMemo(
-    () => (overview.runs || []).some((r) => Boolean(r.parent_run_id)),
+  const activeRuns = useMemo(
+    () => (overview.runs || []).filter((r) => !r.archived_at),
     [overview.runs],
+  );
+
+  const archivedRuns = useMemo(
+    () =>
+      (overview.archived_runs || []).filter(
+        (r) => r.depth === 0 && !r.parent_run_id,
+      ),
+    [overview.archived_runs],
+  );
+
+  const archivedCount = Math.max(
+    overview.stats?.archived_runs || 0,
+    archivedRuns.length,
+  );
+
+  const hasAnySubagents = useMemo(
+    () => activeRuns.some((r) => Boolean(r.parent_run_id)),
+    [activeRuns],
   );
 
   const q = searchQuery.trim().toLowerCase();
 
   const sortedProjects = useMemo(() => {
     const projs = [...(overview.projects || [])];
-    const runs = overview.runs || [];
+    const runs = activeRuns;
     const orderMap = new Map(projectOrder.map((id, idx) => [id, idx]));
 
     projs.sort((a, b) => {
@@ -463,10 +149,10 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
       return a.name.localeCompare(b.name);
     });
     return projs;
-  }, [overview.projects, overview.runs, pinnedIds, projectOrder]);
+  }, [overview.projects, activeRuns, pinnedIds, projectOrder]);
 
   const visibleEntries = useMemo(() => {
-    const allRuns = overview.runs || [];
+    const allRuns = activeRuns;
     const runById = new Map<string, Run>();
     for (const r of allRuns) runById.set(r.id, r);
 
@@ -501,7 +187,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
-  }, [overview.runs, q, sortedProjects]);
+  }, [activeRuns, q, sortedProjects]);
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
@@ -538,6 +224,53 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     } finally {
       setAdding(false);
     }
+  };
+
+  const handleArchiveRun = async (root: Run) => {
+    if (busyRunId) return;
+    setBusyRunId(root.id);
+    try {
+      await api.archiveRun(root.id, true);
+      pushToast(
+        `已归档会话「${root.label || runRootGoal(root).slice(0, 24)}」`,
+        "green",
+      );
+      if (runFamilyContains(activeRuns, selectedRunId, root.id)) {
+        const next = activeRuns.find(
+          (r) => !r.parent_run_id && r.id !== root.id,
+        );
+        if (next) selectRun(next.id);
+        else selectRun(null);
+      }
+      await onRefresh();
+    } catch (err) {
+      pushToast(`归档失败: ${(err as Error).message}`, "red");
+    } finally {
+      setBusyRunId(null);
+    }
+  };
+
+  const handleRestoreRun = async (root: Run, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (busyRunId) return;
+    setBusyRunId(root.id);
+    try {
+      await api.archiveRun(root.id, false);
+      pushToast(
+        `已恢复会话「${root.label || runRootGoal(root).slice(0, 24)}」`,
+        "green",
+      );
+      await onRefresh();
+    } catch (err) {
+      pushToast(`恢复失败: ${(err as Error).message}`, "red");
+    } finally {
+      setBusyRunId(null);
+    }
+  };
+
+  const openArchivedRun = (root: Run) => {
+    selectRun(root.id);
+    setViewMode("workspace");
   };
 
   const maxTotal = (overview.projects || []).reduce(
@@ -665,16 +398,109 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
                 hasActiveSearch={Boolean(q)}
                 selectedProjId={selectedProjId}
                 selectedRunId={selectedRunId}
+                archivingId={busyRunId}
                 onSelectProject={() => selectProject(project.id)}
                 onToggleCollapse={() => toggleCollapse(project.id)}
                 onTogglePin={() => togglePin(project.id)}
                 onSelectRun={(id) => selectRun(id)}
                 onSetTeamExpanded={setRunTeamExpanded}
+                onArchiveRun={(root) => void handleArchiveRun(root)}
               />
             ))}
           </SortableContext>
         </DndContext>
       </div>
+
+      {archivedCount > 0 && (
+        <div
+          data-testid="archived-runs-section"
+          className="shrink-0 border-t border-[var(--border)] bg-[var(--surface)] px-2 py-1.5"
+        >
+          <button
+            type="button"
+            data-testid="archived-runs-toggle"
+            onClick={() => setArchivedOpen((v) => !v)}
+            className="flex h-6 w-full cursor-pointer items-center justify-between rounded-[var(--radius-md)] px-1.5 text-[11px] font-medium text-[var(--subtle-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Archive className="h-3 w-3" />
+              已归档 ({archivedCount})
+            </span>
+            {archivedOpen ? (
+              <ChevronDown className="h-3 w-3" />
+            ) : (
+              <ChevronRight className="h-3 w-3" />
+            )}
+          </button>
+          <AnimatePresence initial={false}>
+            {archivedOpen && (
+              <motion.div
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.13 }}
+                className="overflow-hidden"
+              >
+                <div
+                  data-testid="archived-runs-list"
+                  className="mt-1 max-h-[168px] space-y-0.5 overflow-y-auto"
+                >
+                  {archivedRuns.length === 0 ? (
+                    <p className="px-2 py-1 text-[10.5px] text-[var(--subtle-foreground)]">
+                      正在加载已归档会话…
+                    </p>
+                  ) : (
+                    archivedRuns.map((root) => {
+                      const active = selectedRunId === root.id;
+                      return (
+                        <div
+                          key={root.id}
+                          data-testid={`archived-run-${root.id}`}
+                          className={cn(
+                            "flex h-7 items-center gap-1 rounded-[var(--radius-md)] pr-1 pl-1.5 text-[11.5px] transition-colors",
+                            active
+                              ? "bg-[var(--surface-active)] text-[var(--foreground)]"
+                              : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)]",
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => openArchivedRun(root)}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                          >
+                            <StatusDot status={root.status} />
+                            <span className="min-w-0 flex-1 truncate">
+                              {formatRunRowTitle(root)}
+                            </span>
+                          </button>
+                          <span className="shrink-0 font-mono text-[10px] text-[var(--subtle-foreground)] tabular">
+                            {relTime(
+                              root.archived_at ||
+                                root.updated_at ||
+                                root.created_at,
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            title="恢复会话"
+                            aria-label={`恢复会话 ${root.id}`}
+                            data-testid={`restore-run-${root.id}`}
+                            disabled={busyRunId === root.id}
+                            onClick={(e) => void handleRestoreRun(root, e)}
+                            className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded text-[var(--subtle-foreground)] transition-colors hover:bg-[var(--surface-elevated)] hover:text-[var(--green)] disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <ArchiveRestore className="h-3 w-3" />
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      )}
 
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-t border-[var(--border)] px-3 text-[11.5px] text-[var(--subtle-foreground)]">
         <span className="truncate">

@@ -2045,4 +2045,169 @@ describe("Agent Ensemble Nova UI", () => {
       });
     });
   });
+
+  it("soft-archives terminal root sessions with hover button, archived fold restore, and active guard", async () => {
+    useToastStore.setState({ toasts: [] });
+    const now = new Date().toISOString();
+    const archivedRoot = {
+      id: "run_arch1",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "team",
+      label: "archived-old-session",
+      goal: "Archived old mission",
+      status: "done",
+      priority: 50,
+      cost_usd: 0.1,
+      input_tokens: 100,
+      output_tokens: 20,
+      duration_ms: 1000,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      archived_at: now,
+      output: "Archived final output",
+    };
+    const base = makeOverviewFixture();
+    let overviewState: Record<string, unknown> = {
+      ...base,
+      stats: { ...base.stats, archived_runs: 1 },
+      archived_runs: [archivedRoot],
+    };
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("/api/overview")) {
+          return { ok: true, json: async () => overviewState };
+        }
+        if (url === "/api/runs/run_root1/archive" && init?.method === "POST") {
+          const runs = (overviewState.runs as Record<string, unknown>[]).filter(
+            (r) => r.id !== "run_root1" && r.id !== "run_child1",
+          );
+          const rootRun = (overviewState.runs as Record<string, unknown>[]).find(
+            (r) => r.id === "run_root1",
+          )!;
+          const archived = {
+            ...rootRun,
+            archived_at: now,
+          };
+          overviewState = {
+            ...overviewState,
+            runs,
+            archived_runs: [archived, ...(overviewState.archived_runs as unknown[])],
+            stats: {
+              ...(overviewState.stats as Record<string, unknown>),
+              archived_runs: 2,
+            },
+          };
+          return {
+            ok: true,
+            json: async () => ({
+              id: "run_root1",
+              archived: true,
+              affected: 2,
+            }),
+          };
+        }
+        if (url === "/api/runs/run_arch1/archive" && init?.method === "POST") {
+          const body = JSON.parse(String(init.body)) as { archived?: boolean };
+          if (body.archived === false) {
+            overviewState = {
+              ...overviewState,
+              runs: [
+                {
+                  ...archivedRoot,
+                  archived_at: undefined,
+                },
+                ...(overviewState.runs as Record<string, unknown>[]),
+              ],
+              archived_runs: (
+                overviewState.archived_runs as Record<string, unknown>[]
+              ).filter((r) => r.id !== "run_arch1"),
+              stats: {
+                ...(overviewState.stats as Record<string, unknown>),
+                archived_runs: 1,
+              },
+            };
+          }
+          return {
+            ok: true,
+            json: async () => ({
+              id: "run_arch1",
+              archived: body.archived !== false,
+              affected: 1,
+            }),
+          };
+        }
+        if (url === "/api/runs/run_arch1" && (!init || !init.method)) {
+          return { ok: true, json: async () => archivedRoot };
+        }
+        return { ok: true, json: async () => ({}) };
+      },
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    // Active pending session never shows the hover archive button.
+    expect(screen.queryByTestId("archive-run-run_pend1")).not.toBeInTheDocument();
+    const archiveBtn = await screen.findByTestId("archive-run-run_root1");
+    expect(archiveBtn).toHaveAttribute("title", "归档会话");
+    expect(
+      screen.getByTestId("archived-runs-toggle"),
+    ).toHaveTextContent("已归档 (1)");
+
+    fireEvent.click(archiveBtn);
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) =>
+          String(u) === "/api/runs/run_root1/archive" &&
+          (init as RequestInit)?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String((postCall![1] as RequestInit).body))).toMatchObject({
+        archived: true,
+      });
+    });
+    expect(await screen.findByText(/已归档会话/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("archived-runs-toggle")).toHaveTextContent(
+        "已归档 (2)",
+      );
+    });
+    // Archiving the currently selected session auto-switches to the next active root.
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_pend1");
+
+    fireEvent.click(screen.getByTestId("archived-runs-toggle"));
+    const archivedRow = await screen.findByTestId("archived-run-run_arch1");
+    const openArchivedBtn = within(archivedRow).getAllByRole("button")[0];
+    fireEvent.click(openArchivedBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_arch1");
+    await waitFor(() => {
+      const detailCall = fetchMock.mock.calls.find(
+        ([u]) => String(u) === "/api/runs/run_arch1",
+      );
+      expect(detailCall).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByTestId("restore-run-run_arch1"));
+    await waitFor(() => {
+      const restoreCall = fetchMock.mock.calls.find(
+        ([u, init]) =>
+          String(u) === "/api/runs/run_arch1/archive" &&
+          (init as RequestInit)?.method === "POST" &&
+          JSON.parse(String((init as RequestInit).body)).archived === false,
+      );
+      expect(restoreCall).toBeTruthy();
+    });
+    expect(await screen.findByText(/已恢复会话/)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId("archived-runs-toggle")).toHaveTextContent(
+        "已归档 (1)",
+      );
+      expect(screen.queryByTestId("archived-run-run_arch1")).not.toBeInTheDocument();
+    });
+  });
 });

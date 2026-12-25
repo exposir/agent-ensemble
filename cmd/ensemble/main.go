@@ -82,6 +82,10 @@ func runMain(args []string) {
 		cmdWait(ctx, st, rest)
 	case "runs", "run":
 		cmdRuns(ctx, st, rest)
+	case "archive":
+		cmdArchive(ctx, st, rest)
+	case "unarchive":
+		cmdArchive(ctx, st, append([]string{"--unarchive"}, rest...))
 	case "ps":
 		cmdPS(ctx, st, rest)
 	case "show":
@@ -144,8 +148,9 @@ Workspace & Host:
   daemon [--addr 127.0.0.1:7337] [flags]      Start thin host loop + embedded Web UI
   service <install|uninstall|status|plist>    Manage macOS launchd background daemon
   status [--json]                             Show global overview
-  ps [--all] [--project P] [--json]           Grouped live session tree (active teams, tasks, spend, errors)
+  ps [--all] [--archived] [--project P] [--json] Grouped session tree (active teams; --archived shows archived pool)
   show [run_id] [--turns] [--json]            Print latest converged conclusion of a session (defaults to most recent)
+  archive <run_id> [--unarchive]              Soft-archive or restore a terminal root session (alias: unarchive <run_id>)
 
 Live Runtime Levers (usable by both humans and live agents in shell):
   chief|ask [--project P] "<message>"         Route message to the workspace's single standing Chief Coordinator (auto-creates/wakes/queues)

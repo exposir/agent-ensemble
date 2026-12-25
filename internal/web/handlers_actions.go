@@ -1,12 +1,14 @@
 // [INPUT]: 依赖同包 Server、internal/store、internal/daemon、internal/runner、internal/sandbox 与标准库 net/http
-// [OUTPUT]: 提供工作区常驻总管派发（POST /api/projects/{id}/chief）、会话动作（详情、live、diff、priority、close、retry-failed、steer、cancel、land、clean）及任务池、黑板、审批、STATE.md、定时调度路由
+// [OUTPUT]: 提供工作区常驻总管派发（POST /api/projects/{id}/chief）、会话动作（详情、live、diff、priority、archive、close、retry-failed、steer、cancel、land、clean）及任务池、黑板、审批、STATE.md、定时调度路由
 // [POS]: internal/web 的实体操作与变更路由层，写操作完成后推送结构化 SSE 增量帧并唤醒守护进程
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -148,6 +150,56 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch action {
+	case "archive":
+		var req struct {
+			Archived *bool `json:"archived"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		archived := true
+		if req.Archived != nil {
+			archived = *req.Archived
+		}
+		affected, err := s.store.ArchiveRunFamily(ctx, id, archived)
+		if err != nil {
+			code := http.StatusBadRequest
+			switch {
+			case errors.Is(err, store.ErrNotFound):
+				code = http.StatusNotFound
+			case errors.Is(err, store.ErrRunFamilyActive):
+				code = http.StatusConflict
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		family, _ := s.store.ListTeamPeers(ctx, id)
+		if len(family) == 0 {
+			if root, rerr := s.store.GetRun(ctx, id); rerr == nil {
+				family = []store.Run{root}
+			}
+		}
+		verb := "Archived"
+		if !archived {
+			verb = "Restored"
+		}
+		for i := range family {
+			slim := store.CompactRunForOverview(family[i])
+			s.publishEvent(daemon.Event{
+				Type:      "run.updated",
+				ProjectID: family[i].ProjectID,
+				RefID:     family[i].ID,
+				Message:   fmt.Sprintf("%s session %s (%d runs)", verb, id, affected),
+				Run:       &slim,
+			})
+		}
+		s.notifyDaemon()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":       id,
+			"archived": archived,
+			"affected": affected,
+		})
 	case "priority":
 		var req struct {
 			Priority int `json:"priority"`

@@ -65,7 +65,9 @@ export function TopBar({
   const selectRun = useEnsembleStore((s) => s.selectRun);
   const pushToast = useToastStore((s) => s.pushToast);
 
-  const curRun = overview.runs.find((r) => r.id === selectedRunId);
+  const curRun =
+    overview.runs.find((r) => r.id === selectedRunId) ||
+    (overview.archived_runs || []).find((r) => r.id === selectedRunId);
   const curProj = overview.projects.find(
     (p) => p.id === (curRun ? curRun.project_id : selectedProjId),
   );

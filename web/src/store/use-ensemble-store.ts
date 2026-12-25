@@ -68,10 +68,12 @@ const emptyOverview: OverviewData = {
     total_posts: 0,
     open_tasks: 0,
     enabled_schedules: 0,
+    archived_runs: 0,
     total_spend_usd: 0,
   },
   projects: [],
   runs: [],
+  archived_runs: [],
   approvals: [],
   posts: [],
   schedules: [],
@@ -200,11 +202,19 @@ export const useEnsembleStore = create<EnsembleState>()(
         const cur = get();
         const runs = Array.isArray(data?.runs) ? data.runs : [];
         const projs = Array.isArray(data?.projects) ? data.projects : [];
+        const archivedRuns = Array.isArray(data?.archived_runs)
+          ? data.archived_runs
+          : [];
+        const baseStats = data?.stats || emptyOverview.stats;
         const normalized: OverviewData = {
           approval_mode: data?.approval_mode === "manual" ? "manual" : "auto",
-          stats: data?.stats || emptyOverview.stats,
+          stats: {
+            ...baseStats,
+            archived_runs: baseStats.archived_runs ?? archivedRuns.length,
+          },
           projects: projs,
           runs,
+          archived_runs: archivedRuns,
           approvals: Array.isArray(data?.approvals) ? data.approvals : [],
           posts: Array.isArray(data?.posts) ? data.posts : [],
           schedules: Array.isArray(data?.schedules) ? data.schedules : [],
@@ -215,7 +225,11 @@ export const useEnsembleStore = create<EnsembleState>()(
         let nextProjId = cur.selectedProjId;
         let nextComposer = cur.composerMode;
 
-        if (nextRunId && !runs.some((r) => r.id === nextRunId)) {
+        if (
+          nextRunId &&
+          !runs.some((r) => r.id === nextRunId) &&
+          !archivedRuns.some((r) => r.id === nextRunId)
+        ) {
           nextRunId = null;
         }
         if (!nextProjId || !projs.some((p) => p.id === nextProjId)) {
@@ -270,6 +284,66 @@ export const useEnsembleStore = create<EnsembleState>()(
 
         if (ev.run) {
           const incoming = ev.run;
+          const prevArchived = Array.isArray(cur.overview.archived_runs)
+            ? cur.overview.archived_runs
+            : [];
+          if (incoming.archived_at) {
+            const removeIds = new Set<string>([incoming.id]);
+            let grew = true;
+            while (grew) {
+              grew = false;
+              for (const r of cur.overview.runs) {
+                if (
+                  r.parent_run_id &&
+                  removeIds.has(r.parent_run_id) &&
+                  !removeIds.has(r.id)
+                ) {
+                  removeIds.add(r.id);
+                  grew = true;
+                }
+              }
+            }
+            const nextRuns = cur.overview.runs.filter(
+              (r) => !removeIds.has(r.id),
+            );
+            let nextArchived = prevArchived;
+            if (!incoming.parent_run_id && incoming.depth === 0) {
+              const idxA = prevArchived.findIndex((r) => r.id === incoming.id);
+              nextArchived =
+                idxA >= 0
+                  ? prevArchived.map((r, i) => (i === idxA ? incoming : r))
+                  : [incoming, ...prevArchived];
+            }
+            const nextFull = { ...cur.fullRunsById };
+            delete nextFull[incoming.id];
+            const nextHeadlines = { ...cur.liveHeadlines };
+            delete nextHeadlines[incoming.id];
+            const nextStats = recomputeRunStats(
+              cur.overview.stats,
+              nextRuns,
+            );
+            nextStats.archived_runs = Math.max(
+              0,
+              (cur.overview.stats.archived_runs ?? prevArchived.length) +
+                (nextArchived.length > prevArchived.length ? 1 : 0),
+            );
+            set({
+              overview: {
+                ...cur.overview,
+                runs: nextRuns,
+                archived_runs: nextArchived,
+                stats: nextStats,
+              },
+              fullRunsById: nextFull,
+              liveHeadlines: nextHeadlines,
+            });
+            return true;
+          }
+
+          const wasArchived = prevArchived.some((r) => r.id === incoming.id);
+          const nextArchived = wasArchived
+            ? prevArchived.filter((r) => r.id !== incoming.id)
+            : prevArchived;
           const idx = cur.overview.runs.findIndex((r) => r.id === incoming.id);
           const nextRuns =
             idx >= 0
@@ -291,11 +365,19 @@ export const useEnsembleStore = create<EnsembleState>()(
           ) {
             delete nextHeadlines[incoming.id];
           }
+          const nextStats = recomputeRunStats(cur.overview.stats, nextRuns);
+          if (wasArchived) {
+            nextStats.archived_runs = Math.max(
+              0,
+              (cur.overview.stats.archived_runs ?? prevArchived.length) - 1,
+            );
+          }
           set({
             overview: {
               ...cur.overview,
               runs: nextRuns,
-              stats: recomputeRunStats(cur.overview.stats, nextRuns),
+              archived_runs: nextArchived,
+              stats: nextStats,
             },
             fullRunsById: nextFull,
             liveHeadlines: nextHeadlines,
@@ -424,7 +506,10 @@ export const useEnsembleStore = create<EnsembleState>()(
           return;
         }
         const curView = get().viewMode;
-        const run = get().overview.runs.find((r) => r.id === runId);
+        const cur = get();
+        const run =
+          cur.overview.runs.find((r) => r.id === runId) ||
+          (cur.overview.archived_runs || []).find((r) => r.id === runId);
         // Channel isolation: selecting any run (root OR child teammate) anchors the composer on
         // THAT session's Root Lead so inspecting a sub-worker never accidentally messages it unless
         // the user explicitly clicks "插话干预此成员".

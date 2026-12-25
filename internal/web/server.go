@@ -191,6 +191,14 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if approvals == nil {
 		approvals = []store.Approval{}
 	}
+	archivedRuns, _ := s.store.ListArchivedRuns(ctx, "", 60)
+	if archivedRuns == nil {
+		archivedRuns = []store.Run{}
+	} else {
+		for i := range archivedRuns {
+			archivedRuns[i] = store.CompactRunForOverview(archivedRuns[i])
+		}
+	}
 	posts, _ := s.store.ListPosts(ctx, "", "", "", "", 0, 160)
 	if posts == nil {
 		posts = []store.Post{}
@@ -237,6 +245,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"stats":          stats,
 		"projects":       projects,
 		"runs":           runs,
+		"archived_runs":  archivedRuns,
 		"approvals":      approvals,
 		"posts":          posts,
 		"schedules":      schedules,

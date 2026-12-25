@@ -56,6 +56,12 @@ func steerOrQueueTx(ctx context.Context, tx *sql.Tx, r Run, actor, message strin
 			return Run{}, false, err
 		}
 		// Re-open root anchor & done workers to idle so Pass 1 / Pass 2 wakes the peer swarm cleanly.
+		if r.ArchivedAt != nil {
+			if err := unarchiveFamilyTx(ctx, tx, r.ID, nowStr); err != nil {
+				return Run{}, false, err
+			}
+			r.ArchivedAt = nil
+		}
 		_, _ = tx.ExecContext(ctx, `
 			UPDATE runs SET status='idle', finished_at='', updated_at=?
 			WHERE id=? AND status IN ('done','failed','cancelled')`, nowStr, r.ID)

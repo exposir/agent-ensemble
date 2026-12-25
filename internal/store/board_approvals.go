@@ -509,7 +509,8 @@ func (s *Store) Stats(ctx context.Context) (OverviewStats, error) {
 			(SELECT COUNT(*) FROM approvals WHERE status='pending'),
 			(SELECT COUNT(*) FROM posts),
 			(SELECT COUNT(*) FROM team_tasks WHERE status IN ('open','in_progress')),
-			(SELECT COUNT(*) FROM schedules WHERE enabled=1)
+			(SELECT COUNT(*) FROM schedules WHERE enabled=1),
+			(SELECT COUNT(*) FROM runs WHERE depth=0 AND archived_at IS NOT NULL AND archived_at <> '')
 		FROM runs`,
 	).Scan(
 		&st.Projects,
@@ -524,6 +525,7 @@ func (s *Store) Stats(ctx context.Context) (OverviewStats, error) {
 		&st.TotalPosts,
 		&st.OpenTasks,
 		&st.EnabledSchedules,
+		&st.ArchivedRuns,
 	)
 	return st, err
 }

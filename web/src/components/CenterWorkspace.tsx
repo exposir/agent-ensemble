@@ -50,8 +50,11 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const stickBottomRef = useRef(true);
 
   const slimRun = useMemo(
-    () => overview.runs.find((r) => r.id === selectedRunId) || null,
-    [overview.runs, selectedRunId],
+    () =>
+      overview.runs.find((r) => r.id === selectedRunId) ||
+      (overview.archived_runs || []).find((r) => r.id === selectedRunId) ||
+      null,
+    [overview.runs, overview.archived_runs, selectedRunId],
   );
 
   const hydratedStampRef = useRef<Record<string, string>>({});
@@ -75,7 +78,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
         (t) =>
           (t.output || "").endsWith("...") || (t.prompt || "").endsWith("..."),
       );
-    if (!looksCompacted) return;
+    if (!looksCompacted && !slimRun.archived_at) return;
     hydratedStampRef.current[slimRun.id] = stamp;
     let cancelled = false;
     api
@@ -100,6 +103,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
       goal: full.goal || slimRun.goal,
       output: full.output || slimRun.output,
       last_error: full.last_error || slimRun.last_error,
+      archived_at: full.archived_at || slimRun.archived_at,
       turns:
         full.turns && full.turns.length >= (slimRun.turns?.length || 0)
           ? full.turns

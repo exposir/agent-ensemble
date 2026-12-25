@@ -139,6 +139,7 @@ type Run struct {
 	FinishedAt   *time.Time  `json:"finished_at,omitempty"`
 	CreatedAt    time.Time   `json:"created_at"`
 	UpdatedAt    time.Time   `json:"updated_at"`
+	ArchivedAt   *time.Time  `json:"archived_at,omitempty"`
 }
 
 // Post is a unified entry on the shared blackboard and peer-to-peer team mailbox.
@@ -256,5 +257,6 @@ type OverviewStats struct {
 	TotalPosts       int     `json:"total_posts"`
 	OpenTasks        int     `json:"open_tasks"`
 	EnabledSchedules int     `json:"enabled_schedules"`
+	ArchivedRuns     int     `json:"archived_runs"`
 	TotalSpendUSD    float64 `json:"total_spend_usd"`
 }

@@ -8,7 +8,8 @@ members:
   CommandPalette.tsx: 全局 ⌘K 命令面板浮层，支持工作区、会话、视图模式与系统动作秒级跳转
   ComposerBar.tsx: 底部会话组长对话、新建独立会话、子成员定向插话与多模态附件上传输入栏（含模型/沙盒选择、验收配置、粘贴拖拽与 IME 守卫）
   KanbanBoardView.tsx: 按运行状态分列并支持 @dnd-kit 拖拽流转的状态看板视图
-  LeftSidebar.tsx: 左侧工作区列表（置顶与拖拽排序）、可折叠/可一键隐藏子智能体的团队会话树与预算计量栏
+  LeftSidebar.tsx: 左侧工作区列表（置顶与拖拽排序）、可折叠/可一键隐藏子智能体的团队会话树、已归档折叠区与预算计量栏
+  WorkspaceSidebarItem.tsx: 工作区可拖拽会话树项渲染单元，支持子智能体折叠与终态根会话悬停软归档
   LiveStreamCard.tsx: 活跃会话实时工具流与标准输出折叠观察卡片
   RightInspector.tsx: 右侧多页签检视栏（团队成员拓扑树、审批审计、共享黑板与 STATE.md 在线编辑器）
   ShortcutsDialog.tsx: 全局键盘快捷键速查模态弹窗

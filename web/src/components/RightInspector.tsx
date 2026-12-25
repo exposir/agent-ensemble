@@ -69,8 +69,11 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const [savingState, setSavingState] = useState(false);
 
   const curRun = useMemo(
-    () => overview.runs.find((r) => r.id === selectedRunId) || null,
-    [overview.runs, selectedRunId],
+    () =>
+      overview.runs.find((r) => r.id === selectedRunId) ||
+      (overview.archived_runs || []).find((r) => r.id === selectedRunId) ||
+      null,
+    [overview.runs, overview.archived_runs, selectedRunId],
   );
 
   const curProj = useMemo(
