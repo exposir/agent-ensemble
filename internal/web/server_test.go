@@ -489,3 +489,261 @@ func TestP2P3WebUTF8OverviewTruncationSchedulesCloseAndErrorBoundaries(t *testin
 	checkCode(http.MethodPost, "/api/schedules/sch_missing/run", "", http.StatusNotFound)
 	checkCode(http.MethodGet, "/nonexistent-static-route", "", http.StatusNotFound)
 }
+
+func TestWebAPIRetryFailedSSEDeltaEmptyBodyAndErrorMatrix(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{}, log.New(io.Discard, "", 0))
+	srv := NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "webretry",
+		Path:        t.TempDir(),
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "lead", Goal: "team", Status: store.RunDone})
+	donePeer, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Label: "ok", Goal: "ok", Status: store.RunDone})
+	cancPeer, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Label: "canc", Goal: "canc", Status: store.RunCancelled})
+	failPeer, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Label: "fail", Goal: "fail", Status: store.RunFailed, LastError: "crash"})
+
+	// Subscribe to live /api/events SSE stream before calling POST /api/runs/<child_id>/retry-failed with empty body.
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 4*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/events", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	sseDone := make(chan string, 1)
+	go func() {
+		var acc strings.Builder
+		buf := make([]byte, 1024)
+		for {
+			n, rerr := sseResp.Body.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				s := acc.String()
+				if strings.Contains(s, "Retried failed shard "+failPeer.ID) {
+					sseDone <- s
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(35 * time.Millisecond)
+
+	// Empty-body POST on child ID must succeed (ContentLength == 0 -> uses DefaultRetryFailedPrompt).
+	res, err := http.Post(ts.URL+"/api/runs/"+failPeer.ID+"/retry-failed", "application/json", nil)
+	if err != nil || res.StatusCode != http.StatusOK {
+		t.Fatalf("empty-body POST /retry-failed failed: resp=%v err=%v", res, err)
+	}
+	var out struct {
+		Retried int         `json:"retried"`
+		Runs    []store.Run `json:"runs"`
+	}
+	_ = json.NewDecoder(res.Body).Decode(&out)
+	res.Body.Close()
+	if out.Retried != 1 || len(out.Runs) != 1 || out.Runs[0].ID != failPeer.ID {
+		t.Fatalf("expected 1 retried shard (%s), got %+v", failPeer.ID, out)
+	}
+
+	select {
+	case ssePayload := <-sseDone:
+		if !strings.Contains(ssePayload, "event: run.updated") {
+			t.Fatalf("expected run.updated SSE delta frame, got %q", ssePayload)
+		}
+	case <-sseCtx.Done():
+		t.Fatal("timed out waiting for retry-failed SSE run.updated event")
+	}
+
+	// Verify DB invariants: root -> idle, donePeer -> done, cancPeer -> cancelled, failPeer -> pending Turn #2.
+	rRoot, _ := st.GetRun(ctx, root.ID)
+	rDone, _ := st.GetRun(ctx, donePeer.ID)
+	rCanc, _ := st.GetRun(ctx, cancPeer.ID)
+	rFail, _ := st.GetRun(ctx, failPeer.ID)
+	if rRoot.Status != store.RunIdle || rDone.Status != store.RunDone || rCanc.Status != store.RunCancelled || rFail.Status != store.RunPending || len(rFail.Turns) != 2 {
+		t.Fatalf("unexpected statuses after HTTP retry-failed: root=%s done=%s canc=%s fail=%s(%d)",
+			rRoot.Status, rDone.Status, rCanc.Status, rFail.Status, len(rFail.Turns))
+	}
+
+	// Calling retry-failed again when zero failed runs remain MUST return 400 Bad Request (and keep cancPeer cancelled).
+	dupRes, err := http.Post(ts.URL+"/api/runs/"+root.ID+"/retry-failed", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil || dupRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 when no failed shards remain, got resp=%v err=%v", dupRes, err)
+	}
+	dupRes.Body.Close()
+
+	// Calling retry-failed on nonexistent run ID MUST return 400 Bad Request.
+	missingRes, err := http.Post(ts.URL+"/api/runs/run_missing_404/retry-failed", "application/json", nil)
+	if err != nil || missingRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on nonexistent run ID, got resp=%v err=%v", missingRes, err)
+	}
+	missingRes.Body.Close()
+
+	// POST /api/projects/{id}/chief: 201 Created -> 200 queued_to_mailbox while active -> 404 on unknown project.
+	c1Res, err := http.Post(ts.URL+"/api/projects/"+proj.ID+"/chief", "application/json",
+		bytes.NewBufferString(`{"message":"Chief first mission"}`))
+	if err != nil || c1Res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/projects/{id}/chief create failed: resp=%v err=%v", c1Res, err)
+	}
+	var c1Body struct {
+		Run             store.Run `json:"run"`
+		Created         bool      `json:"created"`
+		QueuedToMailbox bool      `json:"queued_to_mailbox"`
+	}
+	_ = json.NewDecoder(c1Res.Body).Decode(&c1Body)
+	c1Res.Body.Close()
+	if !c1Body.Created || c1Body.QueuedToMailbox || c1Body.Run.Mode != store.RunModeChief {
+		t.Fatalf("unexpected chief create response: %+v", c1Body)
+	}
+
+	c2Res, err := http.Post(ts.URL+"/api/projects/"+proj.ID+"/chief", "application/json",
+		bytes.NewBufferString(`{"message":"Follow-up while chief pending"}`))
+	if err != nil || c2Res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/projects/{id}/chief busy queue failed: resp=%v err=%v", c2Res, err)
+	}
+	var c2Body struct {
+		Created         bool `json:"created"`
+		QueuedToMailbox bool `json:"queued_to_mailbox"`
+	}
+	_ = json.NewDecoder(c2Res.Body).Decode(&c2Body)
+	c2Res.Body.Close()
+	if c2Body.Created || !c2Body.QueuedToMailbox {
+		t.Fatalf("expected queued_to_mailbox=true while chief is active, got %+v", c2Body)
+	}
+
+	missingProjRes, _ := http.Post(ts.URL+"/api/projects/proj_missing_404/chief", "application/json",
+		bytes.NewBufferString(`{"message":"hello"}`))
+	if missingProjRes.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown project chief dispatch, got %d", missingProjRes.StatusCode)
+	}
+	missingProjRes.Body.Close()
+}
+
+func TestWebAPIAutopilotScheduleGitChangeChiefAndDelete(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	repoDir := t.TempDir()
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		out, gerr := cmd.CombinedOutput()
+		if gerr != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, gerr, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("init", "-b", "main")
+	git("config", "user.email", "web@local")
+	git("config", "user.name", "WebTest")
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# demo\n"), 0o644)
+	git("add", ".")
+	git("commit", "-m", "init")
+	headSHA := git("rev-parse", "HEAD")
+
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "web-autopilot",
+		Path:        repoDir,
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{}, log.New(io.Discard, "", 0))
+	srv := NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. POST /api/schedules with trigger_mode=git_change auto-seeds LastSeenSHA = HEAD!
+	createBody := `{"project_id":"` + proj.ID + `","name":"git-audit","interval_sec":900,"trigger_mode":"git_change","target_mode":"chief","daily_budget_usd":15,"sandbox_mode":"readonly","goal":"Audit commits"}`
+	res, err := http.Post(ts.URL+"/api/schedules", "application/json", bytes.NewBufferString(createBody))
+	if err != nil || res.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/schedules failed: resp=%v err=%v", res, err)
+	}
+	var sc store.Schedule
+	_ = json.NewDecoder(res.Body).Decode(&sc)
+	res.Body.Close()
+	if sc.TriggerMode != store.TriggerGitChange || sc.TargetMode != store.RunModeChief || sc.DailyBudgetUSD != 15 || sc.LastSeenSHA != headSHA {
+		t.Fatalf("unexpected created autopilot schedule: %+v (want LastSeenSHA=%s)", sc, headSHA)
+	}
+
+	// 2. POST /api/schedules/{id}/run dispatches to workspace Standing Chief!
+	runRes, err := http.Post(ts.URL+"/api/schedules/"+sc.ID+"/run", "application/json", nil)
+	if err != nil || runRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/schedules/{id}/run failed: resp=%v err=%v", runRes, err)
+	}
+	runRes.Body.Close()
+	chief, err := st.GetProjectChief(ctx, proj.ID)
+	if err != nil || chief.Mode != store.RunModeChief {
+		t.Fatalf("expected schedule run-now to dispatch to standing Chief, got chief=%+v err=%v", chief, err)
+	}
+
+	// 3. DELETE /api/schedules/{id} removes rule cleanly; repeat delete returns 404!
+	delReq, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/schedules/"+sc.ID, nil)
+	delRes, err := http.DefaultClient.Do(delReq)
+	if err != nil || delRes.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE /api/schedules/{id} failed: resp=%v err=%v", delRes, err)
+	}
+	delRes.Body.Close()
+
+	delReq2, _ := http.NewRequest(http.MethodDelete, ts.URL+"/api/schedules/"+sc.ID, nil)
+	delRes2, err := http.DefaultClient.Do(delReq2)
+	if err != nil || delRes2.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on repeat DELETE schedule, got resp=%v err=%v", delRes2, err)
+	}
+	delRes2.Body.Close()
+
+	// 4. Per-schedule dedicated Session Lead (target_mode=team) + active Lead busy-steer mailbox queuing!
+	teamSchedRes, err := http.Post(ts.URL+"/api/schedules", "application/json",
+		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","name":"per-rule-audit","interval_sec":900,"trigger_mode":"git_change","target_mode":"team","daily_budget_usd":15,"sandbox_mode":"readonly","goal":"Audit per rule"}`))
+	if err != nil || teamSchedRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST team schedule failed: resp=%v err=%v", teamSchedRes, err)
+	}
+	var scTeam store.Schedule
+	_ = json.NewDecoder(teamSchedRes.Body).Decode(&scTeam)
+	teamSchedRes.Body.Close()
+
+	tr1, err := http.Post(ts.URL+"/api/schedules/"+scTeam.ID+"/run", "application/json", nil)
+	if err != nil || tr1.StatusCode != http.StatusCreated {
+		t.Fatalf("trigger team schedule failed: resp=%v err=%v", tr1, err)
+	}
+	var schedRun store.Run
+	_ = json.NewDecoder(tr1.Body).Decode(&schedRun)
+	tr1.Body.Close()
+	if schedRun.Mode != store.RunModeTeam || !strings.Contains(schedRun.Label, "巡航 · per-rule-audit") {
+		t.Fatalf("expected dedicated per-rule team Lead, got %+v", schedRun)
+	}
+
+	// Steering the currently pending Session Lead queues directly into its human mailbox with X-Ensemble-Queued=1!
+	qRes, err := http.Post(ts.URL+"/api/runs/"+schedRun.ID+"/steer", "application/json",
+		bytes.NewBufferString(`{"message":"Follow-up while active"}`))
+	if err != nil || qRes.StatusCode != http.StatusOK || qRes.Header.Get("X-Ensemble-Queued") != "1" {
+		t.Fatalf("expected busy Session Lead steer queued to mailbox, got resp=%v err=%v", qRes, err)
+	}
+	qRes.Body.Close()
+	posts, _ := st.ListTeamPosts(ctx, schedRun.ID)
+	if len(posts) != 1 || posts[0].FromRun != "human" || posts[0].ToRun != schedRun.ID {
+		t.Fatalf("expected 1 queued human mailbox post on %s, got %+v", schedRun.ID, posts)
+	}
+}

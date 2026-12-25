@@ -222,6 +222,8 @@ describe("Agent Ensemble Nova UI", () => {
       pinnedProjectIds: [],
       projectOrder: [],
       collapsedProjects: {},
+      hideSubagents: false,
+      expandedRunTeams: {},
       searchQuery: "",
       boardFilter: "",
     });
@@ -409,9 +411,9 @@ describe("Agent Ensemble Nova UI", () => {
     render(<App />);
     await screen.findByText("Team 自治决策结论");
 
-    const textarea = screen.getByPlaceholderText(/追加纠偏或补充要求/);
+    const textarea = screen.getByPlaceholderText(/继续追问或追加任务/);
     fireEvent.change(textarea, { target: { value: "Add concurrent reader benchmark" } });
-    fireEvent.click(screen.getByTitle("发送纠偏指令"));
+    fireEvent.click(screen.getByTitle("发送给当前会话组长"));
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
@@ -650,7 +652,7 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(sonnetOption);
     expect(useEnsembleStore.getState().model).toBe("claude-sonnet-4-6");
 
-    const goalArea = screen.getByPlaceholderText(/输入任务目标/);
+    const goalArea = screen.getByPlaceholderText(/开启新会话/);
     fireEvent.change(goalArea, { target: { value: "Run P3 matrix verification" } });
     // Shift+Enter must NOT submit
     fireEvent.keyDown(goalArea, { key: "Enter", shiftKey: true });
@@ -1029,5 +1031,527 @@ describe("Agent Ensemble Nova UI", () => {
       (c) => String(c[0]) === "/api/overview",
     ).length;
     expect(overviewCallsAfter).toBe(overviewCallsBefore);
+  });
+
+  it("collapses inactive historical subagents by default in LeftSidebar and supports per-team collapse and global hide-subagents toggle", async () => {
+    const now = new Date().toISOString();
+    fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: [
+              ...base.runs,
+              {
+                id: "run_hist_root",
+                project_id: "proj_1",
+                depth: 0,
+                mode: "team",
+                label: "history-news-team",
+                goal: "Historical news summary",
+                status: "done",
+                priority: 50,
+                cost_usd: 0.12,
+                duration_ms: 4000,
+                created_by: "human",
+                created_at: now,
+                updated_at: now,
+              },
+              {
+                id: "run_hist_child",
+                project_id: "proj_1",
+                parent_run_id: "run_hist_root",
+                depth: 1,
+                mode: "solo",
+                label: "hidden-history-worker",
+                goal: "Collect world news",
+                status: "done",
+                priority: 70,
+                cost_usd: 0.04,
+                duration_ms: 2000,
+                created_by: "run_hist_root",
+                created_at: now,
+                updated_at: now,
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+    const sidebar = document.querySelector("aside")!;
+
+    // 1. Selected root team (run_root1) expands its subagent by default, while unselected finished team (run_hist_root) collapses its subagent!
+    expect(sidebar.textContent).toContain("advocate-single-conn");
+    expect(sidebar.textContent).not.toContain("hidden-history-worker");
+
+    // 2. Clicking per-team expand button on run_hist_root reveals hidden-history-worker; clicking per-team collapse on run_root1 collapses advocate-single-conn
+    fireEvent.click(screen.getByTestId("toggle-team-run_hist_root"));
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("hidden-history-worker");
+    });
+
+    fireEvent.click(screen.getByTestId("toggle-team-run_root1"));
+    await waitFor(() => {
+      expect(sidebar.textContent).not.toContain("advocate-single-conn");
+    });
+
+    // 3. Global hide-subagents toggle hides ALL subagents across every team in 1 click, and restores them when clicked again
+    fireEvent.click(screen.getByTestId("toggle-hide-subagents"));
+    await waitFor(() => {
+      expect(sidebar.textContent).not.toContain("hidden-history-worker");
+      expect(sidebar.textContent).toContain("+1");
+    });
+
+    fireEvent.click(screen.getByTestId("toggle-hide-subagents"));
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("hidden-history-worker");
+    });
+  });
+
+  it("renders one-click retry-failed button in TopBar when a team shard fails and calls POST /api/runs/:id/retry-failed", async () => {
+    const now = new Date().toISOString();
+    fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: [
+              ...base.runs,
+              {
+                id: "run_child_failed",
+                project_id: "proj_1",
+                parent_run_id: "run_root1",
+                depth: 1,
+                mode: "solo",
+                label: "shard-web-failed",
+                goal: "Audit web/src invariants",
+                status: "failed",
+                last_error: "network timeout",
+                priority: 60,
+                cost_usd: 0.03,
+                duration_ms: 8000,
+                created_by: "run_root1",
+                created_at: now,
+                updated_at: now,
+              },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/runs/run_root1/retry-failed" && init?.method === "POST") {
+        return {
+          ok: true,
+          json: async () => ({
+            retried: 1,
+            runs: [{ id: "run_child_failed", status: "pending" }],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const retryBtn = await screen.findByTestId("topbar-retry-failed");
+    expect(retryBtn).toHaveTextContent("补跑失败 (1)");
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_root1/retry-failed",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+  });
+
+  it("auto-expands live or search-matched subagents, transfers active highlight when hidden, and counts multiple failed shards excluding cancelled ones", async () => {
+    const now = new Date().toISOString();
+    fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: [
+              ...base.runs,
+              // 2 failed + 1 cancelled under run_root1 (plus existing done run_child1 = 4 children total)
+              {
+                id: "run_child_fail_a",
+                project_id: "proj_1",
+                parent_run_id: "run_root1",
+                depth: 1,
+                mode: "solo",
+                label: "shard-fail-a",
+                goal: "Audit module A",
+                status: "failed",
+                priority: 60,
+                cost_usd: 0.02,
+                duration_ms: 4000,
+                created_by: "run_root1",
+                created_at: now,
+                updated_at: now,
+              },
+              {
+                id: "run_child_fail_b",
+                project_id: "proj_1",
+                parent_run_id: "run_root1",
+                depth: 1,
+                mode: "solo",
+                label: "shard-fail-b",
+                goal: "Audit module B",
+                status: "failed",
+                priority: 60,
+                cost_usd: 0.02,
+                duration_ms: 4000,
+                created_by: "run_root1",
+                created_at: now,
+                updated_at: now,
+              },
+              {
+                id: "run_child_cancelled",
+                project_id: "proj_1",
+                parent_run_id: "run_root1",
+                depth: 1,
+                mode: "solo",
+                label: "shard-cancelled",
+                goal: "Cancelled shard",
+                status: "cancelled",
+                priority: 60,
+                cost_usd: 0,
+                duration_ms: 1000,
+                created_by: "run_root1",
+                created_at: now,
+                updated_at: now,
+              },
+              // Unselected finished historical team -> subagent collapsed by default
+              {
+                id: "run_hist_root",
+                project_id: "proj_1",
+                depth: 0,
+                mode: "team",
+                label: "history-news-team",
+                goal: "Historical news summary",
+                status: "done",
+                priority: 50,
+                cost_usd: 0.1,
+                duration_ms: 4000,
+                created_by: "human",
+                created_at: now,
+                updated_at: now,
+              },
+              {
+                id: "run_hist_child",
+                project_id: "proj_1",
+                parent_run_id: "run_hist_root",
+                depth: 1,
+                mode: "solo",
+                label: "deep-arch-needle",
+                goal: "Verify WAL checkpoint edge case",
+                status: "done",
+                priority: 70,
+                cost_usd: 0.03,
+                duration_ms: 2000,
+                created_by: "run_hist_root",
+                created_at: now,
+                updated_at: now,
+              },
+              // Unselected background team with an ACTIVE running subagent -> auto-expands by default!
+              {
+                id: "run_live_bg_root",
+                project_id: "proj_1",
+                depth: 0,
+                mode: "team",
+                label: "bg-live-team",
+                goal: "Background crawler team",
+                status: "idle",
+                priority: 50,
+                cost_usd: 0.05,
+                duration_ms: 3000,
+                created_by: "human",
+                created_at: now,
+                updated_at: now,
+              },
+              {
+                id: "run_live_bg_child",
+                project_id: "proj_1",
+                parent_run_id: "run_live_bg_root",
+                depth: 1,
+                mode: "solo",
+                label: "live-bg-crawler",
+                goal: "Crawl latest CVE feed",
+                status: "running",
+                priority: 75,
+                cost_usd: 0.01,
+                duration_ms: 1000,
+                created_by: "run_live_bg_root",
+                created_at: now,
+                updated_at: now,
+              },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/runs/run_root1/retry-failed" && init?.method === "POST") {
+        return {
+          ok: true,
+          json: async () => ({ retried: 2, runs: [] }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByText("工作区 (2)");
+    const sidebar = document.querySelector("aside")!;
+
+    // Select run_root1 so run_live_bg_root is genuinely an unselected background team!
+    const selectRoot1Btn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("sqlite-pool-debate"),
+    )!;
+    fireEvent.click(selectRoot1Btn);
+
+    const retryBtn = await screen.findByTestId("topbar-retry-failed");
+
+    // 1. Counts ONLY the 2 failed shards (never the cancelled or done siblings)
+    expect(retryBtn).toHaveTextContent("补跑失败 (2)");
+
+    // 2. Unselected background team with live running child auto-expands, while finished historical team collapses
+    expect(sidebar.textContent).toContain("live-bg-crawler");
+    expect(sidebar.textContent).not.toContain("deep-arch-needle");
+
+    // 3. User can still explicitly collapse the live background team
+    fireEvent.click(screen.getByTestId("toggle-team-run_live_bg_root"));
+    await waitFor(() => {
+      expect(sidebar.textContent).not.toContain("live-bg-crawler");
+    });
+
+    // 4. Searching a collapsed subagent's label auto-expands its ancestor team; clearing search re-collapses it
+    const searchInput = screen.getByPlaceholderText("搜索任务或工作区...");
+    fireEvent.change(searchInput, { target: { value: "deep-arch-needle" } });
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("history-news-team");
+      expect(sidebar.textContent).toContain("deep-arch-needle");
+    });
+    fireEvent.change(searchInput, { target: { value: "" } });
+    await waitFor(() => {
+      expect(sidebar.textContent).not.toContain("deep-arch-needle");
+    });
+
+    // 5. Select a child shard, trigger retry-failed from child view (still targets team root!), and hide subagents -> active highlight transfers to root row
+    const childBtn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("advocate-single-conn"),
+    )!;
+    fireEvent.click(childBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_child1");
+
+    fireEvent.click(screen.getByTestId("topbar-retry-failed"));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_root1/retry-failed",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("toggle-hide-subagents"));
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("+4");
+    });
+    const rootBtn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("sqlite-pool-debate"),
+    )!;
+    expect(rootBtn.parentElement?.className).toContain("bg-[var(--surface-active)]");
+  });
+
+  it("anchors Composer on current session Lead when inspecting child teammates, supports explicit peer intervention and launching parallel new sessions", async () => {
+    const now = new Date().toISOString();
+    fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: [
+              ...base.runs,
+              {
+                id: "run_sched_1",
+                project_id: "proj_1",
+                depth: 0,
+                mode: "team",
+                label: "巡航 · git-commit-audit",
+                goal: "Audit latest commit",
+                status: "idle",
+                priority: 50,
+                cost_usd: 0.15,
+                duration_ms: 5000,
+                created_by: "schedule:sch_git_1",
+                created_at: now,
+                updated_at: now,
+              },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/runs" && init?.method === "POST") {
+        return {
+          ok: true,
+          json: async () => ({
+            id: "run_parallel_new",
+            project_id: "proj_1",
+            depth: 0,
+            mode: "team",
+            status: "pending",
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({ id: "run_root1", status: "pending" }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const autopilotBadge = await screen.findByTestId("autopilot-session-badge");
+    expect(autopilotBadge).toHaveTextContent("巡航");
+
+    // Clicking a child subagent keeps Composer anchored on THIS session's Root Lead (run_root1), NOT child!
+    const sidebar = document.querySelector("aside")!;
+    fireEvent.click(screen.getByTestId("toggle-team-run_root1"));
+    const childBtn = await waitFor(() => {
+      const btn = [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("advocate-single-conn"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(childBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_child1");
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("当前会话组长");
+
+    // Sending message while inspecting child routes to POST /api/runs/run_root1/steer (session Lead)!
+    const leadArea = screen.getByPlaceholderText(/当前会话组长/);
+    fireEvent.change(leadArea, { target: { value: "Audit auth module next" } });
+    fireEvent.keyDown(leadArea, { key: "Enter" });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_root1/steer",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    // Explicitly click "插话干预此成员" -> routes to POST /api/runs/run_child1/steer!
+    fireEvent.click(screen.getByTestId("composer-intervene-peer"));
+    const steerArea = screen.getByPlaceholderText(/追加纠偏或补充要求/);
+    fireEvent.change(steerArea, { target: { value: "Double check mutex order" } });
+    fireEvent.keyDown(steerArea, { key: "Enter" });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_child1/steer",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    // Click "新建会话" -> starts a brand-new parallel Session Lead via POST /api/runs with mode=team!
+    fireEvent.click(screen.getByTestId("composer-new-session"));
+    const newSessionArea = screen.getByPlaceholderText(/开启新会话/);
+    fireEvent.change(newSessionArea, { target: { value: "Parallel repo audit" } });
+    fireEvent.keyDown(newSessionArea, { key: "Enter" });
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) => String(u) === "/api/runs" && (init as RequestInit)?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String((postCall![1] as RequestInit).body))).toMatchObject({
+        project_id: "proj_1",
+        mode: "team",
+      });
+    });
+  });
+
+  it("manages zero-token Autopilot presets, workspace radar badge, and DELETE schedule in RightInspector 巡航 tab", async () => {
+    const now = new Date().toISOString();
+    const ov = {
+      ...makeOverviewFixture(),
+      schedules: [
+        {
+          id: "sch_git_1",
+          project_id: "proj_1",
+          name: "git-commit-audit",
+          goal: "Audit latest commit",
+          interval_sec: 900,
+          trigger_mode: "git_change",
+          last_seen_sha: "abcdef1234567890",
+          target_mode: "team",
+          daily_budget_usd: 15,
+          sandbox_mode: "worktree",
+          enabled: true,
+          next_run_at: now,
+          created_at: now,
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/api/overview")) {
+        return { ok: true, json: async () => ov };
+      }
+      if (url === "/api/schedules" && init?.method === "POST") {
+        return { ok: true, json: async () => ({ id: "sch_new_1", name: "git-commit-audit" }) };
+      }
+      if (url === "/api/schedules/sch_git_1" && init?.method === "DELETE") {
+        return { ok: true, json: async () => ({ deleted: true }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // Workspace row displays active Autopilot radar badge
+    const radarBadge = await screen.findByTestId("workspace-autopilot-proj_1");
+    expect(radarBadge).toHaveTextContent("1");
+
+    // Open RightInspector 巡航 tab
+    fireEvent.click(screen.getByRole("button", { name: /巡航/ }));
+    expect(await screen.findByTestId("autopilot-card-sch_git_1")).toHaveTextContent("abcdef1");
+
+    // Click one-click git preset -> POST /api/schedules with git_change + team (dedicated per-rule Lead) + $15
+    fireEvent.click(screen.getByTestId("autopilot-preset-git"));
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) => String(u) === "/api/schedules" && (init as RequestInit)?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      const body = JSON.parse(String((postCall![1] as RequestInit).body));
+      expect(body).toMatchObject({
+        project_id: "proj_1",
+        trigger_mode: "git_change",
+        target_mode: "team",
+        daily_budget_usd: 15,
+      });
+    });
+
+    // Delete existing schedule -> DELETE /api/schedules/sch_git_1
+    fireEvent.click(screen.getByTestId("autopilot-delete-sch_git_1"));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/schedules/sch_git_1",
+        expect.objectContaining({ method: "DELETE" }),
+      );
+    });
   });
 });

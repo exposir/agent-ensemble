@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、@dnd-kit/core、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/primitives
+// [OUTPUT]: 导出 KanbanBoardView 多列状态拖拽看板视图组件
+// [POS]: web/src/components 的第三视图模态，支持按运行态分列巡检、拖拽流转状态与单击直达会话现场
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useEffect, useMemo, useState } from "react";
 import {
   closestCenter,

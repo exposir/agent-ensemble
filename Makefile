@@ -1,4 +1,4 @@
-.PHONY: web web-test build app install test race vet clean
+.PHONY: web web-test build app install test race vet gate clean
 
 BIN := bin/ensemble
 
@@ -27,6 +27,9 @@ test: vet
 
 race: vet
 	go test -race -p 4 -count=1 ./...
+
+gate:
+	./scripts/gate.sh
 
 clean:
 	rm -rf bin/ dist/ macos/build/ coverage.out

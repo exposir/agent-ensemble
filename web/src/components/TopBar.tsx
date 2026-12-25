@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/*
+// [OUTPUT]: 导出 TopBar 顶部 macOS 原生风格窗口标题栏组件
+// [POS]: web/src/components 的全局顶栏，集成工作台/拓扑图/看板三模态切换、队友快速切换、失败分片一键补跑、Auto 审批开关与主题控制
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo } from "react";
 import { motion } from "motion/react";
 import {
@@ -10,6 +14,7 @@ import {
   Network,
   PanelRight,
   Plus,
+  RotateCcw,
   Search,
   ShieldCheck,
   Sun,
@@ -75,6 +80,18 @@ export function TopBar({
     return members.length > 1 ? members : [];
   }, [curRun, overview.runs]);
 
+  const failedRunsCount = useMemo(() => {
+    if (!curRun) return 0;
+    if (teamPeers.length > 1) {
+      const failedChildren = teamPeers.filter(
+        (m) => m.depth > 0 && m.status === "failed",
+      ).length;
+      if (failedChildren > 0) return failedChildren;
+      return rootRun?.status === "failed" ? 1 : 0;
+    }
+    return curRun.status === "failed" ? 1 : 0;
+  }, [curRun, rootRun, teamPeers]);
+
   const handleToggleNotify = async () => {
     if (!("Notification" in window)) {
       pushToast("当前环境不支持浏览器 Notification API", "amber");
@@ -123,6 +140,20 @@ export function TopBar({
       onRefresh();
     } catch (err) {
       pushToast(`收口失败: ${(err as Error).message}`, "red");
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    if (!curRun) return;
+    try {
+      const res = await api.retryFailedTeam(rootRun?.id || curRun.id);
+      pushToast(
+        `已断点续跑 ${res.retried} 个失败分片（已完成节点保持不动）`,
+        "green",
+      );
+      onRefresh();
+    } catch (err) {
+      pushToast(`补跑失败分片出错: ${(err as Error).message}`, "red");
     }
   };
 
@@ -215,7 +246,7 @@ export function TopBar({
                 title="快速切换平级团队成员"
                 options={teamPeers.map((m) => ({
                   value: m.id,
-                  label: `${m.depth === 0 ? "Lead · " : ""}${m.label || m.id}`,
+                  label: `${m.depth === 0 ? "组长 · " : ""}${m.label || m.id}`,
                   sub: `${statusLabel(m.status)} · ${m.turns?.length || 1} 轮`,
                 }))}
                 onChange={(id) => selectRun(id)}
@@ -225,12 +256,25 @@ export function TopBar({
                 {curRun.label || curRun.id}
               </span>
             )}
-            {curRun.mode === "team" && teamPeers.length <= 1 && (
-              <Badge tone="purple">平级多智能体团队</Badge>
-            )}
+            {(curRun.mode === "team" || curRun.mode === "chief") &&
+              teamPeers.length <= 1 && (
+                <Badge tone="purple">组长会话</Badge>
+              )}
             <Badge tone={statusTone(curRun.status)}>
               {statusLabel(curRun.status)}
             </Badge>
+            {failedRunsCount > 0 && (
+              <Button
+                variant="amber"
+                size="xs"
+                data-testid="topbar-retry-failed"
+                title="仅原地热唤醒失败分片续跑，保留已完成队友产出"
+                onClick={handleRetryFailed}
+              >
+                <RotateCcw className="h-3 w-3" />
+                补跑失败 ({failedRunsCount})
+              </Button>
+            )}
             {curRun.status === "idle" && (
               <Button variant="emerald" size="xs" onClick={handleCloseTeam}>
                 <CheckCircle2 className="h-3 w-3" />
@@ -295,10 +339,10 @@ export function TopBar({
           variant="secondary"
           size="xs"
           onClick={() => startNewGoal()}
-          title="新建自治任务"
+          title="在当前工作区开启新会话（自带独立组长与隔离分支）"
         >
           <Plus className="h-3.5 w-3.5" />
-          新建任务
+          新建会话
         </Button>
 
         <IconButton

@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react 与 ../../lib/utils 的 cn 样式合并函数
+// [OUTPUT]: 导出 Button、Badge、Input、Textarea、MicroLabel、Kbd、StatusDot、LivePingDot、LiveWaveBars 原子 UI 原语
+// [POS]: web/src/components/ui 的 Nova 设计系统原子层，统一全站按钮尺寸、状态色标与运行波纹动效
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React from "react";
 
 import { cn } from "../../lib/utils";

@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 flag、encoding/json、os
+// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、resolveActiveRootID）
+// [POS]: cmd/ensemble 的平级多智能体运行时杠杆，供沙盒内 Agent 与人类执行任务池自认领、点对点发信、失败分片补跑与团队收口
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
 
 import (
@@ -443,13 +447,7 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 				Body:      body.String(),
 			})
 			if proj.Name != "" {
-				if statePath, err := st.EnsureStateFile(proj); err == nil {
-					entry := fmt.Sprintf("\n- [%s] (%s) %s\n", time.Now().Format("2006-01-02 15:04"), from, decText)
-					if f, err := os.OpenFile(statePath, os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-						_, _ = f.WriteString(entry)
-						_ = f.Close()
-					}
-				}
+				_, _ = st.AppendStateDecision(proj, from, decText, strings.TrimSpace(*ref))
 			}
 		}
 
@@ -459,6 +457,61 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 		}
 		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Printf("Closed team %s (%d peer(s) transitioned to done)\n", rootID, n)
+		return
+	}
+	if len(args) > 0 && (args[0] == "retry-failed" || args[0] == "retry") {
+		fs := flag.NewFlagSet("team retry-failed", flag.ExitOnError)
+		rootFlag := fs.String("root", "", "root or member run ID (defaults to current team)")
+		promptFlag := fs.String("prompt", "", "optional custom recovery instruction for failed shards")
+		waitFlag := fs.Bool("wait", false, "wait until retried shards reach idle/done")
+		timeout := fs.Duration("timeout", 30*time.Minute, "wait timeout when --wait is set")
+		asJSON := fs.Bool("json", false, "output retried runs as JSON")
+		_ = fs.Parse(args[1:])
+
+		targetID := strings.TrimSpace(*rootFlag)
+		remArgs := fs.Args()
+		if targetID == "" && len(remArgs) > 0 && strings.HasPrefix(remArgs[0], "run_") {
+			targetID = remArgs[0]
+			remArgs = remArgs[1:]
+		}
+		rootID := resolveActiveRootID(ctx, st, targetID)
+		if rootID == "" {
+			fatal("usage: ensemble team retry-failed [--root <root_run_id>] [--prompt \"...\"]")
+		}
+		prompt := strings.TrimSpace(*promptFlag)
+		if prompt == "" && len(remArgs) > 0 {
+			prompt = strings.TrimSpace(strings.Join(remArgs, " "))
+		}
+		actor := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+		if actor == "" {
+			actor = "human"
+		}
+		retried, err := st.RetryFailedTeamRuns(ctx, rootID, actor, prompt)
+		if err != nil {
+			fatal("%v", err)
+		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
+		if *asJSON {
+			b, _ := json.MarshalIndent(retried, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			for _, r := range retried {
+				name := r.ID
+				if r.Label != "" {
+					name = fmt.Sprintf("%s(%s)", r.Label, r.ID)
+				}
+				fmt.Printf("Retrying failed shard %s [turn=%d]\n", name, len(r.Turns))
+			}
+		}
+		if *waitFlag {
+			ids := make([]string, 0, len(retried))
+			for _, r := range retried {
+				ids = append(ids, r.ID)
+			}
+			if _, err := waitForRuns(ctx, st, ids, *timeout); err != nil {
+				fatal("%v", err)
+			}
+		}
 		return
 	}
 	if len(args) > 0 && args[0] == "status" {

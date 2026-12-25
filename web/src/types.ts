@@ -1,4 +1,8 @@
-export type RunMode = "team" | "solo";
+// [INPUT]: 无外部运行时依赖，映射后端 internal/store 与 internal/daemon JSON 传输契约
+// [OUTPUT]: 导出 Project、Run、RunTurn、Post、TeamTask、Approval、Schedule、OverviewData、SseEvent 等前端全量类型
+// [POS]: web/src 的前端类型真源，约束 API 客户端、Zustand 状态树与全部 UI 组件的数据边界
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+export type RunMode = "chief" | "team" | "solo";
 export type SandboxMode =
   | "worktree"
   | "isolated"
@@ -158,6 +162,10 @@ export interface Schedule {
   interval_sec: number;
   label?: string;
   sandbox_mode?: SandboxMode;
+  trigger_mode?: "timer" | "git_change";
+  last_seen_sha?: string;
+  target_mode?: RunMode;
+  daily_budget_usd?: number;
   goal: string;
   verify_cmd?: string;
   enabled: boolean;

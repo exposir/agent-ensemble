@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 zustand 状态容器库
+// [OUTPUT]: 导出 ToastItem 类型与 useToastStore 轻提示队列状态容器 Hook
+// [POS]: web/src/store 的瞬态通知状态源，由业务操作调用 pushToast 并由 ToastViewport 订阅渲染
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { create } from "zustand";
 
 export interface ToastItem {

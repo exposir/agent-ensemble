@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 macOS launchctl 子进程、HTTP 健康探针与标准库 os、path/filepath
+// [OUTPUT]: 导出 Config、ServiceStatus、NormalizeConfig、BuildLaunchdPlist、Install、Uninstall 与 Status
+// [POS]: internal/service 的 macOS LaunchAgent 常驻服务安装与状态巡检模块
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package service
 
 import (

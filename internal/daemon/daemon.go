@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 internal/store、internal/runner、internal/sandbox、internal/guard、internal/verifier 与 Unix Domain Socket
+// [OUTPUT]: 导出 Daemon、Config、Event/Broker、MarshalEventSSE、NotifyDaemonSocket 与守护进程主事件循环 Run
+// [POS]: internal/daemon 的零轮询事件驱动调度核心，统筹任务抢占、沙盒建立、验收回滚、Auto 审批与 SSE 广播
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
 import (
@@ -70,27 +74,33 @@ func (b *Broker) Publish(ev Event) {
 }
 
 type Config struct {
-	PollInterval time.Duration
-	MaxGlobal    int
-	MaxTeamTurns int
+	PollInterval              time.Duration
+	MaxGlobal                 int
+	MaxTeamTurns              int
+	BurstLimit                int
+	LaunchSpacing             time.Duration
+	RateLimitBaseBackoff      time.Duration
+	RateLimitRecoveryInterval time.Duration
+	MaxRateLimitRetries       int
 }
 
 // Daemon is the thin outer host loop:
 // - Triggers due schedules
-// - Claims ready runs up to concurrency slots
+// - Claims ready runs up to concurrency slots (with AIMD 429 congestion control & paced burst launch)
 // - Enforces outer walls (budget, sandbox, protected paths, optional verify_cmd)
 // - Never micromanages how an agent solves its goal inside the sandbox.
 type Daemon struct {
-	store  *store.Store
-	runner runner.Runner
-	broker *Broker
-	cfg    Config
-	sem    chan struct{}
-	wakeCh chan struct{}
-	tickMu sync.Mutex
-	wg     sync.WaitGroup
-	logger *log.Logger
-	tails  *LiveTailTracker
+	store   *store.Store
+	runner  runner.Runner
+	broker  *Broker
+	cfg     Config
+	sem     chan struct{}
+	wakeCh  chan struct{}
+	tickMu  sync.Mutex
+	wg      sync.WaitGroup
+	logger  *log.Logger
+	tails   *LiveTailTracker
+	limiter *aimdLimiter
 
 	mu     sync.Mutex
 	active map[string]context.CancelFunc
@@ -111,15 +121,16 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 		homeDir = st.HomeDir()
 	}
 	return &Daemon{
-		store:  st,
-		runner: r,
-		broker: NewBroker(),
-		cfg:    cfg,
-		sem:    make(chan struct{}, cfg.MaxGlobal),
-		wakeCh: make(chan struct{}, 1),
-		logger: logger,
-		tails:  newLiveTailTracker(homeDir),
-		active: make(map[string]context.CancelFunc),
+		store:   st,
+		runner:  r,
+		broker:  NewBroker(),
+		cfg:     cfg,
+		sem:     make(chan struct{}, cfg.MaxGlobal),
+		wakeCh:  make(chan struct{}, 1),
+		logger:  logger,
+		tails:   newLiveTailTracker(homeDir),
+		limiter: newAIMDLimiter(cfg),
+		active:  make(map[string]context.CancelFunc),
 	}
 }
 
@@ -385,22 +396,71 @@ func (d *Daemon) ProcessAutoApprovals(ctx context.Context) {
 func (d *Daemon) WaitIdle() { d.wg.Wait() }
 
 func (d *Daemon) processDueSchedules(ctx context.Context) {
-	due, err := d.store.PopDueSchedules(ctx, time.Now().UTC())
+	now := time.Now().UTC()
+	due, err := d.store.PopDueSchedules(ctx, now)
 	if err != nil {
 		d.logger.Printf("[schedule] query error: %v", err)
 		return
 	}
+	dayStart := now.Truncate(24 * time.Hour)
 	for _, sc := range due {
-		r, err := d.store.CreateRun(ctx, store.Run{
-			ProjectID:   sc.ProjectID,
-			Label:       "schedule:" + sc.Name,
-			Goal:        sc.Goal,
-			SandboxMode: sc.SandboxMode,
-			VerifyCmd:   sc.VerifyCmd,
-			Priority:    40,
-			CreatedBy:   "schedule:" + sc.ID,
-		})
-		if err != nil {
+		proj, perr := d.store.GetProject(ctx, sc.ProjectID)
+		if perr != nil {
+			continue
+		}
+		// Hard daily autopilot budget circuit breaker (0 tokens when reached).
+		if sc.DailyBudgetUSD > 0 {
+			if spentToday, serr := d.store.GetProjectSpendSince(ctx, proj.ID, dayStart); serr == nil && spentToday >= sc.DailyBudgetUSD {
+				d.logger.Printf("[autopilot] skipped %q (%s): daily budget $%.2f/$%.2f reached", sc.Name, proj.Name, spentToday, sc.DailyBudgetUSD)
+				continue
+			}
+		}
+
+		prompt := sc.Goal
+		// Zero-token pure-Go git HEAD sensor: skip LLM launch entirely if no new commits landed.
+		if sc.TriggerMode == store.TriggerGitChange {
+			headSHA := sandbox.ReadRepoHeadSHA(proj.Path)
+			if headSHA == "" || headSHA == sc.LastSeenSHA {
+				continue
+			}
+			oldShort := sc.LastSeenSHA
+			if len(oldShort) > 8 {
+				oldShort = oldShort[:8]
+			}
+			newShort := headSHA
+			if len(newShort) > 8 {
+				newShort = newShort[:8]
+			}
+			_ = d.store.UpdateScheduleLastSeenSHA(ctx, sc.ID, headSHA)
+			if oldShort != "" {
+				prompt = fmt.Sprintf("[Autopilot Git Signal: %s -> %s]\n%s", oldShort, newShort, sc.Goal)
+			} else {
+				prompt = fmt.Sprintf("[Autopilot Git Signal: HEAD=%s]\n%s", newShort, sc.Goal)
+			}
+		}
+
+		var (
+			r    store.Run
+			rerr error
+		)
+		switch sc.TargetMode {
+		case store.RunModeChief:
+			r, _, _, rerr = d.store.DispatchToProjectChief(ctx, proj.ID, prompt, "", "", sc.SandboxMode, sc.VerifyCmd)
+		case store.RunModeTeam, "":
+			r, _, _, rerr = d.store.DispatchToScheduleLead(ctx, sc, prompt)
+		default:
+			r, rerr = d.store.CreateRun(ctx, store.Run{
+				ProjectID:   sc.ProjectID,
+				Mode:        sc.TargetMode,
+				Label:       "巡航 · " + sc.Name,
+				Goal:        prompt,
+				SandboxMode: sc.SandboxMode,
+				VerifyCmd:   sc.VerifyCmd,
+				Priority:    40,
+				CreatedBy:   "schedule:" + sc.ID,
+			})
+		}
+		if rerr != nil {
 			continue
 		}
 		slim := store.CompactRunForOverview(r)
@@ -408,7 +468,7 @@ func (d *Daemon) processDueSchedules(ctx context.Context) {
 			Type:      "schedule.triggered",
 			ProjectID: sc.ProjectID,
 			RefID:     r.ID,
-			Message:   fmt.Sprintf("Schedule %q queued %s", sc.Name, r.ID),
+			Message:   fmt.Sprintf("Autopilot %q triggered %s", sc.Name, r.ID),
 			Run:       &slim,
 		})
 	}
@@ -416,14 +476,19 @@ func (d *Daemon) processDueSchedules(ctx context.Context) {
 
 func (d *Daemon) dispatchPendingRuns(ctx context.Context) {
 	for {
+		now := time.Now()
+		if len(d.sem) >= d.limiter.EffectiveLimit(now) {
+			return
+		}
 		select {
 		case d.sem <- struct{}{}:
 		default:
 			return
 		}
 
+		cooling := d.limiter.CoolingRunIDs(now)
 		workerID := store.NewID("slot")
-		run, err := d.store.ClaimNextRun(ctx, workerID)
+		run, err := d.store.ClaimNextRunExcluding(ctx, workerID, cooling)
 		if err != nil {
 			<-d.sem
 			d.logger.Printf("[claim] error: %v", err)
@@ -434,13 +499,23 @@ func (d *Daemon) dispatchPendingRuns(ctx context.Context) {
 			return
 		}
 
+		paceDelay := d.limiter.ReserveLaunchDelay(now, len(d.sem))
 		d.wg.Add(1)
-		go func(r store.Run) {
+		go func(r store.Run, delay time.Duration) {
 			defer d.wg.Done()
 			defer func() { <-d.sem }()
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+			}
 			d.executeRun(ctx, r)
 			d.Notify()
-		}(*run)
+		}(*run, paceDelay)
 	}
 }
 
@@ -497,7 +572,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	baseRef := "HEAD"
 	if run.Depth > 0 {
 		rootID := d.store.ResolveRootRunID(ctx, run.ID)
-		if root, rerr := d.store.GetRun(ctx, rootID); rerr == nil && root.ProjectID == run.ProjectID && root.Mode == store.RunModeTeam {
+		if root, rerr := d.store.GetRun(ctx, rootID); rerr == nil && root.ProjectID == run.ProjectID && (root.Mode == store.RunModeTeam || root.Mode == store.RunModeChief) {
 			switch mode {
 			case "", store.SandboxWorktree, store.SandboxNone:
 				sandboxID = root.ID
@@ -568,11 +643,28 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	}
 
 	if runErr != nil {
+		if runCtx.Err() == nil && runner.IsRateLimitError(runErr, resp.Output) {
+			if retryOK, attempt, delay, capNow := d.limiter.OnRateLimit(time.Now(), run.ID, len(d.sem)); retryOK {
+				note := fmt.Sprintf("[429 rate-limited, warm retry #%d in %s, aimd_cap=%d] %s", attempt, delay.Round(10*time.Millisecond), capNow, runErr.Error())
+				if requeued, rerr := d.store.RequeueRateLimitedRun(ctx, run.ID, lease.WorkDir, lease.BranchName, note, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds()); rerr == nil && requeued {
+					d.logger.Printf("[aimd-429] suspended %s (attempt=%d, backoff=%s, cap=%d)", run.ID, attempt, delay, capNow)
+					d.publishRunEvent(ctx, "run.updated", proj.ID, run.ID, note)
+					time.AfterFunc(delay, func() {
+						if ctx.Err() == nil {
+							d.Notify()
+						}
+					})
+					return
+				}
+			}
+		}
+		d.limiter.ClearRun(run.ID)
 		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
 		d.cleanupFailedRun(ctx, run)
 		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, runErr.Error())
 		return
 	}
+	d.limiter.ClearRun(run.ID)
 
 	// Hard outer wall 3: out-of-band protected-path check + optional deterministic verify_cmd.
 	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunVerifying, lease.WorkDir, lease.BranchName, resp.Output, "", resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())

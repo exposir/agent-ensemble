@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、react-resizable-panels、./lib/api、./store/use-ensemble-store 及 TopBar/LeftSidebar/CenterWorkspace/TopologyCanvasView/KanbanBoardView 等视图
+// [OUTPUT]: 导出 App 根级桌面控制平面组件
+// [POS]: web/src 的应用外壳与 SSE 增量事件总线入口，统筹三栏可调布局、全局快捷键与多模态视图切换
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Panel,

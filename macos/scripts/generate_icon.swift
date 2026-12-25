@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 macOS AppKit、CoreGraphics 与 Foundation 矢量绘图框架
+// [OUTPUT]: 在指定输出目录生成全尺寸 AppIcon.iconset PNG 图标序列
+// [POS]: macos/scripts 的纯代码程序化应用图标生成器，供 macos/build_app.sh 转换为 AppIcon.icns
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import AppKit
 import CoreGraphics
 import Foundation

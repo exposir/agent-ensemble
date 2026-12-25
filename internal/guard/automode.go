@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 internal/store 的 Approval 结构与命令文本模式匹配规则
+// [OUTPUT]: 导出 AutoDecision 结构与 EvaluateAutoApproval 自动安全分类器
+// [POS]: internal/guard 的 Auto 审批判定引擎，自动放行常规操作并拦截推送、发布、提权与破坏性指令
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
 import (

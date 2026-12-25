@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../store/use-toast-store、../types 与 ./ui/*
+// [OUTPUT]: 导出 WorktreeDiffCard 隔离工作树代码差异预览、本地合并落地（Land）与清理卡片
+// [POS]: web/src/components 的代码交付审查门禁卡，在会话持有受管 worktree 时挂载于工作台底部
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {

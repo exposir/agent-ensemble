@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react 与 ../../lib/utils
+// [OUTPUT]: 导出 NovaSelectOption 类型与 NovaSelect 定制化无原生丑框下拉选择器组件
+// [POS]: web/src/components/ui 的弹出式单选基础控件，供 ComposerBar 与 TopBar 切换工作区、Agent、模型与沙盒
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Check, ChevronDown } from "lucide-react";

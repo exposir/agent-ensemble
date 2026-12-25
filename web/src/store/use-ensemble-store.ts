@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 zustand、zustand/middleware（persist）与 ../types 领域实体及 SseEvent 类型
+// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、liveHeadlines、子智能体折叠隐藏偏好与 O(1) applySseEvent 增量合并器）
+// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览与 SSE 增量实体流
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
 
@@ -47,7 +51,7 @@ import type {
 } from "../types";
 
 export type ViewMode = "workspace" | "topology" | "board";
-export type InspectorTab = "progress" | "board" | "state";
+export type InspectorTab = "progress" | "autopilot" | "board" | "state";
 export type ThemeMode = "dark" | "light";
 
 const emptyOverview: OverviewData = {
@@ -137,13 +141,15 @@ interface EnsembleState {
   rightTab: InspectorTab;
   selectedRunId: string | null;
   selectedProjId: string | null;
-  composerMode: "goal" | "steer";
+  composerMode: "lead" | "goal" | "steer";
   notifyEnabled: boolean;
 
   // Drag & Drop workspace organization (persisted)
   pinnedProjectIds: string[];
   projectOrder: string[];
   collapsedProjects: Record<string, boolean>;
+  hideSubagents: boolean;
+  expandedRunTeams: Record<string, boolean>;
 
   // Filters & Composer options
   searchQuery: string;
@@ -164,11 +170,13 @@ interface EnsembleState {
   selectRun: (runId: string | null) => void;
   selectProject: (projId: string) => void;
   startNewGoal: (projId?: string) => void;
-  setComposerMode: (mode: "goal" | "steer") => void;
+  setComposerMode: (mode: "lead" | "goal" | "steer") => void;
   setNotifyEnabled: (on: boolean) => void;
   togglePinProject: (projId: string) => void;
   setProjectOrder: (orderedIds: string[]) => void;
   toggleCollapseProject: (projId: string) => void;
+  toggleHideSubagents: () => void;
+  setRunTeamExpanded: (rootRunId: string, expanded: boolean) => void;
   setSearchQuery: (q: string) => void;
   setBoardFilter: (q: string) => void;
   setRunMode: (m: RunMode) => void;
@@ -220,13 +228,14 @@ export const useEnsembleStore = create<EnsembleState>()(
           const pick =
             roots.find((r) => r.status === "waiting_approval") ||
             roots.find((r) => r.status === "running") ||
+            roots.find((r) => r.mode === "chief") ||
             roots.find((r) => r.status === "idle") ||
             roots[0] ||
             runs[0];
           if (pick) {
             nextRunId = pick.id;
             nextProjId = pick.project_id;
-            nextComposer = "steer";
+            nextComposer = "lead";
           }
         }
         set({
@@ -388,6 +397,8 @@ export const useEnsembleStore = create<EnsembleState>()(
       pinnedProjectIds: [],
       projectOrder: [],
       collapsedProjects: {},
+      hideSubagents: false,
+      expandedRunTeams: {},
 
       searchQuery: "",
       boardFilter: "",
@@ -411,10 +422,13 @@ export const useEnsembleStore = create<EnsembleState>()(
         }
         const curView = get().viewMode;
         const run = get().overview.runs.find((r) => r.id === runId);
+        // Channel isolation: selecting any run (root OR child teammate) anchors the composer on
+        // THAT session's Root Lead so inspecting a sub-worker never accidentally messages it unless
+        // the user explicitly clicks "插话干预此成员".
         set({
           selectedRunId: runId,
           selectedProjId: run ? run.project_id : get().selectedProjId,
-          composerMode: "steer",
+          composerMode: "lead",
           viewMode: curView === "topology" ? "topology" : "workspace",
         });
       },
@@ -450,6 +464,15 @@ export const useEnsembleStore = create<EnsembleState>()(
             [projId]: !s.collapsedProjects[projId],
           },
         })),
+      toggleHideSubagents: () =>
+        set((s) => ({ hideSubagents: !s.hideSubagents })),
+      setRunTeamExpanded: (rootRunId, expanded) =>
+        set((s) => ({
+          expandedRunTeams: {
+            ...s.expandedRunTeams,
+            [rootRunId]: expanded,
+          },
+        })),
       setSearchQuery: (searchQuery) => set({ searchQuery }),
       setBoardFilter: (boardFilter) => set({ boardFilter }),
       setRunMode: (runMode) => set({ runMode }),
@@ -471,6 +494,8 @@ export const useEnsembleStore = create<EnsembleState>()(
         pinnedProjectIds: s.pinnedProjectIds,
         projectOrder: s.projectOrder,
         collapsedProjects: s.collapsedProjects,
+        hideSubagents: s.hideSubagents,
+        expandedRunTeams: s.expandedRunTeams,
         runMode: s.runMode,
         model: s.model,
       }),

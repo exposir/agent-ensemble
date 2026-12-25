@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、react-dom、motion/react、lucide-react、../../lib/utils 与 ./primitives
+// [OUTPUT]: 导出 DialogFrame 通用模态框骨架与 ConfirmDialog 二次确认对话框组件
+// [POS]: web/src/components/ui 的 Portal 模态层基座，统一焦点锁定、ESC 关闭与遮罩过渡动画
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";

@@ -1,3 +1,7 @@
+// [INPUT]: 依赖同包 Daemon、internal/store 事务级信箱/任务池方法与标准库 context、strings
+// [OUTPUT]: 提供常驻队友空闲态转换、未读信箱热唤醒、共享任务解锁派发、全队静默合成与 CloseTeam 方法
+// [POS]: internal/daemon 的平级团队状态机协调层，驱动多智能体异步交锋与自然静默收敛
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
 import (
@@ -11,13 +15,31 @@ import (
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
-const defaultMaxTeamTurns = 10
+const (
+	defaultMaxTeamTurns  = 10
+	defaultMaxChiefTurns = 200
+)
 
 func (d *Daemon) maxTeamTurns() int {
 	if d.cfg.MaxTeamTurns > 0 {
 		return d.cfg.MaxTeamTurns
 	}
 	return defaultMaxTeamTurns
+}
+
+func (d *Daemon) maxTurnsForRun(r store.Run) int {
+	if r.Mode == store.RunModeChief {
+		return max(defaultMaxChiefTurns, d.maxTeamTurns()*20)
+	}
+	if r.Depth == 0 && r.Mode == store.RunModeTeam {
+		// Wave-scoped ceiling: each human/schedule follow-up gets a fresh autonomous wave
+		// without capping long-lived multi-turn Session Leads.
+		priorWaves := len(r.Turns) - turnsSinceLastHuman(r)
+		if priorWaves > 0 {
+			return priorWaves + d.maxTeamTurns()
+		}
+	}
+	return d.maxTeamTurns()
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -49,11 +71,45 @@ func lastTurnActor(r store.Run) string {
 	return ""
 }
 
+// turnsSinceLastHuman counts turns in the current autonomous wave starting at the most recent
+// human turn (inclusive), capping runaway agent-to-agent loops without blocking unlimited human
+// follow-up turns in a long-lived Session Lead.
+func turnsSinceLastHuman(r store.Run) int {
+	for i := len(r.Turns) - 1; i >= 0; i-- {
+		if r.Turns[i].CreatedBy == "human" || strings.HasPrefix(r.Turns[i].CreatedBy, "schedule:") {
+			return len(r.Turns) - i
+		}
+	}
+	return len(r.Turns)
+}
+
 func lastTurnStart(r store.Run) time.Time {
 	if n := len(r.Turns); n > 0 {
 		return r.Turns[n-1].CreatedAt
 	}
 	return time.Time{}
+}
+
+func hasTeammateActivityAfterLeadTurn(peers []store.Run, lead store.Run) bool {
+	leadStart := lastTurnStart(lead)
+	if leadStart.IsZero() {
+		return false
+	}
+	for _, p := range peers {
+		if p.ID == lead.ID {
+			continue
+		}
+		if n := len(p.Turns); n > 0 {
+			last := p.Turns[n-1]
+			if last.CreatedAt.After(leadStart) {
+				return true
+			}
+			if last.FinishedAt != nil && last.FinishedAt.After(leadStart) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func formatTeamRoster(peers []store.Run) string {
@@ -125,7 +181,7 @@ func isUrgentLeadMail(unread []store.Post) bool {
 		if m.NoWake {
 			continue
 		}
-		if m.FromRun == "human" {
+		if m.FromRun == "human" || strings.HasPrefix(m.FromRun, "schedule:") {
 			return true
 		}
 		switch strings.ToLower(strings.TrimSpace(m.Kind)) {
@@ -163,31 +219,48 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 
 	// Case 1: Root run (Depth == 0)
 	if run.Depth == 0 {
-		if run.Mode != store.RunModeTeam {
+		if run.Mode != store.RunModeTeam && run.Mode != store.RunModeChief {
 			d.markDone(ctx, proj.ID, run.ID, lease, resp)
 			return
 		}
 		peers, _ := d.store.ListTeamPeers(ctx, run.ID)
 		openCnt, inProgCnt, doneCnt, failedCnt := d.store.CountTeamTasksByStatus(ctx, run.ID)
-		hasMail := d.store.HasUndeliveredTeamMail(ctx, run.ID, d.maxTeamTurns())
+		rootCap := d.maxTurnsForRun(latest)
+		hasWaveReset := d.store.HasUnreadHumanOrScheduleMail(ctx, run.ID)
+		hasMail := hasWaveReset || d.store.HasUndeliveredWakeableMailWithCaps(ctx, run.ID, rootCap, d.maxTeamTurns(), false)
 
-		// High-agency fast path: Lead decided no teammates/tasks were needed and solved directly.
-		if len(peers) <= 1 && openCnt == 0 && inProgCnt == 0 && doneCnt == 0 && failedCnt == 0 && !hasMail {
-			d.markDone(ctx, proj.ID, run.ID, lease, resp)
+		// Standing Workspace Chief Coordinator: always returns to idle ready for the next human request,
+		// archiving finished idle teammates once a post-quiescence synthesis turn completes.
+		if run.Mode == store.RunModeChief {
+			if lastTurnActor(latest) == "team-quiesced" && !hasTeammateActivityAfterLeadTurn(peers, latest) && openCnt == 0 && inProgCnt == 0 && !hasMail && !d.hasActiveTeammates(ctx, run.ID) {
+				if closed, cerr := d.store.CloseTeamTeammates(ctx, run.ID); cerr == nil && closed > 0 {
+					for _, p := range peers {
+						if p.ID != run.ID && p.Status == store.RunIdle {
+							d.publishRunEvent(ctx, "run.done", proj.ID, p.ID, "Sub-mission completed under Chief")
+						}
+					}
+				}
+			}
+			d.markIdle(ctx, proj.ID, run.ID, lease, resp)
 			return
 		}
 
-		// Turn cap safety ceiling.
-		if len(latest.Turns) >= d.maxTeamTurns() {
-			_, _ = d.store.CloseTeam(ctx, run.ID, false)
-			d.markDone(ctx, proj.ID, run.ID, lease, resp)
+		// High-agency fast path: Lead decided no teammates/tasks were needed and solved directly.
+		if len(peers) <= 1 && openCnt == 0 && inProgCnt == 0 && doneCnt == 0 && failedCnt == 0 && !hasMail {
+			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, false, false)
+			return
+		}
+
+		// Turn cap safety ceiling (per autonomous wave since last human/schedule input);
+		// never drop an unread human/schedule follow-up that opens a fresh wave.
+		if turnsSinceLastHuman(latest) >= d.maxTeamTurns() && !hasWaveReset {
+			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, true)
 			return
 		}
 
 		// If Lead just completed its post-quiescence synthesis turn without queuing new work, close cleanly.
-		if lastTurnActor(latest) == "team-quiesced" && openCnt == 0 && inProgCnt == 0 && !hasMail && !d.hasActiveTeammates(ctx, run.ID) {
-			_, _ = d.store.CloseTeam(ctx, run.ID, false)
-			d.markDone(ctx, proj.ID, run.ID, lease, resp)
+		if lastTurnActor(latest) == "team-quiesced" && !hasTeammateActivityAfterLeadTurn(peers, latest) && openCnt == 0 && inProgCnt == 0 && !hasMail && !d.hasActiveTeammates(ctx, run.ID) {
+			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, false)
 			return
 		}
 
@@ -198,7 +271,7 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 	// Case 2: Teammate run (Depth > 0)
 	rootID := d.store.ResolveRootRunID(ctx, run.ID)
 	root, rerr := d.store.GetRun(ctx, rootID)
-	if rerr != nil || root.Mode != store.RunModeTeam || root.Status.IsTerminal() || len(latest.Turns) >= d.maxTeamTurns() {
+	if rerr != nil || (root.Mode != store.RunModeTeam && root.Mode != store.RunModeChief) || root.Status.IsTerminal() || len(latest.Turns) >= d.maxTeamTurns() {
 		d.markDone(ctx, proj.ID, run.ID, lease, resp)
 		return
 	}
@@ -219,6 +292,20 @@ func (d *Daemon) markDone(ctx context.Context, projectID, runID string, lease *s
 	_ = d.store.UpdateRunMetrics(ctx, runID, store.RunDone, lease.WorkDir, lease.BranchName, resp.Output, "", 0, 0, 0, resp.Duration.Milliseconds())
 	d.cleanupEmptyWorktreeIfUnused(ctx, runID, lease)
 	d.publishRunEvent(ctx, "run.done", projectID, runID, fmt.Sprintf("Completed %s in %s", runID, resp.Duration.Round(time.Millisecond)))
+}
+
+func (d *Daemon) finalizeRootAtomic(ctx context.Context, projectID, rootID string, lease *sandbox.Lease, resp runner.Response, closeIdlePeers, onlyWaveReset bool) {
+	closed, err := d.store.FinalizeRootIfNoUnreadMail(ctx, rootID, lease.WorkDir, lease.BranchName, resp.Output, resp.Duration.Milliseconds(), closeIdlePeers, onlyWaveReset)
+	if err != nil {
+		d.markIdle(ctx, projectID, rootID, lease, resp)
+		return
+	}
+	if !closed {
+		d.publishRunEvent(ctx, "run.updated", projectID, rootID, fmt.Sprintf("Peer %s kept idle for concurrent unread mail", rootID))
+		return
+	}
+	d.cleanupEmptyWorktreeIfUnused(ctx, rootID, lease)
+	d.publishRunEvent(ctx, "run.done", projectID, rootID, fmt.Sprintf("Completed %s in %s", rootID, resp.Duration.Round(time.Millisecond)))
 }
 
 // cleanupEmptyWorktreeIfUnused automatically removes a managed worktree & temporary branch
@@ -303,7 +390,9 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			continue
 		}
 		tasks, _ := d.store.ListTeamTasks(ctx, root.ID)
-		if len(peers) <= 1 && len(tasks) == 0 && !d.store.HasUndeliveredTeamMail(ctx, root.ID, maxTurns) {
+		rootCap := d.maxTurnsForRun(root)
+		hasWaveReset := d.store.HasUnreadHumanOrScheduleMail(ctx, root.ID)
+		if len(peers) <= 1 && len(tasks) == 0 && !hasWaveReset && !d.store.HasUndeliveredWakeableMailWithCaps(ctx, root.ID, rootCap, maxTurns, false) {
 			continue
 		}
 
@@ -320,23 +409,27 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 
 		// Pass 1: Atomic mailbox pop + idle->pending wake.
 		//   - Teammates wake immediately on any wake-worthy (!NoWake) direct or broadcast message.
-		//   - Lead ONLY wakes early on urgent messages (human, question, blocker, escalation) while
-		//     teammates/tasks are still active; non-urgent findings stay buffered in Lead's inbox and
-		//     are delivered together in ONE single post-quiescence synthesis turn (Pass 3).
+		//   - Lead ONLY wakes early on urgent messages (human, schedule:, question, blocker, escalation)
+		//     while teammates/tasks are still active (or when a fresh human/schedule follow-up opens
+		//     a new wave); non-urgent findings buffer into ONE post-quiescence synthesis turn (Pass 3).
 		for _, p := range peers {
-			if p.Status != store.RunIdle || len(p.Turns) >= maxTurns {
+			peerCap := d.maxTurnsForRun(p)
+			if p.Status != store.RunIdle {
+				continue
+			}
+			if len(p.Turns) >= peerCap && !(p.Depth == 0 && hasWaveReset) {
 				continue
 			}
 			var filter func([]store.Post) bool
 			if p.Depth == 0 {
-				if !activeTeammates && openCnt == 0 && inProgCnt == 0 {
+				if !hasWaveReset && !activeTeammates && openCnt == 0 && inProgCnt == 0 && (p.Mode != store.RunModeChief || hasTeammateActivityAfterLeadTurn(peers, p)) {
 					// All teammates/tasks settled: let Pass 3 deliver unread mail inside the single
 					// `team-quiesced` synthesis turn instead of waking twice (mailbox + team-quiesced).
 					continue
 				}
 				filter = isUrgentLeadMail
 			}
-			delivered, werr := d.store.WakeIdleRunWithMailFilter(ctx, root.ID, p.ID, maxTurns, 95, filter, func(mail []store.Post) string {
+			delivered, werr := d.store.WakeIdleRunWithMailFilter(ctx, root.ID, p.ID, peerCap, 95, filter, func(mail []store.Post) string {
 				var msgBuf strings.Builder
 				msgBuf.WriteString("### Team Roster\n")
 				msgBuf.WriteString(rosterText)
@@ -386,9 +479,10 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			usedFlight := make(map[string]bool)
 			usedPeers := make(map[string]bool)
 			for _, ot := range openTasks {
+				assigneeDead := store.IsAssigneeDead(ot.Assignee, peers)
 				coveredByFlight := false
 				for _, fp := range inFlightTeammates {
-					if !usedFlight[fp.ID] && store.MatchTaskAssignee(ot.Assignee, fp) {
+					if !usedFlight[fp.ID] && (store.MatchTaskAssignee(ot.Assignee, fp) || assigneeDead) {
 						usedFlight[fp.ID] = true
 						coveredByFlight = true
 						break
@@ -399,7 +493,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				}
 
 				for _, p := range idleTeammates {
-					if usedPeers[p.ID] || !store.MatchTaskAssignee(ot.Assignee, p) {
+					if usedPeers[p.ID] || (!store.MatchTaskAssignee(ot.Assignee, p) && !assigneeDead) {
 						continue
 					}
 					if lastTurnActor(p) == "task-board" && !latestTaskEvent.After(lastTurnStart(p)) {
@@ -407,7 +501,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					}
 					var eligible []store.TeamTask
 					for _, cand := range openTasks {
-						if store.MatchTaskAssignee(cand.Assignee, p) {
+						if store.MatchTaskAssignee(cand.Assignee, p) || store.IsAssigneeDead(cand.Assignee, peers) {
 							eligible = append(eligible, cand)
 						}
 					}
@@ -444,9 +538,11 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			continue
 		}
 
-		// Evaluate turn-cap safety ceiling BEFORE remaining-task continue so capped teams never livelock.
-		if len(freshRoot.Turns) >= maxTurns {
-			if closed, cerr := d.store.CloseTeam(ctx, root.ID, false); cerr == nil && closed > 0 {
+		// Evaluate turn-cap safety ceiling BEFORE remaining-task continue so capped teams never livelock,
+		// while preserving any fresh unread human/schedule follow-up atomically in the close transaction.
+		rootMaxTurns := d.maxTurnsForRun(freshRoot)
+		if len(freshRoot.Turns) >= rootMaxTurns {
+			if closed, didClose, cerr := d.store.CloseTeamIfNoUnreadMail(ctx, root.ID, true); cerr == nil && didClose && closed > 0 {
 				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
 				for _, p := range peers {
 					d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Team %s reached turn cap and closed", root.ID))
@@ -479,14 +575,29 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			continue
 		}
 
-		// Wait if any teammate still has wakeable unread mail.
-		if d.store.HasUndeliveredWakeableMail(ctx, root.ID, maxTurns, true) {
+		// Wait if any teammate still has wakeable unread mail (teammates obey maxTurns, never rootMaxTurns).
+		if d.store.HasUndeliveredWakeableMailWithCaps(ctx, root.ID, rootMaxTurns, maxTurns, true) {
 			continue
 		}
 
-		// Entire team is quiescent! If Lead already completed its synthesis turn and has no new wakeable mail, close cleanly.
-		if lastTurnActor(freshRoot) == "team-quiesced" && !d.store.HasUndeliveredWakeableMail(ctx, root.ID, maxTurns, false) {
-			if closed, cerr := d.store.CloseTeam(ctx, root.ID, false); cerr == nil && closed > 0 {
+		// Standing Chief Coordinator: if no teammate ran after Chief's latest turn and Chief has no unread mail,
+		// archive any finished idle child teammates and keep Chief quietly standing in idle for the next human request.
+		hasFreshWaveMail := d.store.HasUnreadHumanOrScheduleMail(ctx, root.ID)
+		if freshRoot.Mode == store.RunModeChief && !hasFreshWaveMail && !hasTeammateActivityAfterLeadTurn(peers, freshRoot) && !d.store.HasUndeliveredWakeableMailWithCaps(ctx, root.ID, rootMaxTurns, maxTurns, false) {
+			if closed, cerr := d.store.CloseTeamTeammates(ctx, root.ID); cerr == nil && closed > 0 {
+				for _, p := range peers {
+					if p.ID != root.ID && p.Status == store.RunIdle {
+						d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, "Sub-mission completed under Chief")
+					}
+				}
+			}
+			continue
+		}
+
+		// Entire team is quiescent! If Lead already completed its synthesis turn and has no new wakeable mail,
+		// close atomically inside a write transaction so concurrent SteerOrQueueRun mail can never be lost.
+		if freshRoot.Mode != store.RunModeChief && !hasFreshWaveMail && lastTurnActor(freshRoot) == "team-quiesced" && !hasTeammateActivityAfterLeadTurn(peers, freshRoot) && !d.store.HasUndeliveredWakeableMailWithCaps(ctx, root.ID, rootMaxTurns, maxTurns, false) {
+			if closed, didClose, cerr := d.store.CloseTeamIfNoUnreadMail(ctx, root.ID, false); cerr == nil && didClose && closed > 0 {
 				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
 				for _, p := range peers {
 					d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Team %s naturally converged and closed", root.ID))
@@ -495,7 +606,14 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			continue
 		}
 
+		// If a fresh human/schedule follow-up arrived between Pass 1 and Pass 3, defer to Pass 1
+		// (and WakeLeadQuiesced also preserves waveResetSender inside its write tx as belt-and-suspenders).
+		if hasFreshWaveMail {
+			continue
+		}
+
 		// Wake Lead ONCE (`WakeLeadQuiesced`) consuming all buffered teammate mail + task board summary.
+		// Pass `maxTurns` (teammate cap, NOT rootMaxTurns) so capped idle teammates never livelock quiescence.
 		recentPosts, _ := d.store.ListTeamPosts(ctx, root.ID)
 		if _, werr := d.store.WakeLeadQuiesced(ctx, root.ID, maxTurns, 90, func(unread []store.Post) string {
 			var qBuf strings.Builder

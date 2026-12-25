@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../store/use-toast-store、../types 与 ./ui/primitives
+// [OUTPUT]: 导出 TeamTaskBoardCard 共享任务池（team_tasks）折叠清单与在线投单卡片组件
+// [POS]: web/src/components 的共享任务池视图单元，嵌入 CenterWorkspace 展示依赖门、认领人与结果摘要
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {

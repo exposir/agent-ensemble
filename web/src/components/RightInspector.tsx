@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../store/use-ensemble-store 及 ./ApprovalCard、./AutopilotPanel、./ui/*
+// [OUTPUT]: 导出 RightInspector 右侧多页签检视栏组件（团队进展拓扑树 / 巡航 Autopilot / 共享黑板 / STATE.md 编辑器）
+// [POS]: web/src/components 的三栏工作台右侧治理面板，支撑跨会话黑板过滤、零 Token 信号巡航配置与持久记忆文件读写
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "motion/react";
 import {
@@ -9,6 +13,7 @@ import {
   Network,
   Pause,
   Play,
+  Radar,
   Save,
   Search,
   Send,
@@ -31,6 +36,7 @@ import {
 import { useToastStore } from "../store/use-toast-store";
 import type { Post } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
+import { AutopilotPanel } from "./AutopilotPanel";
 import {
   Badge,
   Button,
@@ -198,6 +204,11 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     return scoped.length > 0 ? scoped : all;
   }, [curProj, overview.schedules]);
 
+  const enabledSchedulesCount = useMemo(
+    () => workspaceSchedules.filter((s) => s.enabled).length,
+    [workspaceSchedules],
+  );
+
   const tabs: {
     id: InspectorTab;
     label: string;
@@ -209,6 +220,12 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       label: "进展",
       icon: ListChecks,
       badge: pendingApprovals.length || undefined,
+    },
+    {
+      id: "autopilot",
+      label: "巡航",
+      icon: Radar,
+      badge: enabledSchedulesCount || undefined,
     },
     {
       id: "board",
@@ -429,6 +446,14 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
               )}
             </section>
           </div>
+        )}
+
+        {rightTab === "autopilot" && (
+          <AutopilotPanel
+            project={curProj}
+            schedules={workspaceSchedules}
+            onRefresh={onRefresh}
+          />
         )}
 
         {rightTab === "board" && (

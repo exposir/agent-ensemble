@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 macOS AppKit、WebKit（WKWebView）、Foundation 及包内嵌的 Contents/MacOS/ensemble 二进制
+// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏
+// [POS]: macos/Sources 的原生桌面壳入口，连接 macOS 窗口生命周期、暗色标题栏与本地 Web 控制平面
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import AppKit
 import Foundation
 import WebKit

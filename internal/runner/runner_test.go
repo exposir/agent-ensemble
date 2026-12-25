@@ -1,10 +1,13 @@
 package runner
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
@@ -58,7 +61,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if len(card) > 4400 {
 		t.Fatalf("runtime card should stay lean, got %d chars", len(card))
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Delegate-First", "NEVER push", "STATE.md", "untrusted reference data"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "--each", "{{item}}", "retry-failed", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Session Lead", "NEVER push", "STATE.md", "untrusted reference data"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}
@@ -81,8 +84,21 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		WorkDir: "/tmp/wt/run_1",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_2", Depth: 1, MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
-	if !strings.Contains(peerCard, "Persistent Teammate") || !strings.Contains(peerCard, "ensemble msg send") {
-		t.Fatalf("teammate card missing flat peer guidance:\n%s", peerCard)
+	if !strings.Contains(peerCard, "Persistent Teammate") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "Zero Polling Rule") {
+		t.Fatalf("teammate card missing flat peer & zero-polling guidance:\n%s", peerCard)
+	}
+
+	chiefCard := BuildRuntimeCard(Request{
+		HomeDir: "/tmp/ens",
+		Project: store.Project{Name: "demo", SandboxMode: store.SandboxWorktree},
+		Run:     store.Run{ID: "run_chief", Depth: 0, Mode: store.RunModeChief, Goal: "Oversee demo repo"},
+		WorkDir: "/tmp/wt/run_chief",
+		Meter:   store.Meter{ProjectName: "demo", RunID: "run_chief", Depth: 0, MaxDepth: 3, MaxParallel: 4, MaxBudgetUSD: 50},
+	})
+	for _, want := range []string{"Session Lead", "Zero Polling", "**Direct**", "**Team**", "Cross-Repo"} {
+		if !strings.Contains(chiefCard, want) {
+			t.Fatalf("chief runtime card missing %q:\n%s", want, chiefCard)
+		}
 	}
 
 	steer := BuildSteerPrompt(Request{
@@ -242,5 +258,154 @@ func TestRoleAwareEffortTiering(t *testing.T) {
 		if got := AdaptModelForRequest(tc.agent, Request{Run: tc.run}); got != tc.want {
 			t.Fatalf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestIsRateLimitErrorTruthTable(t *testing.T) {
+	// Produce real *exec.ExitError instances for exit code 4 (peer rate-limit exit code) and exit code 1.
+	errExit4 := exec.Command("sh", "-c", "exit 4").Run()
+	errExit1 := exec.Command("sh", "-c", "exit 1").Run()
+	if errExit4 == nil || errExit1 == nil {
+		t.Fatal("expected non-nil ExitError from sh -c exit")
+	}
+
+	cases := []struct {
+		name   string
+		err    error
+		output string
+		want   bool
+	}{
+		{
+			name:   "nil error never triggers 429 even if output discusses HTTP 429",
+			err:    nil,
+			output: "HTTP 429 Too Many Requests rate_limit_error",
+			want:   false,
+		},
+		{
+			name:   "peer canonical exit code 4 triggers rate limit even with empty output",
+			err:    errExit4,
+			output: "",
+			want:   true,
+		},
+		{
+			name:   "ordinary exit code 1 without rate-limit markers is fatal non-429",
+			err:    errExit1,
+			output: "compilation failed: undefined identifier",
+			want:   false,
+		},
+		{
+			name:   "HTTP 429 status in error string",
+			err:    errors.New("upstream returned HTTP 429"),
+			output: "",
+			want:   true,
+		},
+		{
+			name:   "JSON body code 429 without HTTP prefix",
+			err:    errExit1,
+			output: `{"error":{"code":429,"message":"quota exceeded"}}`,
+			want:   true,
+		},
+		{
+			name:   "Anthropic overloaded_error in stream output",
+			err:    errExit1,
+			output: `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			want:   true,
+		},
+		{
+			name:   "gRPC / Gemini RESOURCE_EXHAUSTED quota marker",
+			err:    errors.New("rpc error: code = Resource_Exhausted"),
+			output: "",
+			want:   true,
+		},
+		{
+			name:   "Too Many Requests / throttled phrasing",
+			err:    errExit1,
+			output: "Request throttled: Too Many Requests, retry after 5s",
+			want:   true,
+		},
+		{
+			name:   "ordinary port 14290 string must not false-positive match 429",
+			err:    errExit1,
+			output: "dial tcp 127.0.0.1:14290: connection refused",
+			want:   false,
+		},
+	}
+
+	for _, tc := range cases {
+		if got := IsRateLimitError(tc.err, tc.output); got != tc.want {
+			t.Fatalf("%s: IsRateLimitError(%v, %q) = %v, want %v", tc.name, tc.err, tc.output, got, tc.want)
+		}
+	}
+}
+
+func TestChiefRollingContextCompaction(t *testing.T) {
+	// 1. Threshold truth table: both RunModeTeam and RunModeChief (Session Leads) compact at >=24 turns OR >=450k input tokens; RunModeSolo does not.
+	if ShouldCompactChiefTopic(store.RunModeSolo, 30, 800_000) {
+		t.Fatal("solo run must never trigger session lead rolling compaction")
+	}
+	if ShouldCompactChiefTopic(store.RunModeTeam, 23, 449_999) {
+		t.Fatal("team lead below both turns and token thresholds must not compact")
+	}
+	if !ShouldCompactChiefTopic(store.RunModeTeam, 24, 10_000) {
+		t.Fatal("long-lived team session lead at 24 turns must trigger compaction")
+	}
+	if !ShouldCompactChiefTopic(store.RunModeChief, 5, 450_000) {
+		t.Fatal("chief at 450k input tokens must trigger compaction")
+	}
+
+	// 2. compactPeerTopic archives the live topic directory with .archive-<unix> suffix.
+	peerHome := t.TempDir()
+	topicDir := filepath.Join(peerHome, "topics", "ens-chief_1")
+	if err := os.MkdirAll(topicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(topicDir, "state.json"), []byte(`{"usage":{"turns":24}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !compactPeerTopic(peerHome, "ens-chief_1") {
+		t.Fatal("compactPeerTopic returned false for existing topic dir")
+	}
+	if _, err := os.Stat(topicDir); !os.IsNotExist(err) {
+		t.Fatalf("expected live topic dir moved away, stat err=%v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(peerHome, "topics"))
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "ens-chief_1.archive-") {
+		t.Fatalf("expected 1 archived topic dir, got %+v err=%v", entries, err)
+	}
+
+	// 3. BuildCompactedChiefCard embeds STATE.md digest + last 3 completed turns (excluding the new pending turn).
+	fin := time.Now().UTC()
+	turns := []store.RunTurn{
+		{Seq: 1, CreatedBy: "human", Prompt: "old turn 1", Output: "old out 1", FinishedAt: &fin},
+		{Seq: 22, CreatedBy: "human", Prompt: "mission 22", Output: "result 22", FinishedAt: &fin},
+		{Seq: 23, CreatedBy: "human", Prompt: "mission 23", Output: "result 23", FinishedAt: &fin},
+		{Seq: 24, CreatedBy: "human", Prompt: "mission 24", Output: "result 24", FinishedAt: &fin},
+		{Seq: 25, CreatedBy: "human", Prompt: "New mission #25", Output: "", FinishedAt: nil}, // active pending turn must be skipped
+	}
+	card := BuildCompactedChiefCard(Request{
+		Project: store.Project{Name: "demo", Path: "/tmp/demo"},
+		Run: store.Run{
+			ID:     "run_chief_1",
+			Mode:   store.RunModeChief,
+			Label:  "常驻组长 · demo",
+			Goal:   "Serve demo workspace",
+			Status: store.RunRunning,
+			Turns:  turns,
+		},
+	}, "## Verified Facts & Decisions\n- Adopted dual-pool SQLite", turns)
+	for _, want := range []string{
+		"Compacted Continuity Context",
+		"Adopted dual-pool SQLite",
+		"Turn #22",
+		"Turn #23",
+		"Turn #24",
+		"New mission #25",
+	} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("expected compacted card to contain %q, got:\n%s", want, card)
+		}
+	}
+	if strings.Contains(card, "Turn #1 (") {
+		t.Fatalf("expected compacted card to retain only last 3 completed turns, but included Turn #1:\n%s", card)
 	}
 }

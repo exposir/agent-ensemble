@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 motion/react、lucide-react 与 ../store/use-toast-store
+// [OUTPUT]: 导出 ToastViewport 右下角全局轻提示队列渲染器
+// [POS]: web/src/components 的非阻塞瞬态反馈层，挂载于 App 根容器末尾
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { AnimatePresence, motion } from "motion/react";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 

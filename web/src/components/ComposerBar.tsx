@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
+// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话与子成员定向插话输入栏组件
+// [POS]: web/src/components 的主指令输入器，检视子成员时默认锚定当前会话组长，显式点击才插话干预子成员
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -15,7 +19,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../lib/api";
-import { cn } from "../lib/utils";
+import { cn, resolveRootRun } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Project, Run, RunMode, SandboxMode } from "../types";
@@ -34,9 +38,11 @@ export function ComposerBar({
   onDraftConsumed?: () => void;
   onRefresh: () => void;
 }) {
+  const overviewRuns = useEnsembleStore((s) => s.overview.runs);
   const composerMode = useEnsembleStore((s) => s.composerMode);
   const setComposerMode = useEnsembleStore((s) => s.setComposerMode);
   const selectRun = useEnsembleStore((s) => s.selectRun);
+  const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
   const runMode = useEnsembleStore((s) => s.runMode);
   const setRunMode = useEnsembleStore((s) => s.setRunMode);
   const agentCli = useEnsembleStore((s) => s.agentCli);
@@ -55,7 +61,20 @@ export function ComposerBar({
   const [submitting, setSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
-  const isSteer = Boolean(curRun && composerMode === "steer");
+  const rootRun = useMemo(
+    () => resolveRootRun(overviewRuns, curRun),
+    [overviewRuns, curRun],
+  );
+  // Normalize any legacy persisted "chief" mode cleanly to unified "team" (Session Lead).
+  const normalizedRunMode: RunMode = runMode === "solo" ? "solo" : "team";
+  const isChildView = Boolean(curRun && curRun.depth > 0);
+  const isIntervenePeer = Boolean(isChildView && composerMode === "steer");
+  const isSessionLead = Boolean(
+    curRun &&
+      (composerMode === "lead" ||
+        (composerMode === "steer" && !isChildView)),
+  );
+  const targetLeadRun = isIntervenePeer ? curRun : rootRun || curRun;
   const hasText = promptText.trim().length > 0;
   const hasVerify = Boolean(verifyCmd.trim());
 
@@ -77,8 +96,8 @@ export function ComposerBar({
 
   const modeOptions = useMemo(
     () => [
-      { value: "team", label: "平级团队", sub: "共享任务池 + 点对点交叉核验" },
-      { value: "solo", label: "单兵直跑", sub: "单会话快速闭环" },
+      { value: "team", label: "组长协作", sub: "每会话独立组长 · 简单事直答，大活自动拉队并支持多轮追问" },
+      { value: "solo", label: "单兵直跑", sub: "单会话轻量直出，不拆小队" },
     ],
     [],
   );
@@ -123,10 +142,15 @@ export function ComposerBar({
 
     setSubmitting(true);
     try {
-      if (isSteer && curRun) {
-        await api.steerRun(curRun.id, text);
+      if ((isIntervenePeer || isSessionLead) && targetLeadRun) {
+        await api.steerRun(targetLeadRun.id, text);
         setPromptText("");
-        pushToast(`已向 ${curRun.label || curRun.id} 发送纠偏指令`, "green");
+        pushToast(
+          isIntervenePeer
+            ? `已向子成员 ${targetLeadRun.label || targetLeadRun.id} 发送插话指令`
+            : `已发送给会话组长 ${targetLeadRun.label || targetLeadRun.id}`,
+          "green",
+        );
         onRefresh();
       } else {
         if (!curProj) {
@@ -135,7 +159,7 @@ export function ComposerBar({
         }
         const created = await api.createRun({
           project_id: curProj.id,
-          mode: runMode,
+          mode: normalizedRunMode,
           goal: text,
           agent_cli: agentCli || undefined,
           model: model || undefined,
@@ -147,9 +171,9 @@ export function ComposerBar({
         setVerifyCmd("");
         selectRun(created.id);
         pushToast(
-          runMode === "team"
-            ? "已派发平级多智能体团队任务"
-            : "已派发单兵任务",
+          normalizedRunMode === "team"
+            ? `已在 ${curProj.name} 启动新会话组长`
+            : `已在 ${curProj.name} 启动单兵任务`,
           "green",
         );
         onRefresh();
@@ -170,15 +194,27 @@ export function ComposerBar({
         {curRun && (
           <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 text-[11px]">
             <div className="flex min-w-0 items-center gap-1.5 text-[var(--subtle-foreground)]">
-              {isSteer ? (
+              {isIntervenePeer ? (
                 <>
-                  <CornerDownRight className="h-3 w-3 shrink-0 text-[var(--blue)]" />
-                  <span className="truncate">
-                    继续向{" "}
+                  <CornerDownRight className="h-3 w-3 shrink-0 text-[var(--amber)]" />
+                  <span className="truncate" data-testid="composer-peer-banner">
+                    插话干预子成员{" "}
                     <span className="font-medium text-[var(--foreground)]">
                       {curRun.label || curRun.id}
-                    </span>{" "}
-                    追加指令
+                    </span>
+                  </span>
+                </>
+              ) : isSessionLead && targetLeadRun ? (
+                <>
+                  <Users className="h-3 w-3 shrink-0 text-[var(--blue)]" />
+                  <span className="truncate" data-testid="composer-lead-banner">
+                    发给当前会话组长{" "}
+                    <span className="font-medium text-[var(--foreground)]">
+                      {targetLeadRun.label || targetLeadRun.id}
+                    </span>
+                    {isChildView
+                      ? `（正在检视 ${curRun.label || curRun.id}，对话仍默认归口本会话组长）`
+                      : "（独立分支与热上下文 · 自动直答或按需拉队）"}
                   </span>
                 </>
               ) : (
@@ -189,18 +225,51 @@ export function ComposerBar({
                     <span className="font-medium text-[var(--foreground)]">
                       {curProj?.name || "当前工作区"}
                     </span>{" "}
-                    新建独立任务
+                    新建独立会话（自带专属组长与隔离分支）
                   </span>
                 </>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setComposerMode(isSteer ? "goal" : "steer")}
-              className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
-            >
-              {isSteer ? "改为新建任务" : "切回追问当前会话"}
-            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              {isChildView && !isIntervenePeer && (
+                <button
+                  type="button"
+                  data-testid="composer-intervene-peer"
+                  onClick={() => setComposerMode("steer")}
+                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                >
+                  插话干预此成员
+                </button>
+              )}
+              {isIntervenePeer && (
+                <button
+                  type="button"
+                  data-testid="composer-back-lead"
+                  onClick={() => setComposerMode("lead")}
+                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--blue)] transition-colors hover:bg-[var(--surface-hover)]"
+                >
+                  切回会话组长
+                </button>
+              )}
+              {(isSessionLead || isIntervenePeer) ? (
+                <button
+                  type="button"
+                  data-testid="composer-new-session"
+                  onClick={() => startNewGoal()}
+                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                >
+                  新建会话
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setComposerMode("lead")}
+                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                >
+                  切回当前会话
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -220,15 +289,17 @@ export function ComposerBar({
             }
           }}
           placeholder={
-            isSteer && curRun
-              ? `向 ${curRun.label || curRun.id} 追加纠偏或补充要求…`
-              : `在 ${curProj?.name || "当前工作区"} 输入任务目标、调研议题或工程问题…`
+            isIntervenePeer && curRun
+              ? `向子成员 ${curRun.label || curRun.id} 追加纠偏或补充要求…`
+              : isSessionLead && targetLeadRun
+                ? `向当前会话组长 ${targetLeadRun.label || targetLeadRun.id} 继续追问或追加任务…`
+                : `在 ${curProj?.name || "当前工作区"} 开启新会话（组长自动判断直答或拉小队）…`
           }
           className="block max-h-[220px] min-h-[44px] w-full resize-none border-none bg-transparent px-0.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
         />
 
         <AnimatePresence initial={false}>
-          {!isSteer && verifyOpen && (
+          {!(isSessionLead || isIntervenePeer) && verifyOpen && (
             <motion.div
               initial={{ height: 0, opacity: 0 }}
               animate={{ height: "auto", opacity: 1 }}
@@ -262,19 +333,24 @@ export function ComposerBar({
 
         <div className="mt-1.5 flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-0.5">
-            {isSteer ? (
+            {isSessionLead || isIntervenePeer ? (
               <span className="truncate px-0.5 text-[11px] text-[var(--subtle-foreground)]">
-                复用热上下文与原分支 · Enter 发送
+                {isIntervenePeer
+                  ? "定向插话子成员 · Enter 发送"
+                  : "复用当前会话热上下文与独立分支 · 忙时自动入箱排队 · Enter 发送"}
               </span>
             ) : (
               <>
                 <NovaSelect
                   variant="ghost"
-                  value={runMode}
+                  value={normalizedRunMode}
                   options={modeOptions}
-                  onChange={(v) => setRunMode(v as RunMode)}
+                  onChange={(v) => {
+                    setRunMode(v as RunMode);
+                    setComposerMode("goal");
+                  }}
                   icon={
-                    runMode === "team" ? (
+                    normalizedRunMode === "team" ? (
                       <Users className="h-3.5 w-3.5" />
                     ) : (
                       <User className="h-3.5 w-3.5" />
@@ -335,7 +411,13 @@ export function ComposerBar({
           <button
             type="submit"
             disabled={submitting || !hasText}
-            title={isSteer ? "发送纠偏指令" : "启动自治任务"}
+            title={
+              isIntervenePeer
+                ? "发送定向插话指令"
+                : isSessionLead
+                  ? "发送给当前会话组长"
+                  : "启动新会话"
+            }
             className={cn(
               "grid h-7 w-7 shrink-0 place-items-center rounded-full transition-all",
               hasText && !submitting

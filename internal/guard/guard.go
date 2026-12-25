@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 internal/sandbox 纯 Go .git 引用读取器与标准库 os/exec、path/filepath
+// [OUTPUT]: 导出 Policy、ProtectedRefSnapshot、CheckDepth、CheckBudget、SnapshotProtectedRefs、VerifyProtectedRefs 与 VerifyProtectedPaths
+// [POS]: internal/guard 的四层硬外墙防线，守护递归深度、预算上限、受保护路径与主分支零篡改回滚
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
 import (
@@ -56,6 +60,13 @@ var StrippedEnvKeys = []string{
 	"GIT_CONFIG_VALUE_4",
 	"GIT_CONFIG_KEY_5",
 	"GIT_CONFIG_VALUE_5",
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_INDEX_FILE",
+	"GIT_COMMON_DIR",
+	"GIT_PREFIX",
+	"GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
 }
 
 // ProtectedBranchNames cannot be checked out, force-updated, or deleted by autonomous workers.

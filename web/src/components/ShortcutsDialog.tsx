@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 ./ui/dialogs 的 DialogFrame 模态框容器
+// [OUTPUT]: 导出 ShortcutsDialog 全局键盘快捷键速查弹窗组件
+// [POS]: web/src/components 的辅助说明浮层，由 App.tsx 在触发 `?` 或命令面板动作时唤起
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { DialogFrame } from "./ui/dialogs";
 
 const SHORTCUTS = [

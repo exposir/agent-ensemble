@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、../../lib/utils 与 ./CopyButton
+// [OUTPUT]: 导出 MarkdownView 零重型第三方依赖的确定性 GFM Markdown 渲染组件
+// [POS]: web/src/components/ui 的结构化富文本渲染器，解析标题、代码块、表格、引用与列表并防范 XSS
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useMemo } from "react";
 
 import { cn } from "../../lib/utils";

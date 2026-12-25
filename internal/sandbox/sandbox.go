@@ -1,3 +1,7 @@
+// [INPUT]: 依赖文件系统 .git 元数据（HEAD/commondir/packed-refs）与 git worktree/merge 子进程命令
+// [OUTPUT]: 导出 Prepare、Cleanup、InspectDiff、LandWorktree、CleanWorktree、ExecuteApprovedOnHost 与纯 Go ReadRepoHeadSHA
+// [POS]: internal/sandbox 的物理隔离层，提供共享团队分支、独立子工作树、只读视图、零子进程 HEAD 传感与本地合并落地能力
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package sandbox
 
 import (
@@ -157,6 +161,16 @@ func readHeadPure(dir string) (symRef, sha, commonDir string, ok bool) {
 	return "", "", cd, true
 }
 
+// ReadRepoHeadSHA resolves a Git repository's current HEAD commit SHA in pure Go
+// (zero git subprocesses, <0.05ms) for zero-token git_change autopilot sensors.
+func ReadRepoHeadSHA(repoRoot string) string {
+	_, sha, _, ok := readHeadPure(repoRoot)
+	if !ok {
+		return ""
+	}
+	return sha
+}
+
 func snapshotProtectedRefs(_ context.Context, repoRoot string) map[string]string {
 	refs := make(map[string]string)
 	curRef, _, commonDir, ok := readHeadPure(repoRoot)
@@ -313,14 +327,14 @@ func PrepareWithBase(ctx context.Context, homeDir, projectPath, sandboxID, baseR
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "-b", branch, wtPath, startPoint)
+	cmd := gitCmd(ctx, abs, "worktree", "add", "-b", branch, wtPath, startPoint)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		// Branch ensemble/<sandboxID> may already exist from a prior cleaned worktree; try attaching it before detaching.
-		cmdExisting := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", wtPath, branch)
+		cmdExisting := gitCmd(ctx, abs, "worktree", "add", wtPath, branch)
 		if errEx := cmdExisting.Run(); errEx != nil {
-			cmd2 := exec.CommandContext(ctx, "git", "-C", abs, "worktree", "add", "--detach", wtPath, startPoint)
+			cmd2 := gitCmd(ctx, abs, "worktree", "add", "--detach", wtPath, startPoint)
 			stderr.Reset()
 			cmd2.Stderr = &stderr
 			if err2 := cmd2.Run(); err2 != nil {
@@ -344,7 +358,7 @@ func (l *Lease) Cleanup(ctx context.Context) error {
 	if l == nil || !l.ManagedWT || l.WorkDir == "" {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", l.RepoRoot, "worktree", "remove", "--force", l.WorkDir)
+	cmd := gitCmd(ctx, l.RepoRoot, "worktree", "remove", "--force", l.WorkDir)
 	return cmd.Run()
 }
 
@@ -365,7 +379,7 @@ func (l *Lease) ChangedFiles(ctx context.Context) ([]string, error) {
 		}
 	}
 
-	cmd := exec.CommandContext(ctx, "git", "-C", l.WorkDir, "status", "--porcelain", "-uall")
+	cmd := gitCmd(ctx, l.WorkDir, "status", "--porcelain", "-uall")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -470,8 +484,27 @@ type LandResult struct {
 	Cleaned         bool   `json:"cleaned"`
 }
 
-func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
+// gitCmd builds a git subprocess with inherited repository-selection variables stripped.
+// Hooks such as pre-commit export GIT_INDEX_FILE=.git/index; passing that into `git -C <other repo>`
+// makes git resolve the relative path inside linked worktrees (where .git is a file) and fail with ENOTDIR.
+func gitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch name {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+			"GIT_PREFIX", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = env
+	return cmd
+}
+
+func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := gitCmd(ctx, dir, args...)
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
@@ -666,7 +699,7 @@ func LandWorktree(ctx context.Context, homeDir, repoRoot, workDir, branchName, c
 	}
 
 	// Check if wtSHA is already an ancestor of repoSHA (nothing new to merge).
-	if wtSHA == repoSHA || exec.CommandContext(ctx, "git", "-C", repoRoot, "merge-base", "--is-ancestor", wtSHA, repoSHA).Run() == nil {
+	if wtSHA == repoSHA || gitCmd(ctx, repoRoot, "merge-base", "--is-ancestor", wtSHA, repoSHA).Run() == nil {
 		res := LandResult{CommitSHA: repoSHA, AlreadyUpToDate: true}
 		if cleanup {
 			if err := CleanWorktree(ctx, homeDir, repoRoot, workDir, branchName, true); err == nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -503,4 +504,292 @@ func TestP2P3CLISpawnIsolatedAssigneeNoWakeScheduleAndApprovalCommands(t *testin
 	runMain([]string{"--home", homeDir, "schedule", "enable", scs[0].ID})
 	runMain([]string{"--home", homeDir, "schedule", "run", scs[0].ID})
 	runMain([]string{"--home", homeDir, "status"})
+}
+
+func TestSpawnEachHomogeneousShardsAndTeamRetryFailedCLIAndHTTP(t *testing.T) {
+	// 1. Deterministic unit checks on expandSpawnShards guardrails.
+	if _, err := expandSpawnShards("Audit {{item}}", "audit", "only-one"); err == nil {
+		t.Fatal("expected --each with <2 items to be rejected")
+	}
+	if _, err := expandSpawnShards("Audit everything without placeholder", "audit", "modA,modB"); err == nil {
+		t.Fatal("expected --each without {{item}} placeholder to be rejected")
+	}
+	if _, err := expandSpawnShards("Audit {{item}}", "audit", "modA, modA"); err == nil {
+		t.Fatal("expected --each with duplicate expanded shard prompts to be rejected")
+	}
+	shards, err := expandSpawnShards("Audit {{item}} [{{index}}/{{total}}]", "sec", "internal/store, internal/daemon, internal/web")
+	if err != nil || len(shards) != 3 {
+		t.Fatalf("expected 3 expanded shards, got %+v err=%v", shards, err)
+	}
+	if shards[0].Label != "sec-internal-store" || shards[1].Prompt != "Audit internal/daemon [2/3]" {
+		t.Fatalf("unexpected expanded shard metadata: %+v", shards)
+	}
+
+	// 2. End-to-end CLI `spawn --each` inside a team + HTTP & CLI `retry-failed`.
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "shardproj", "--path", workDir, "--sandbox", "none"})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	runMain([]string{"--home", homeDir, "team", "--project", "shardproj", "--label", "audit-lead", "Coordinate 3-shard review"})
+	roots, _ := st.ListRuns(ctx, "", "", 10)
+	if len(roots) != 1 {
+		t.Fatalf("expected 1 root run, got %d", len(roots))
+	}
+	root := roots[0]
+
+	t.Setenv("ENSEMBLE_PROJECT", "shardproj")
+	t.Setenv("ENSEMBLE_RUN_ID", root.ID)
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", root.ID)
+	runMain([]string{"--home", homeDir, "spawn", "--label", "audit", "--each", "pkg/alpha,pkg/beta,pkg/gamma", "Inspect {{item}} invariants"})
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", "")
+	t.Setenv("ENSEMBLE_PROJECT", "")
+
+	peers, err := st.ListTeamPeers(ctx, root.ID)
+	if err != nil || len(peers) != 4 {
+		t.Fatalf("expected root + 3 shards = 4 team peers, got %d err=%v", len(peers), err)
+	}
+	// Mark root, alpha, gamma as Done, and beta as Failed; verify HTTP POST /api/runs/{id}/retry-failed wakes ONLY beta!
+	_ = st.UpdateRunStatus(ctx, root.ID, store.RunDone, "", "", "initial partial summary", "", 0, 10)
+	_ = st.UpdateRunStatus(ctx, peers[1].ID, store.RunDone, "", "", "alpha ok", "", 0, 10)
+	_ = st.UpdateRunStatus(ctx, peers[2].ID, store.RunFailed, "", "", "", "beta timeout", 0, 10)
+	_ = st.UpdateRunStatus(ctx, peers[3].ID, store.RunDone, "", "", "gamma ok", "", 0, 10)
+
+	srv := web.NewServer(st, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Post(ts.URL+"/api/runs/"+root.ID+"/retry-failed", "application/json", strings.NewReader(`{"message":"Resume beta shard"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /retry-failed failed: resp=%v err=%v", resp, err)
+	}
+	var payload struct {
+		Retried int         `json:"retried"`
+		Runs    []store.Run `json:"runs"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	resp.Body.Close()
+	if payload.Retried != 1 || len(payload.Runs) != 1 || payload.Runs[0].ID != peers[2].ID {
+		t.Fatalf("expected HTTP retry-failed to retry only beta (%s), got %+v", peers[2].ID, payload)
+	}
+
+	gotRoot, _ := st.GetRun(ctx, root.ID)
+	gotAlpha, _ := st.GetRun(ctx, peers[1].ID)
+	gotBeta, _ := st.GetRun(ctx, peers[2].ID)
+	gotGamma, _ := st.GetRun(ctx, peers[3].ID)
+	if gotRoot.Status != store.RunIdle {
+		t.Fatalf("expected finished team root returned to RunIdle awaiting retried shard, got %s", gotRoot.Status)
+	}
+	if gotAlpha.Status != store.RunDone || len(gotAlpha.Turns) != 1 || gotGamma.Status != store.RunDone || len(gotGamma.Turns) != 1 {
+		t.Fatalf("expected completed shards alpha & gamma untouched, got alpha=%s(%d) gamma=%s(%d)", gotAlpha.Status, len(gotAlpha.Turns), gotGamma.Status, len(gotGamma.Turns))
+	}
+	if gotBeta.Status != store.RunPending || len(gotBeta.Turns) != 2 {
+		t.Fatalf("expected beta woken to RunPending Turn #2, got status=%s turns=%d", gotBeta.Status, len(gotBeta.Turns))
+	}
+
+	// Also test CLI `ensemble team retry-failed` when another active shard fails.
+	_, _ = st.SteerRun(ctx, peers[3].ID, "Run second pass on gamma")
+	_ = st.UpdateRunStatus(ctx, peers[3].ID, store.RunFailed, "", "", "", "gamma flake", 0, 10)
+	runMain([]string{"--home", homeDir, "team", "retry-failed", "--root", root.ID, "--prompt", "Re-verify gamma"})
+	gotGammaAfter, _ := st.GetRun(ctx, peers[3].ID)
+	if gotGammaAfter.Status != store.RunPending || len(gotGammaAfter.Turns) != 3 {
+		t.Fatalf("expected CLI team retry-failed to wake gamma to RunPending Turn #3, got status=%s turns=%d", gotGammaAfter.Status, len(gotGammaAfter.Turns))
+	}
+}
+
+func TestSpawnEachBoundaryMatrixAndLiveWaitExecution(t *testing.T) {
+	// 1. Newline delimiters, empty entries, custom label template, slug collision dedup, CJK, symbol fallback, and 128-shard ceiling.
+	nlShards, err := expandSpawnShards(
+		"Check {{item}} (#{{index}}/{{total}})",
+		"w-{{index}}-{{item}}",
+		" , alpha \n beta \r\n , gamma , ",
+	)
+	if err != nil || len(nlShards) != 3 {
+		t.Fatalf("expected 3 newline/comma shards, got %+v err=%v", nlShards, err)
+	}
+	if nlShards[0].Label != "w-1-alpha" || nlShards[2].Label != "w-3-gamma" || nlShards[1].Prompt != "Check beta (#2/3)" {
+		t.Fatalf("unexpected custom template shards: %+v", nlShards)
+	}
+
+	// Distinct prompts ("a/b" vs "a-b") whose slugs collide ("a-b") must auto-deduplicate labels!
+	collide, err := expandSpawnShards("Inspect {{item}}", "sec", "a/b, a-b")
+	if err != nil || len(collide) != 2 || collide[0].Label != "sec-a-b" || collide[1].Label != "sec-a-b-2" {
+		t.Fatalf("expected colliding shard slugs deduplicated, got %+v err=%v", collide, err)
+	}
+
+	// CJK and symbol-only shard items.
+	cjkSym, err := expandSpawnShards("Audit {{item}}", "审", "存储引擎, @@@")
+	if err != nil || len(cjkSym) != 2 || cjkSym[0].Label != "审-存储引擎" || cjkSym[1].Label != "审-shard-2" {
+		t.Fatalf("unexpected CJK/symbol shard labels: %+v err=%v", cjkSym, err)
+	}
+
+	// 128 items accepted; 129 items rejected.
+	items128 := make([]string, 128)
+	for i := range items128 {
+		items128[i] = filepath.Join("pkg", string(rune('a'+(i%26))), strconv.Itoa(i))
+	}
+	if ok128, err := expandSpawnShards("Check {{item}}", "b", strings.Join(items128, ",")); err != nil || len(ok128) != 128 {
+		t.Fatalf("expected 128 shards accepted at ceiling, got len=%d err=%v", len(ok128), err)
+	}
+	items129 := append(append([]string(nil), items128...), "pkg/extra/129")
+	if _, err := expandSpawnShards("Check {{item}}", "b", strings.Join(items129, ",")); err == nil {
+		t.Fatal("expected 129 shards (> maxSpawnShards=128) to be rejected")
+	}
+
+	// 2. Live end-to-end `spawn --each --wait` + `team retry-failed --wait --json` against a real running ShellRunner Daemon!
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "waitshards", "--path", workDir, "--sandbox", "none"})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{
+		PollInterval:  20 * time.Millisecond,
+		MaxGlobal:     6,
+		LaunchSpacing: -1,
+	}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(dCtx) }()
+
+	runMain([]string{
+		"--home", homeDir,
+		"spawn", "--project", "waitshards",
+		"--label", "live",
+		"--each", "one,two,three",
+		"--wait", "--timeout", "10s",
+		"echo SHARD_DONE_{{item}}_{{index}}_OF_{{total}}",
+	})
+
+	runs, err := st.ListRuns(context.Background(), "", "", 10)
+	if err != nil || len(runs) != 3 {
+		t.Fatalf("expected 3 finished runs from spawn --each --wait, got %d err=%v", len(runs), err)
+	}
+	seenOutputs := make(map[string]bool)
+	for _, r := range runs {
+		if r.Status != store.RunDone {
+			t.Fatalf("expected shard %s RunDone after --wait, got %s (%s)", r.Label, r.Status, r.LastError)
+		}
+		seenOutputs[strings.TrimSpace(r.Output)] = true
+	}
+	for _, wantOut := range []string{"SHARD_DONE_one_1_OF_3", "SHARD_DONE_two_2_OF_3", "SHARD_DONE_three_3_OF_3"} {
+		if !seenOutputs[wantOut] {
+			t.Fatalf("missing expected shard output %q in %v", wantOut, seenOutputs)
+		}
+	}
+
+	// 3. Exercise `team retry-failed --wait --json` end-to-end when a shard fails initially and succeeds on retry!
+	proj, _ := st.GetProject(context.Background(), "waitshards")
+	flagFile := filepath.Join(workDir, "ready.flag")
+	teamLead, _ := st.CreateRun(context.Background(), store.Run{
+		ProjectID: proj.ID,
+		Mode:      store.RunModeTeam,
+		Label:     "flag-lead",
+		Goal:      "echo LEAD_INIT",
+	})
+	flakyChild, _ := st.CreateRun(context.Background(), store.Run{
+		ProjectID:   proj.ID,
+		ParentRunID: teamLead.ID,
+		Depth:       1,
+		Mode:        store.RunModeSolo,
+		Label:       "flaky-child",
+		Goal:        "test -f " + flagFile + " && echo CHILD_RECOVERED",
+	})
+	d.Notify()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := st.GetRun(context.Background(), flakyChild.ID)
+		if got.Status == store.RunFailed {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got, _ := st.GetRun(context.Background(), flakyChild.ID); got.Status != store.RunFailed {
+		t.Fatalf("expected flakyChild to fail before ready.flag exists, got %s", got.Status)
+	}
+
+	if err := os.WriteFile(flagFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runMain([]string{
+		"--home", homeDir,
+		"team", "retry-failed",
+		"--root", teamLead.ID,
+		"--prompt", "test -f " + flagFile + " && echo CHILD_RECOVERED",
+		"--wait", "--timeout", "10s",
+		"--json",
+	})
+	d.Notify()
+
+	recoveredChild, _ := st.GetRun(context.Background(), flakyChild.ID)
+	if (recoveredChild.Status != store.RunIdle && recoveredChild.Status != store.RunDone) || !strings.Contains(recoveredChild.Output, "CHILD_RECOVERED") {
+		t.Fatalf("expected flakyChild recovered via CLI team retry-failed --wait, got status=%s out=%q", recoveredChild.Status, recoveredChild.Output)
+	}
+}
+
+func TestCrossRepoChiefDelegationCLIAndAuditPost(t *testing.T) {
+	homeDir := t.TempDir()
+	homeRepo := t.TempDir()
+	subRepo := t.TempDir()
+
+	runMain([]string{"--home", homeDir, "init"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "ai-home", "--path", homeRepo, "--sandbox", "readonly"})
+	runMain([]string{"--home", homeDir, "project", "add", "--name", "agent-peer", "--path", subRepo, "--sandbox", "readonly"})
+
+	st, err := store.Open(homeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	// Create parent ai-home Chief, then invoke `ensemble chief --project agent-peer ...` from inside its env!
+	runMain([]string{"--home", homeDir, "chief", "--project", "ai-home", "Coordinate cross-repo audit"})
+	homeProj, _ := st.GetProject(ctx, "ai-home")
+	homeChief, err := st.GetProjectChief(ctx, homeProj.ID)
+	if err != nil {
+		t.Fatalf("expected ai-home standing chief, err=%v", err)
+	}
+
+	t.Setenv("ENSEMBLE_RUN_ID", homeChief.ID)
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", homeChief.ID)
+	t.Setenv("ENSEMBLE_PROJECT", "ai-home")
+	runMain([]string{"--home", homeDir, "chief", "--project", "agent-peer", "Audit daemon shutdown latency"})
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	t.Setenv("ENSEMBLE_ROOT_RUN_ID", "")
+	t.Setenv("ENSEMBLE_PROJECT", "")
+
+	subProj, _ := st.GetProject(ctx, "agent-peer")
+	subChief, err := st.GetProjectChief(ctx, subProj.ID)
+	if err != nil || subChief.Mode != store.RunModeChief || !strings.Contains(subChief.Label, "常驻组长") {
+		t.Fatalf("expected sub-repo standing chief created, got %+v err=%v", subChief, err)
+	}
+
+	posts, err := st.ListTeamPosts(ctx, homeChief.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundAudit bool
+	for _, p := range posts {
+		if p.Tag == "cross-repo" && p.NoWake && p.Ref == subChief.ID {
+			foundAudit = true
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected cross-repo audit post referencing %s on caller board, got %+v", subChief.ID, posts)
+	}
 }

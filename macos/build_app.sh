@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# [INPUT]: 依赖 scripts/build.sh、macos/Sources/main.swift、macos/scripts/generate_icon.swift 及系统 swiftc/iconutil/codesign
+# [OUTPUT]: 编译并签名生成 dist/Agent Ensemble.app 与 /Applications/Agent Ensemble.app 原生桌面应用包
+# [POS]: macos/ 的桌面端一键构建、内嵌二进制装配与重签名发布脚本
+# [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"

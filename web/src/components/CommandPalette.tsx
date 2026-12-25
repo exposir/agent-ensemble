@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、react-dom、motion/react、lucide-react、../lib/api 与 ../store/use-ensemble-store
+// [OUTPUT]: 导出 CommandPalette 全局命令面板（⌘K）组件
+// [POS]: web/src/components 的键盘优先检索与动作派发浮层，支持秒级跳转工作区、会话、视图模式与审批开关
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, motion } from "motion/react";

@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 clsx、tailwind-merge 与 ../types 中的 Run / RunStatus 类型
+// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns 等纯函数
+// [POS]: web/src/lib 的无副作用通用工具库，供全部视图组件与拓扑布局引擎共享
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 

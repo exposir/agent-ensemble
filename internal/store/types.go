@@ -1,3 +1,7 @@
+// [INPUT]: 依赖标准库 time
+// [OUTPUT]: 导出 Project、Run、RunTurn、Post、TeamTask、Approval、Schedule、Meter、OverviewStats 及状态枚举常量
+// [POS]: internal/store 的单一领域模型定义源，供存储层、守护进程、运行器与 Web 控制平面共享
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
 import "time"
@@ -11,8 +15,9 @@ const (
 type RunMode string
 
 const (
-	RunModeTeam RunMode = "team"
-	RunModeSolo RunMode = "solo"
+	RunModeChief RunMode = "chief"
+	RunModeTeam  RunMode = "team"
+	RunModeSolo  RunMode = "solo"
 )
 
 type SandboxMode string
@@ -194,20 +199,31 @@ type Approval struct {
 	CreatedAt    time.Time      `json:"created_at"`
 }
 
-// Schedule queues recurring autonomous goals (e.g. daily digests, multi-repo health sweeps).
+type ScheduleTrigger string
+
+const (
+	TriggerTimer     ScheduleTrigger = "timer"
+	TriggerGitChange ScheduleTrigger = "git_change"
+)
+
+// Schedule queues recurring or signal-gated autonomous goals (e.g. git_change commit reviews, daily digests).
 type Schedule struct {
-	ID          string      `json:"id"`
-	ProjectID   string      `json:"project_id"`
-	Name        string      `json:"name"`
-	IntervalSec int         `json:"interval_sec"`
-	Label       string      `json:"label,omitempty"`
-	SandboxMode SandboxMode `json:"sandbox_mode,omitempty"`
-	Goal        string      `json:"goal"`
-	VerifyCmd   string      `json:"verify_cmd,omitempty"`
-	Enabled     bool        `json:"enabled"`
-	LastRunAt   *time.Time  `json:"last_run_at,omitempty"`
-	NextRunAt   time.Time   `json:"next_run_at"`
-	CreatedAt   time.Time   `json:"created_at"`
+	ID             string          `json:"id"`
+	ProjectID      string          `json:"project_id"`
+	Name           string          `json:"name"`
+	IntervalSec    int             `json:"interval_sec"`
+	Label          string          `json:"label,omitempty"`
+	SandboxMode    SandboxMode     `json:"sandbox_mode,omitempty"`
+	TriggerMode    ScheduleTrigger `json:"trigger_mode,omitempty"`
+	LastSeenSHA    string          `json:"last_seen_sha,omitempty"`
+	TargetMode     RunMode         `json:"target_mode,omitempty"`
+	DailyBudgetUSD float64         `json:"daily_budget_usd,omitempty"`
+	Goal           string          `json:"goal"`
+	VerifyCmd      string          `json:"verify_cmd,omitempty"`
+	Enabled        bool            `json:"enabled"`
+	LastRunAt      *time.Time      `json:"last_run_at,omitempty"`
+	NextRunAt      time.Time       `json:"next_run_at"`
+	CreatedAt      time.Time       `json:"created_at"`
 }
 
 // Meter gives the live model objective resource telemetry without prescribing behavior.

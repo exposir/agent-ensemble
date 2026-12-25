@@ -1,3 +1,7 @@
+// [INPUT]: 依赖标准库 os（ReadAt 文件偏移读取）、encoding/json、sync 与 unix 套接字系统调用
+// [OUTPUT]: 导出 LiveTailTracker 增量日志游标追踪器、WakeSocketPath 与 NotifyDaemonSocket 唤醒客户端
+// [POS]: internal/daemon 的低开销 I/O 加速层，以 O(Δbytes) 增量解析活跃流日志并提供跨进程亚毫秒唤醒通道
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
 import (

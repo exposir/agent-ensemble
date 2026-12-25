@@ -1,3 +1,7 @@
+// [INPUT]: 依赖浏览器 fetch API 与 ../types 全量后端响应契约类型
+// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）
+// [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误提取与 Slim 概览请求头注入
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   Approval,
   ApprovalMode,
@@ -10,6 +14,7 @@ import type {
   Run,
   RunMode,
   SandboxMode,
+  Schedule,
   StateFileResponse,
   TeamTask,
 } from "../types";
@@ -67,6 +72,25 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  dispatchToChief: (
+    projectId: string,
+    payload: {
+      message: string;
+      agent_cli?: string;
+      model?: string;
+      sandbox_mode?: SandboxMode;
+      verify_cmd?: string;
+    },
+  ) =>
+    requestJSON<{ run: Run; created: boolean; queued_to_mailbox: boolean }>(
+      `/api/projects/${encodeURIComponent(projectId)}/chief`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
+
   steerRun: (id: string, message: string) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}/steer`, {
       method: "POST",
@@ -84,6 +108,16 @@ export const api = {
     requestJSON<{ status: string; closed: number }>(
       `/api/runs/${encodeURIComponent(id)}/close`,
       { method: "POST" },
+    ),
+
+  retryFailedTeam: (id: string, message = "") =>
+    requestJSON<{ retried: number; runs: Run[] }>(
+      `/api/runs/${encodeURIComponent(id)}/retry-failed`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message }),
+      },
     ),
 
   createTask: (payload: {
@@ -178,6 +212,29 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ project: projectName, content }),
     }),
+
+  createSchedule: (payload: {
+    project_id: string;
+    name: string;
+    interval_sec: number;
+    sandbox_mode?: SandboxMode;
+    trigger_mode?: "timer" | "git_change";
+    target_mode?: RunMode;
+    daily_budget_usd?: number;
+    goal: string;
+    verify_cmd?: string;
+  }) =>
+    requestJSON<Schedule>("/api/schedules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteSchedule: (id: string) =>
+    requestJSON<{ status: string }>(
+      `/api/schedules/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
 
   triggerSchedule: (id: string, action: "run" | "toggle") =>
     requestJSON<unknown>(

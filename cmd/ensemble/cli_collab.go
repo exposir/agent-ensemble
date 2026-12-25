@@ -1,0 +1,480 @@
+// [INPUT]: 依赖 internal/store、internal/daemon、internal/guard、internal/runner、internal/sandbox、internal/web 与信号监听库
+// [OUTPUT]: 提供黑板通信、Auto/手动审批网关、STATE.md、定时调度与守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
+// [POS]: cmd/ensemble 的协作治理与宿主服务入口，负责启动 HTTP/SSE 控制平面与后台 Daemon 主循环
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/exposir/agent-ensemble/internal/daemon"
+	"github.com/exposir/agent-ensemble/internal/guard"
+	"github.com/exposir/agent-ensemble/internal/runner"
+	"github.com/exposir/agent-ensemble/internal/sandbox"
+	"github.com/exposir/agent-ensemble/internal/store"
+	"github.com/exposir/agent-ensemble/internal/web"
+)
+
+func cmdPost(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("post", flag.ExitOnError)
+	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
+	rootID := fs.String("root", os.Getenv("ENSEMBLE_ROOT_RUN_ID"), "optional root run ID")
+	channel := fs.String("channel", "", "channel name (defaults to team:<root> or global)")
+	toRun := fs.String("to", "", "optional target teammate run/label")
+	kind := fs.String("kind", "post", "entry kind (post|hypothesis|critique|rebuttal|decision)")
+	tag := fs.String("tag", "", "optional free-form tag (e.g. finding, decision, blocker)")
+	ref := fs.String("ref", "", "optional evidence ref (file:line, commit, URL)")
+	body := fs.String("body", "", "message body")
+	_ = fs.Parse(args)
+	if *body == "" && fs.NArg() > 0 {
+		*body = strings.Join(fs.Args(), " ")
+	}
+	var pid string
+	if *projName != "" {
+		if p, err := st.GetProject(ctx, *projName); err == nil {
+			pid = p.ID
+		}
+	}
+	from := os.Getenv("ENSEMBLE_RUN_ID")
+	if from == "" {
+		from = "human"
+	} else if r, err := st.GetRun(ctx, from); err == nil && r.Label != "" {
+		from = fmt.Sprintf("%s(%s)", r.Label, r.ID)
+	}
+	ch := *channel
+	if ch == "" {
+		if *rootID != "" {
+			ch = "team:" + *rootID
+		} else {
+			ch = "global"
+		}
+	}
+	p, err := st.PostMessage(ctx, store.Post{
+		ProjectID: pid,
+		RootRunID: *rootID,
+		Channel:   ch,
+		FromRun:   from,
+		ToRun:     *toRun,
+		Kind:      *kind,
+		Tag:       *tag,
+		Ref:       *ref,
+		Body:      *body,
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	fmt.Printf("#%d\n", p.Seq)
+}
+
+func cmdBoard(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("board", flag.ExitOnError)
+	projName := fs.String("project", "", "project filter")
+	rootID := fs.String("root", "", "filter to a specific root run's team debate stream")
+	channel := fs.String("channel", "", "channel filter")
+	tag := fs.String("tag", "", "tag filter")
+	grep := fs.String("grep", "", "substring search across body/ref/tag")
+	since := fs.Int64("since", 0, "since seq")
+	tail := fs.Int("tail", 30, "limit")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+	var (
+		posts []store.Post
+		err   error
+	)
+	if *rootID != "" {
+		posts, err = st.ListTeamPosts(ctx, *rootID)
+	} else {
+		var pid string
+		if *projName != "" {
+			if p, gerr := st.GetProject(ctx, *projName); gerr == nil {
+				pid = p.ID
+			}
+		}
+		posts, err = st.ListPosts(ctx, pid, *channel, *tag, *grep, *since, *tail)
+	}
+	if err != nil {
+		fatal("%v", err)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(posts, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	for _, p := range posts {
+		tagStr := ""
+		if p.Tag != "" && p.Tag != p.Kind {
+			tagStr = "#" + p.Tag + " "
+		}
+		arrow := ""
+		if p.ToRun != "" {
+			arrow = " -> " + p.ToRun
+		}
+		fmt.Printf("#%-4d [%-10s] %s%s %s%s", p.Seq, p.Kind, p.FromRun, arrow, tagStr, p.Body)
+		if p.Ref != "" {
+			fmt.Printf("  (ref: %s)", p.Ref)
+		}
+		fmt.Println()
+	}
+}
+
+func cmdApprove(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("approve", flag.ExitOnError)
+	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
+	category := fs.String("category", "external_write", "category (external_write|destructive_op|arch_choice|other)")
+	title := fs.String("title", "", "short approval title")
+	contextStr := fs.String("context", "", "concise context for human decision")
+	options := fs.String("options", "", "pipe-separated options (e.g. 'A (Recommended): ...|B: ...')")
+	recommend := fs.String("recommend", "A", "single recommended option")
+	execCmd := fs.String("exec", "", "optional command for the HOST to execute upon human approval")
+	execDir := fs.String("dir", "", "working dir for --exec (defaults to current directory)")
+	waitFlag := fs.Bool("wait", false, "block until human decides and return JSON result")
+	timeout := fs.Duration("timeout", 24*time.Hour, "wait timeout")
+	_ = fs.Parse(args)
+
+	if *title == "" && fs.NArg() > 0 {
+		*title = strings.Join(fs.Args(), " ")
+	}
+	var pid string
+	if *projName != "" {
+		if p, err := st.GetProject(ctx, *projName); err == nil {
+			pid = p.ID
+		}
+	}
+	if *execCmd != "" && *execDir == "" {
+		*execDir, _ = os.Getwd()
+	}
+	var optList []string
+	if *options != "" {
+		for _, o := range strings.Split(*options, "|") {
+			if s := strings.TrimSpace(o); s != "" {
+				optList = append(optList, s)
+			}
+		}
+	}
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID:   pid,
+		RunID:       os.Getenv("ENSEMBLE_RUN_ID"),
+		Category:    *category,
+		Title:       *title,
+		Context:     *contextStr,
+		Options:     optList,
+		Recommended: *recommend,
+		ExecCmd:     *execCmd,
+		ExecDir:     *execDir,
+	})
+	if err != nil {
+		fatal("%v", err)
+	}
+	if st.GetApprovalMode(ctx) == store.ApprovalModeAuto {
+		dec := guard.EvaluateAutoApproval(apr)
+		if !dec.Allow {
+			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalRejected, dec.Decision, dec.Reason, "")
+		} else if apr.ExecCmd == "" {
+			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalApproved, dec.Decision, dec.Reason, "")
+		} else if os.Getenv("ENSEMBLE_RUN_ID") == "" {
+			out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
+			if execErr != nil {
+				out = strings.TrimSpace(out + "\n(host exec error: " + execErr.Error() + ")")
+			}
+			_, _ = st.DecideApproval(ctx, apr.ID, store.ApprovalApproved, dec.Decision, dec.Reason, out)
+		}
+	}
+	if !*waitFlag {
+		fmt.Println(apr.ID)
+		return
+	}
+
+	deadline := time.Now().Add(*timeout)
+	for {
+		cur, err := st.GetApproval(ctx, apr.ID)
+		if err != nil {
+			fatal("%v", err)
+		}
+		if cur.Status != store.ApprovalPending {
+			b, _ := json.MarshalIndent(cur, "", "  ")
+			fmt.Println(string(b))
+			if cur.Status == store.ApprovalRejected {
+				os.Exit(2)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			fatal("timed out waiting for approval %s", apr.ID)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+func cmdConfig(ctx context.Context, st *store.Store, args []string) {
+	if len(args) == 0 {
+		fmt.Printf("approval_mode=%s\n", st.GetApprovalMode(ctx))
+		return
+	}
+	switch args[0] {
+	case "approval-mode":
+		if len(args) == 1 {
+			fmt.Println(st.GetApprovalMode(ctx))
+			return
+		}
+		mode := store.ApprovalMode(strings.ToLower(strings.TrimSpace(args[1])))
+		if err := st.SetApprovalMode(ctx, mode); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("approval_mode=%s\n", mode)
+	default:
+		fatal("unknown config key: %s (expected approval-mode)", args[0])
+	}
+}
+
+func cmdInbox(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("inbox", flag.ExitOnError)
+	all := fs.Bool("all", false, "show decided approvals too")
+	_ = fs.Parse(args)
+	status := store.ApprovalPending
+	if *all {
+		status = ""
+	}
+	list, err := st.ListApprovals(ctx, status, 50)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if len(list) == 0 {
+		fmt.Println("Approval inbox is clear.")
+		return
+	}
+	for _, a := range list {
+		fmt.Printf("[%s] %s (%s) — %s\n  run=%s recommend=%s\n", a.Status, a.ID, a.Category, a.Title, a.RunID, a.Recommended)
+		if a.Context != "" {
+			fmt.Printf("  context: %s\n", a.Context)
+		}
+		if a.ExecCmd != "" {
+			fmt.Printf("  host_exec: `%s` (dir: %s)\n", a.ExecCmd, a.ExecDir)
+		}
+	}
+}
+
+func cmdDecide(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("decide")
+	if len(args) < 1 {
+		fatal("usage: ensemble decide <apr_id> --approve|--reject [--choice X] [--note ...]")
+	}
+	id := args[0]
+	fs := flag.NewFlagSet("decide", flag.ExitOnError)
+	approve := fs.Bool("approve", false, "approve request")
+	reject := fs.Bool("reject", false, "reject request")
+	choice := fs.String("choice", "", "chosen option")
+	note := fs.String("note", "", "decision note")
+	_ = fs.Parse(args[1:])
+
+	apr, err := st.GetApproval(ctx, id)
+	if err != nil {
+		fatal("%v", err)
+	}
+	status := store.ApprovalApproved
+	if *reject {
+		status = store.ApprovalRejected
+	} else if !*approve {
+		fatal("specify --approve or --reject")
+	}
+	if *choice == "" {
+		if status == store.ApprovalApproved && apr.Recommended != "" {
+			*choice = apr.Recommended
+		} else {
+			*choice = string(status)
+		}
+	}
+
+	var execOut string
+	if status == store.ApprovalApproved && apr.ExecCmd != "" {
+		out, execErr := sandbox.ExecuteApprovedOnHost(ctx, apr.ExecDir, apr.ExecCmd)
+		execOut = out
+		if execErr != nil {
+			execOut = strings.TrimSpace(out + "\n(host exec error: " + execErr.Error() + ")")
+		}
+	}
+
+	out, err := st.DecideApproval(ctx, id, status, *choice, *note, execOut)
+	if err != nil {
+		fatal("%v", err)
+	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
+	fmt.Printf("Approval %s -> %s (%s)\n", out.ID, out.Status, out.Decision)
+	if out.ExecOutput != "" {
+		fmt.Printf("Host exec output:\n%s\n", out.ExecOutput)
+	}
+}
+
+func cmdState(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("state", flag.ExitOnError)
+	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
+	pathOnly := fs.Bool("path", false, "print only file path")
+	_ = fs.Parse(args)
+	proj, err := resolveProject(ctx, st, *projName)
+	if err != nil {
+		fatal("%v", err)
+	}
+	path, err := st.EnsureStateFile(proj)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if *pathOnly {
+		fmt.Println(path)
+		return
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fatal("%v", err)
+	}
+	fmt.Printf("# Path: %s\n\n%s", path, string(b))
+}
+
+func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
+	if len(args) == 0 {
+		fatal("usage: ensemble schedule <add|list|enable|disable|run>")
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("schedule add", flag.ExitOnError)
+		projName := fs.String("project", "", "project name or ID")
+		name := fs.String("name", "", "schedule name")
+		every := fs.Duration("every", time.Hour, "run interval (min 1m)")
+		label := fs.String("label", "", "optional label")
+		sb := fs.String("sandbox", "readonly", "sandbox mode")
+		goal := fs.String("goal", "", "recurring goal")
+		verify := fs.String("verify", "", "optional verify command")
+		_ = fs.Parse(args[1:])
+		proj, err := resolveProject(ctx, st, *projName)
+		if err != nil {
+			fatal("%v", err)
+		}
+		sc, err := st.CreateSchedule(ctx, store.Schedule{
+			ProjectID:   proj.ID,
+			Name:        *name,
+			IntervalSec: int(every.Seconds()),
+			Label:       *label,
+			SandboxMode: store.SandboxMode(*sb),
+			Goal:        *goal,
+			VerifyCmd:   *verify,
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Created schedule %s (%s) every %ds next=%s\n", sc.ID, sc.Name, sc.IntervalSec, sc.NextRunAt.Format(time.RFC3339))
+	case "list":
+		list, err := st.ListSchedules(ctx)
+		if err != nil {
+			fatal("%v", err)
+		}
+		for _, sc := range list {
+			fmt.Printf("%-13s enabled=%-5v every=%-6ds next=%s  %s\n",
+				sc.ID, sc.Enabled, sc.IntervalSec, sc.NextRunAt.Format(time.RFC3339), sc.Name)
+		}
+	case "enable", "disable":
+		if len(args) < 2 {
+			fatal("usage: ensemble schedule %s <schedule_id>", args[0])
+		}
+		if err := st.SetScheduleEnabled(ctx, args[1], args[0] == "enable"); err != nil {
+			fatal("%v", err)
+		}
+		fmt.Printf("Schedule %s %sd\n", args[1], args[0])
+	case "run":
+		if len(args) < 2 {
+			fatal("usage: ensemble schedule run <schedule_id>")
+		}
+		sc, err := st.GetSchedule(ctx, args[1])
+		if err != nil {
+			fatal("%v", err)
+		}
+		r, err := st.CreateRun(ctx, store.Run{
+			ProjectID:   sc.ProjectID,
+			Label:       "manual:" + sc.Name,
+			Goal:        sc.Goal,
+			SandboxMode: sc.SandboxMode,
+			VerifyCmd:   sc.VerifyCmd,
+			Priority:    60,
+			CreatedBy:   "schedule:" + sc.ID,
+		})
+		if err != nil {
+			fatal("%v", err)
+		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
+		fmt.Println(r.ID)
+	default:
+		fatal("unknown schedule subcommand: %s", args[0])
+	}
+}
+
+func cmdDaemon(st *store.Store, args []string) {
+	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:7337", "HTTP control plane listen address (empty to disable)")
+	runnerName := fs.String("runner", "peer", "worker runner backend (peer|claude|shell)")
+	interval := fs.Duration("interval", 1*time.Second, "poll interval")
+	maxGlobal := fs.Int("max-global", 8, "max concurrent runs globally")
+	_ = fs.Parse(args)
+
+	var r runner.Runner
+	switch *runnerName {
+	case "peer":
+		r = runner.NewPeerRunner()
+	case "claude":
+		r = runner.NewClaudeRunner()
+	case "shell":
+		r = runner.NewShellRunner()
+	default:
+		fatal("unknown runner %q (use peer|claude|shell)", *runnerName)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	d := daemon.New(st, r, daemon.Config{
+		PollInterval: *interval,
+		MaxGlobal:    *maxGlobal,
+	}, log.Default())
+
+	if *addr != "" {
+		srv := web.NewServer(st, d)
+		go func() {
+			log.Printf("[ensemble-web] Control plane & Approval Inbox -> http://%s", *addr)
+			if err := srv.ListenAndServe(ctx, *addr); err != nil {
+				log.Printf("[ensemble-web] error: %v", err)
+			}
+		}()
+	}
+
+	if err := d.Run(ctx); err != nil {
+		fatal("daemon: %v", err)
+	}
+}
+
+func cmdStatus(ctx context.Context, st *store.Store, args []string) {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+	stats, err := st.Stats(ctx)
+	if err != nil {
+		fatal("%v", err)
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(stats, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	fmt.Printf("Agent Ensemble Home : %s\n", st.HomeDir())
+	fmt.Printf("Projects            : %d\n", stats.Projects)
+	fmt.Printf("Runs                : pending=%d running=%d waiting_approval=%d done=%d failed=%d\n",
+		stats.PendingRuns, stats.RunningRuns, stats.WaitingRuns, stats.DoneRuns, stats.FailedRuns)
+	fmt.Printf("Pending Approvals   : %d\n", stats.PendingApprovals)
+	fmt.Printf("Board Posts         : %d\n", stats.TotalPosts)
+	fmt.Printf("Enabled Schedules   : %d\n", stats.EnabledSchedules)
+	fmt.Printf("Total Spend (USD)   : $%.4f\n", stats.TotalSpendUSD)
+}

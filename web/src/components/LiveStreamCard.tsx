@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/utils 与 ../types
+// [OUTPUT]: 导出 LiveStreamCard 运行期实时工具流与标准输出终端折叠卡片
+// [POS]: web/src/components 的实时执行流观察窗，挂载于活跃会话最新一轮底部并展示流式输出
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {

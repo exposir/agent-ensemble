@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、lucide-react、../lib/api、../types、../store/use-toast-store 与 ./ui/primitives
+// [OUTPUT]: 导出 ApprovalCard 审批门禁决策卡片组件（支持完整态与抽屉紧凑态）
+// [POS]: web/src/components 的安全审批交互单元，供 CenterWorkspace、RightInspector 与 TopologyInspectorDrawer 复用
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useState } from "react";
 import { Check, ShieldAlert, Terminal, X } from "lucide-react";
 

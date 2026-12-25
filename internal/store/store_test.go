@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -520,5 +521,286 @@ func TestP2P3TransactionalQuiescenceBroadcastPopAndWorktreePathClear(t *testing.
 	_ = st.SetScheduleEnabled(ctx, sc.ID, false)
 	if due, err := st.PopDueSchedules(ctx, time.Now().UTC()); err != nil || len(due) != 0 {
 		t.Fatalf("disabled schedule must not pop, got %+v err=%v", due, err)
+	}
+}
+
+func TestRateLimitCooldownExclusionTerminalRequeueGuardAndRetryFailedMatrix(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	proj, err := st.UpsertProject(ctx, Project{
+		Name:        "retry-matrix",
+		Path:        t.TempDir(),
+		MaxParallel: 4,
+		MaxDepth:    3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ClaimNextRunExcluding skips cooling high-priority run without mutating it, claims lower-priority ready run,
+	//    and claims the high-priority run as soon as its cooldown expires.
+	coolingHi, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Label: "hi-cooling", Goal: "hi", Priority: 99})
+	readyLo, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Label: "lo-ready", Goal: "lo", Priority: 40})
+
+	claimed1, err := st.ClaimNextRunExcluding(ctx, "slot-1", []string{coolingHi.ID})
+	if err != nil || claimed1 == nil || claimed1.ID != readyLo.ID {
+		t.Fatalf("expected ClaimNextRunExcluding to skip cooling run %s and claim %s, got %+v err=%v", coolingHi.ID, readyLo.ID, claimed1, err)
+	}
+	// When only coolingHi remains pending and is still excluded, returns (nil, nil).
+	if none, err := st.ClaimNextRunExcluding(ctx, "slot-2", []string{coolingHi.ID}); err != nil || none != nil {
+		t.Fatalf("expected nil claim while sole pending run is cooling, got %+v err=%v", none, err)
+	}
+	// Once cooldown clears, coolingHi is claimed immediately.
+	claimed2, err := st.ClaimNextRunExcluding(ctx, "slot-2", nil)
+	if err != nil || claimed2 == nil || claimed2.ID != coolingHi.ID {
+		t.Fatalf("expected coolingHi %s claimed after cooldown, got %+v err=%v", coolingHi.ID, claimed2, err)
+	}
+
+	// 2. RequeueRateLimitedRun preserves worktree/branch/Turn #1, accumulates token & cost metrics,
+	//    and strictly refuses to resurrect a run that was concurrently cancelled or marked done!
+	_ = st.UpdateRunStatus(ctx, coolingHi.ID, RunRunning, "/tmp/wt/hi", "ensemble/hi", "", "", 0, 0)
+	requeued, err := st.RequeueRateLimitedRun(ctx, coolingHi.ID, "/tmp/wt/hi", "ensemble/hi", "[429 backoff 2s]", 0.05, 1200, 300, 450)
+	if err != nil || !requeued {
+		t.Fatalf("expected RequeueRateLimitedRun=true on running run, got %v err=%v", requeued, err)
+	}
+	afterReq, _ := st.GetRun(ctx, coolingHi.ID)
+	if afterReq.Status != RunPending || afterReq.ClaimedBy != "" || afterReq.WorktreePath != "/tmp/wt/hi" || afterReq.BranchName != "ensemble/hi" {
+		t.Fatalf("unexpected run state after RequeueRateLimitedRun: %+v", afterReq)
+	}
+	if len(afterReq.Turns) != 1 || afterReq.CostUSD != 0.05 || afterReq.InputTokens != 1200 || afterReq.OutputTokens != 300 || afterReq.DurationMS != 450 {
+		t.Fatalf("expected Turn #1 preserved and metrics accumulated, got turns=%d cost=%v in=%d out=%d dur=%d",
+			len(afterReq.Turns), afterReq.CostUSD, afterReq.InputTokens, afterReq.OutputTokens, afterReq.DurationMS)
+	}
+
+	// Concurrently cancel coolingHi -> RequeueRateLimitedRun MUST return false and keep RunCancelled!
+	_ = st.UpdateRunStatus(ctx, coolingHi.ID, RunCancelled, "", "", "", "cancelled by human", 0, 0)
+	if resurrected, err := st.RequeueRateLimitedRun(ctx, coolingHi.ID, "/tmp/wt/hi", "ensemble/hi", "[late 429]", 0.01, 10, 10, 20); err != nil || resurrected {
+		t.Fatalf("RequeueRateLimitedRun must NEVER resurrect a cancelled run! got resurrected=%v err=%v", resurrected, err)
+	}
+	_ = st.UpdateRunStatus(ctx, readyLo.ID, RunDone, "", "", "ok", "", 0, 10)
+
+	// 3. RetryFailedTeamRuns matrix:
+	//    - Team with:
+	//        * doneShard (RunDone) -> untouched
+	//        * cancelledShard (RunCancelled) -> untouched (human cancellation is respected!)
+	//        * crashedShard (RunFailed after running) -> steered to Turn #2
+	//        * blockedDownstream (RunFailed via "blocked by dependency ...", never ran Turn #1) -> re-armed on Turn #1!
+	//        * task1 (TaskFailed) + task2 (blocked_by=[task1], cascaded to TaskFailed) -> BOTH reopened to TaskOpen!
+	//    - Invoked by passing a CHILD run ID (`crashedShard.ID`) to verify automatic root resolution.
+	teamRoot, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Mode: RunModeTeam, Label: "lead", Goal: "audit all", Status: RunDone})
+	doneShard, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: teamRoot.ID, Depth: 1, Label: "done-shard", Goal: "g1", Status: RunDone})
+	cancelledShard, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: teamRoot.ID, Depth: 1, Label: "cancelled-shard", Goal: "g2", Status: RunCancelled, LastError: "cancelled by human"})
+	crashedShard, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: teamRoot.ID, Depth: 1, Label: "crashed-shard", Goal: "g3", Status: RunRunning})
+	_ = st.UpdateRunStatus(ctx, crashedShard.ID, RunFailed, "/tmp/wt/crashed", "ensemble/crashed", "partial log", "exit status 1", 0.02, 50)
+
+	blockedDownstream, _ := st.CreateRun(ctx, Run{
+		ProjectID:   proj.ID,
+		ParentRunID: teamRoot.ID,
+		Depth:       1,
+		Label:       "downstream-verifier",
+		Goal:        "verify g3 output",
+		DependsOn:   []string{crashedShard.ID},
+	})
+	// ClaimNextRun transitions blockedDownstream -> RunFailed ("blocked by dependency ...") without executing Turn #1.
+	_, _ = st.ClaimNextRun(ctx, "slot-prop")
+	gotBlockedBefore, _ := st.GetRun(ctx, blockedDownstream.ID)
+	if gotBlockedBefore.Status != RunFailed || !strings.HasPrefix(gotBlockedBefore.LastError, "blocked by ") {
+		t.Fatalf("expected blockedDownstream marked failed by dependency propagation, got %+v", gotBlockedBefore)
+	}
+
+	t1, _ := st.CreateTeamTask(ctx, TeamTask{RootRunID: teamRoot.ID, ProjectID: proj.ID, Title: "Produce g3", Status: TaskFailed, OwnerRunID: crashedShard.ID, Result: "crashed"})
+	t2, _ := st.CreateTeamTask(ctx, TeamTask{RootRunID: teamRoot.ID, ProjectID: proj.ID, Title: "Verify g3", BlockedBy: []string{t1.ID}})
+	if cascaded, _ := st.FailUnsatisfiableTasks(ctx, teamRoot.ID); cascaded != 1 {
+		t.Fatalf("expected 1 cascaded failed task, got %d", cascaded)
+	}
+
+	// Trigger RetryFailedTeamRuns using CHILD ID (crashedShard.ID) and empty prompt (verifying DefaultRetryFailedPrompt).
+	retried, err := st.RetryFailedTeamRuns(ctx, crashedShard.ID, "", "")
+	if err != nil || len(retried) != 2 {
+		t.Fatalf("expected 2 retried shards (crashed + blockedDownstream), got %d (%+v) err=%v", len(retried), retried, err)
+	}
+
+	rRoot, _ := st.GetRun(ctx, teamRoot.ID)
+	rDone, _ := st.GetRun(ctx, doneShard.ID)
+	rCanc, _ := st.GetRun(ctx, cancelledShard.ID)
+	rCrash, _ := st.GetRun(ctx, crashedShard.ID)
+	rBlock, _ := st.GetRun(ctx, blockedDownstream.ID)
+
+	if rRoot.Status != RunIdle {
+		t.Fatalf("expected finished teamRoot reopened to RunIdle, got %s", rRoot.Status)
+	}
+	if rDone.Status != RunDone || len(rDone.Turns) != 1 {
+		t.Fatalf("expected doneShard untouched, got status=%s turns=%d", rDone.Status, len(rDone.Turns))
+	}
+	if rCanc.Status != RunCancelled || len(rCanc.Turns) != 1 {
+		t.Fatalf("expected cancelledShard untouched, got status=%s turns=%d", rCanc.Status, len(rCanc.Turns))
+	}
+	if rCrash.Status != RunPending || len(rCrash.Turns) != 2 || rCrash.Turns[1].Prompt != DefaultRetryFailedPrompt || rCrash.WorktreePath != "/tmp/wt/crashed" {
+		t.Fatalf("expected crashedShard steered to Turn #2 with default prompt & preserved worktree, got %+v", rCrash)
+	}
+	if rBlock.Status != RunPending || len(rBlock.Turns) != 1 || rBlock.LastError != "" {
+		t.Fatalf("expected un-executed blockedDownstream re-armed cleanly on Turn #1, got status=%s turns=%d err=%q", rBlock.Status, len(rBlock.Turns), rBlock.LastError)
+	}
+	// Verify ClaimNextRun claims crashedShard FIRST and keeps blockedDownstream waiting on DependsOn!
+	nextClaim, err := st.ClaimNextRun(ctx, "slot-retry")
+	if err != nil || nextClaim == nil || nextClaim.ID != crashedShard.ID {
+		t.Fatalf("expected crashedShard claimed while blockedDownstream waits on DependsOn, got %+v err=%v", nextClaim, err)
+	}
+	if stillWaiting, err := st.ClaimNextRun(ctx, "slot-retry-2"); err != nil || stillWaiting != nil {
+		t.Fatalf("expected blockedDownstream to wait until crashedShard finishes, got %+v err=%v", stillWaiting, err)
+	}
+	_ = st.UpdateRunStatus(ctx, crashedShard.ID, RunIdle, "/tmp/wt/crashed", "ensemble/crashed", "recovered", "", 0, 10)
+	unblockedClaim, err := st.ClaimNextRun(ctx, "slot-retry-2")
+	if err != nil || unblockedClaim == nil || unblockedClaim.ID != blockedDownstream.ID {
+		t.Fatalf("expected blockedDownstream unblocked once crashedShard reached idle, got %+v err=%v", unblockedClaim, err)
+	}
+	_ = st.UpdateRunStatus(ctx, blockedDownstream.ID, RunDone, "", "", "verified", "", 0, 10)
+
+	// Both t1 and cascaded t2 must be reopened to TaskOpen!
+	gotT1, _ := st.GetTeamTask(ctx, t1.ID)
+	gotT2, _ := st.GetTeamTask(ctx, t2.ID)
+	if gotT1.Status != TaskOpen || gotT1.OwnerRunID != "" || gotT2.Status != TaskOpen {
+		t.Fatalf("expected both failed tasks reopened to open, got t1=%+v t2=%+v", gotT1, gotT2)
+	}
+
+	// 4. Now that no runs in teamRoot are failed (cancelledShard is cancelled, others idle/done),
+	//    RetryFailedTeamRuns MUST reject with clear error and NOT resurrect cancelledShard!
+	if _, err := st.RetryFailedTeamRuns(ctx, teamRoot.ID, "human", ""); err == nil {
+		t.Fatal("expected error when team has zero failed runs (only idle/done/cancelled)")
+	}
+
+	// 5. Solo failed run & Team Lead failed with zero failed children & unknown ID error:
+	soloFail, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Mode: RunModeSolo, Goal: "solo job", Status: RunFailed, LastError: "boom"})
+	wokenSolo, err := st.RetryFailedTeamRuns(ctx, soloFail.ID, "human", "retry solo")
+	if err != nil || len(wokenSolo) != 1 || wokenSolo[0].ID != soloFail.ID || wokenSolo[0].Status != RunPending || len(wokenSolo[0].Turns) != 2 {
+		t.Fatalf("expected failed solo run steered to Turn #2, got %+v err=%v", wokenSolo, err)
+	}
+
+	leadFailOnly, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Mode: RunModeTeam, Goal: "lead crashed", Status: RunFailed, LastError: "lead oom"})
+	_, _ = st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: leadFailOnly.ID, Depth: 1, Goal: "ok child", Status: RunDone})
+	wokenLeadOnly, err := st.RetryFailedTeamRuns(ctx, leadFailOnly.ID, "human", "retry lead")
+	if err != nil || len(wokenLeadOnly) != 1 || wokenLeadOnly[0].ID != leadFailOnly.ID || wokenLeadOnly[0].Status != RunPending {
+		t.Fatalf("expected failed team Lead (with done child) steered directly, got %+v err=%v", wokenLeadOnly, err)
+	}
+
+	if _, err := st.RetryFailedTeamRuns(ctx, "run_nonexistent_xyz", "human", ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for nonexistent run, got %v", err)
+	}
+}
+
+func TestAppendStateDecisionSectionPlacementConcurrencyAndSlidingWindowArchive(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	proj, err := st.UpsertProject(ctx, Project{
+		Name: "state-cap-proj",
+		Path: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrently write 12 decisions with sliding-window cap = 5.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			dec := "Decision item #" + string(rune('A'+idx)) + "\nwith multiline normalized"
+			if _, err := st.AppendStateDecisionCap(proj, "run_lead", dec, "store.go:1", 5); err != nil {
+				t.Errorf("AppendStateDecisionCap(%d) failed: %v", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	activeBytes, err := os.ReadFile(st.StateFilePath(proj.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveBytes, err := os.ReadFile(st.StateArchiveFilePath(proj.Name))
+	if err != nil {
+		t.Fatalf("expected STATE.archive.md created after overflow: %v", err)
+	}
+	activeText := string(activeBytes)
+	archiveText := string(archiveBytes)
+
+	// Verify headings remain intact and active bullets sit strictly between Verified Facts & Pitfalls!
+	decIdx := strings.Index(activeText, "## Verified Facts & Decisions")
+	pitIdx := strings.Index(activeText, "## Pitfalls & Open Questions")
+	if decIdx < 0 || pitIdx <= decIdx {
+		t.Fatalf("expected standard STATE.md section order preserved, got:\n%s", activeText)
+	}
+
+	activeCount := 0
+	for _, ln := range strings.Split(activeText, "\n") {
+		if isDecisionBulletLine(ln) {
+			activeCount++
+		}
+	}
+	archiveCount := 0
+	for _, ln := range strings.Split(archiveText, "\n") {
+		if isDecisionBulletLine(ln) {
+			archiveCount++
+		}
+	}
+	if activeCount != 5 || archiveCount != 7 {
+		t.Fatalf("expected 5 active + 7 archived = 12 total decisions, got active=%d archive=%d\nACTIVE:\n%s\nARCHIVE:\n%s",
+			activeCount, archiveCount, activeText, archiveText)
+	}
+}
+
+func TestDeadAssigneeAutoReleaseAndStandingChiefDispatch(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+
+	proj, err := st.UpsertProject(ctx, Project{
+		Name: "chief-proj",
+		Path: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Dead assignee auto-release:
+	//    - While verifier1 is alive (running), verifier2 CANNOT steal task assigned to "verifier".
+	//    - Once verifier1 transitions to RunFailed, replacement verifier2 CAN claim the task cleanly!
+	root, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, Mode: RunModeTeam, Label: "lead", Goal: "audit", Status: RunIdle})
+	v1, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Label: "verifier", Goal: "v1", Status: RunRunning})
+	v2, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Label: "verifier-2", Goal: "v2", Status: RunRunning})
+	tk, _ := st.CreateTeamTask(ctx, TeamTask{RootRunID: root.ID, ProjectID: proj.ID, Title: "Cross verify", Assignee: "verifier", CreatedBy: root.ID})
+
+	if _, err := st.ClaimTeamTask(ctx, root.ID, v2.ID, tk.ID); err == nil {
+		t.Fatal("verifier-2 must NOT steal task while original verifier is still running")
+	}
+	_ = st.UpdateRunStatus(ctx, v1.ID, RunFailed, "", "", "", "timeout", 0, 100)
+	claimed, err := st.ClaimTeamTask(ctx, root.ID, v2.ID, tk.ID)
+	if err != nil || claimed == nil || claimed.OwnerRunID != v2.ID {
+		t.Fatalf("expected replacement verifier-2 to claim task after original verifier failed, got %+v err=%v", claimed, err)
+	}
+
+	// 2. Standing Project Chief lifecycle: create -> busy mailbox queue -> idle warm steer.
+	c1, created, queued, err := st.DispatchToProjectChief(ctx, proj.ID, "First mission", "claude", "group/deepseek1214", SandboxReadonly, "")
+	if err != nil || !created || queued || c1.Mode != RunModeChief || c1.Depth != 0 || c1.Status != RunPending {
+		t.Fatalf("unexpected initial chief create: run=%+v created=%v queued=%v err=%v", c1, created, queued, err)
+	}
+
+	// While Chief is active (pending/running), a second human message queues into its urgent mailbox instead of failing!
+	_ = st.UpdateRunStatus(ctx, c1.ID, RunRunning, "", "", "", "", 0, 0)
+	c2, created2, queued2, err := st.DispatchToProjectChief(ctx, proj.ID, "Second urgent note while busy", "", "", "", "")
+	if err != nil || created2 || !queued2 || c2.ID != c1.ID {
+		t.Fatalf("expected busy chief dispatch queued to mailbox, got id=%s created=%v queued=%v err=%v", c2.ID, created2, queued2, err)
+	}
+	unread, _ := st.PeekUndeliveredMail(ctx, c1.ID, c1.ID)
+	if len(unread) != 1 || unread[0].FromRun != "human" || unread[0].NoWake {
+		t.Fatalf("expected 1 wakeable human mailbox post queued for busy chief, got %+v", unread)
+	}
+
+	// Once Chief enters idle, DispatchToProjectChief warm-steers directly to Turn #2!
+	_ = st.UpdateRunStatus(ctx, c1.ID, RunIdle, "", "", "done turn 1", "", 0, 20)
+	c3, created3, queued3, err := st.DispatchToProjectChief(ctx, proj.ID, "Third direct follow-up", "", "", "", "go test ./...")
+	if err != nil || created3 || queued3 || c3.ID != c1.ID || c3.Status != RunPending || len(c3.Turns) != 2 || c3.VerifyCmd != "go test ./..." {
+		t.Fatalf("expected idle chief warm-steered to Turn #2, got run=%+v created=%v queued=%v err=%v", c3, created3, queued3, err)
 	}
 }

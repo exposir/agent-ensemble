@@ -1,3 +1,7 @@
+// [INPUT]: 依赖 react、lucide-react、../../lib/utils 与浏览器 navigator.clipboard API
+// [OUTPUT]: 导出 CopyButton 一键复制与勾选反馈原子按钮组件
+// [POS]: web/src/components/ui 的通用剪贴板交互原语，供 Markdown 代码块、回答卡片与路径栏复用
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 
