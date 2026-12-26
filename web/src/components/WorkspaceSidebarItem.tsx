@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、@dnd-kit/sortable、lucide-react、../lib/utils、../types 与 ./ui/primitives
 // [OUTPUT]: 导出 SortableWorkspaceItem 工作区可拖拽会话树项组件与 formatRunRowTitle 标题格式化器
-// [POS]: web/src/components 左侧栏的工作区会话树渲染单元，支持子智能体折叠与终态根会话悬停软归档
+// [POS]: web/src/components 左侧栏的工作区会话树渲染单元，以目录-根会话-子成员三级缩进导轨、字号与语义色区分层级，支持子智能体折叠与终态根会话悬停软归档
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -130,10 +130,10 @@ export function SortableWorkspaceItem({
     >
       <div
         className={cn(
-          "group flex h-7 items-center gap-1.5 rounded-[var(--radius-md)] px-1.5 text-[12.5px] font-medium transition-colors",
+          "group flex h-7 items-center gap-1.5 rounded-[var(--radius-md)] px-1.5 text-[12.5px] font-semibold transition-colors",
           isProjSelected
             ? "bg-[var(--surface-active)] text-[var(--foreground)]"
-            : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+            : "text-[var(--foreground)] hover:bg-[var(--surface-hover)]",
         )}
       >
         <button
@@ -213,7 +213,7 @@ export function SortableWorkspaceItem({
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.14 }}
-            className="mt-0.5 space-y-0.5 overflow-hidden pl-4"
+            className="mt-0.5 ml-[34px] space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-2.5"
           >
             {groups.map(({ root, descendants }) => {
               const childCount = descendants.length;
@@ -245,7 +245,7 @@ export function SortableWorkspaceItem({
                 <div key={root.id} className="space-y-0.5">
                   <div
                     className={cn(
-                      "group/run flex h-7 w-full items-center gap-1 rounded-[var(--radius-md)] px-1.5 text-[12px] transition-colors",
+                      "group/run flex h-6.5 w-full items-center gap-1 rounded-[var(--radius-md)] px-1.5 text-[11.5px] transition-colors",
                       rootActive
                         ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
                         : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
@@ -360,10 +360,10 @@ export function SortableWorkspaceItem({
                                 paddingLeft: `${8 + Math.max(0, c.depth - 1) * 10}px`,
                               }}
                               className={cn(
-                                "flex h-6.5 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] pr-1.5 text-left text-[11.5px] transition-all active:scale-[0.985]",
+                                "flex h-6 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] pr-1.5 text-left text-[11px] transition-all active:scale-[0.985]",
                                 active
                                   ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
-                                  : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+                                  : "text-[var(--subtle-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
                               )}
                             >
                               <StatusDot status={c.status} />

@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 macOS AppKit、WebKit（WKWebView）、Foundation 及包内嵌的 Contents/MacOS/ensemble 二进制
-// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏（含外链系统浏览器跳转、守护进程恢复自动重载与 Slim 探活）
-// [POS]: macos/Sources 的原生桌面壳入口，连接 macOS 窗口生命周期、暗色标题栏与本地 Web 控制平面
+// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏（含外链系统浏览器跳转、守护进程恢复自动重载、Slim 探活与视图缩放持久化）
+// [POS]: macos/Sources 的原生桌面壳入口，连接 macOS 窗口生命周期、暗色标题栏、缩放快捷键与本地 Web 控制平面
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import AppKit
 import Foundation
@@ -9,6 +9,7 @@ import WebKit
 private let daemonAddr = "127.0.0.1:7337"
 private let daemonOrigin = "http://\(daemonAddr)"
 private let daemonProbeURL = "\(daemonOrigin)/api/overview?slim=1"
+private let zoomDefaultsKey = "ensemble.pageZoom"
 
 struct OverviewProbe: Decodable {
     struct Stats: Decodable {
@@ -27,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var childDaemon: Process?
     private var loadedDashboard = false
     private var daemonWasOffline = false
+    private var zoomLevel: CGFloat = 1.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -89,6 +91,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) AgentEnsembleMac/1.0"
         webView.uiDelegate = self
         webView.navigationDelegate = self
+        let savedZoom = UserDefaults.standard.double(forKey: zoomDefaultsKey)
+        zoomLevel = savedZoom > 0 ? min(2.5, max(0.5, CGFloat(savedZoom))) : 1.0
+        webView.pageZoom = zoomLevel
         webView.setValue(false, forKey: "drawsBackground")
 
         let style: NSWindow.StyleMask = [
@@ -474,6 +479,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         shortcutsItem.target = self
         viewMenu.addItem(shortcutsItem)
         viewMenu.addItem(.separator())
+        let zoomInItem = NSMenuItem(title: "放大", action: #selector(zoomIn), keyEquivalent: "=")
+        zoomInItem.target = self
+        viewMenu.addItem(zoomInItem)
+        let zoomInAltItem = NSMenuItem(title: "放大", action: #selector(zoomIn), keyEquivalent: "+")
+        zoomInAltItem.keyEquivalentModifierMask = [.command, .shift]
+        zoomInAltItem.isAlternate = true
+        zoomInAltItem.target = self
+        viewMenu.addItem(zoomInAltItem)
+        let zoomOutItem = NSMenuItem(title: "缩小", action: #selector(zoomOut), keyEquivalent: "-")
+        zoomOutItem.target = self
+        viewMenu.addItem(zoomOutItem)
+        let zoomResetItem = NSMenuItem(title: "实际大小", action: #selector(zoomReset), keyEquivalent: "0")
+        zoomResetItem.target = self
+        viewMenu.addItem(zoomResetItem)
+        viewMenu.addItem(.separator())
         let reloadItem = NSMenuItem(title: "重新加载界面", action: #selector(reloadPage), keyEquivalent: "r")
         reloadItem.target = self
         viewMenu.addItem(reloadItem)
@@ -509,6 +529,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         } else {
             ensureDaemonAndLoad()
         }
+    }
+
+    @objc private func zoomIn() {
+        applyZoom(zoomLevel + 0.1)
+    }
+
+    @objc private func zoomOut() {
+        applyZoom(zoomLevel - 0.1)
+    }
+
+    @objc private func zoomReset() {
+        applyZoom(1.0)
+    }
+
+    private func applyZoom(_ next: CGFloat) {
+        let clamped = min(2.5, max(0.5, next))
+        zoomLevel = (clamped * 10).rounded() / 10
+        webView.pageZoom = zoomLevel
+        UserDefaults.standard.set(Double(zoomLevel), forKey: zoomDefaultsKey)
     }
 
     @objc private func restartDaemon() {

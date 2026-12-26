@@ -447,6 +447,65 @@ describe("Agent Ensemble Nova UI", () => {
     expect(await screen.findByText("键盘快捷键")).toBeInTheDocument();
   });
 
+  it("renders three-tier sidebar hierarchy with positive rail indent and lists zoom shortcuts", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+    const sidebar = document.querySelector("aside")!;
+
+    // Tier 1: workspace directory is the strongest visual anchor
+    const projectRow = within(sidebar)
+      .getByText("agent-ensemble")
+      .closest("div.group") as HTMLElement;
+    expect(projectRow).toHaveClass(
+      "h-7",
+      "text-[12.5px]",
+      "font-semibold",
+      "text-[var(--foreground)]",
+    );
+
+    // Root conversation tree indents positively under the workspace badge with a vertical rail
+    const tree = projectRow.nextElementSibling as HTMLElement;
+    expect(tree).toHaveClass("ml-[34px]", "border-l", "pl-2.5");
+    const activeRootRow = within(tree)
+      .getByText(/sqlite-pool-debate/)
+      .closest('div[class*="group/run"]') as HTMLElement;
+    expect(activeRootRow).toHaveClass("h-6.5", "text-[11.5px]");
+
+    // Tier 2: non-selected root conversation uses muted text
+    const project2Row = within(sidebar)
+      .getByText("agent-peer")
+      .closest("div.group") as HTMLElement;
+    const project2Tree = project2Row.nextElementSibling as HTMLElement;
+    const idleRootRow = within(project2Tree)
+      .getByText(/queued-audit/)
+      .closest('div[class*="group/run"]') as HTMLElement;
+    expect(idleRootRow).toHaveClass(
+      "h-6.5",
+      "text-[11.5px]",
+      "text-[var(--muted-foreground)]",
+    );
+
+    // Tier 3: sub-agent row is smaller and subtler
+    const childRow = within(tree)
+      .getByText(/advocate-single-conn/)
+      .closest("button") as HTMLElement;
+    expect(childRow).toHaveClass(
+      "h-6",
+      "text-[11px]",
+      "text-[var(--subtle-foreground)]",
+    );
+
+    // Shortcuts dialog documents zoom shortcuts
+    fireEvent.keyDown(window, { key: "/", metaKey: true });
+    expect(await screen.findByText("键盘快捷键")).toBeInTheDocument();
+    expect(screen.getByText("⌘ =")).toBeInTheDocument();
+    expect(screen.getByText("⌘ -")).toBeInTheDocument();
+    expect(screen.getByText("⌘ 0")).toBeInTheDocument();
+    expect(screen.getByText("放大界面（⌘ ⇧ + 等效）")).toBeInTheDocument();
+    expect(screen.getByText("缩小界面")).toBeInTheDocument();
+    expect(screen.getByText("恢复界面实际大小")).toBeInTheDocument();
+  });
+
   it("renders infinite multi-agent topology canvas with dispatch, peer mail, and shared board nodes", async () => {
     render(<App />);
     await screen.findByText("Team 自治决策结论");

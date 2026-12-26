@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 ./ui/dialogs 的 DialogFrame 模态框容器
-// [OUTPUT]: 导出 ShortcutsDialog 全局键盘快捷键速查弹窗组件
+// [OUTPUT]: 导出 ShortcutsDialog 全局键盘快捷键速查弹窗组件（含 ⌘= / ⌘- / ⌘0 视图缩放条目）
 // [POS]: web/src/components 的辅助说明浮层，由 App.tsx 在触发 `?` 或命令面板动作时唤起
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { DialogFrame } from "./ui/dialogs";
@@ -14,6 +14,9 @@ const SHORTCUTS = [
   { keys: "⌘ ⇧ L", desc: "切换深色 / 浅色 Nova 主题" },
   { keys: "⌘ S", desc: "保存当前工作区 STATE.md" },
   { keys: "⌘ /", desc: "打开或关闭本快捷键速查表" },
+  { keys: "⌘ =", desc: "放大界面（⌘ ⇧ + 等效）" },
+  { keys: "⌘ -", desc: "缩小界面" },
+  { keys: "⌘ 0", desc: "恢复界面实际大小" },
   { keys: "Enter", desc: "发送 Goal / Steer（Shift+Enter 换行）" },
 ];
 
