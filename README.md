@@ -1,5 +1,7 @@
 # agent-ensemble
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 **English** | [简体中文](README.zh-CN.md)
 
 A local multi-agent runtime written in pure Go (zero-CGO single binary, embedded Nova Web Console, native macOS `Agent Ensemble.app`, SQLite WAL dual-pool state store).
