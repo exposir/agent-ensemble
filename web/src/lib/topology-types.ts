@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 ../types 领域实体类型与 ./utils 状态/时间格式化工具
-// [OUTPUT]: 导出拓扑画布全部数据结构、布局常量、buildTurnChips、buildTeamFamilies、computeTaskRanks 与 resolveTaskAgentId
-// [POS]: web/src/lib 拓扑引擎的类型与家族树聚合底座，供 topology-dag.ts 与 topology-layout.ts 共享
+// [OUTPUT]: 导出拓扑画布全部数据结构（含 hiddenMemberCount 与隐藏计数）、布局常量、buildTurnChips、buildTeamFamilies、computeTaskRanks 与 resolveTaskAgentId
+// [POS]: web/src/lib 拓扑引擎的类型与家族树聚合底座，供 topology-dag.ts、topology-visibility.ts 与 topology-layout.ts 共享
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   Approval,
@@ -92,6 +92,7 @@ export interface TopologyCluster {
   width: number;
   height: number;
   isLive: boolean;
+  hiddenMemberCount: number;
 }
 
 export type TopologyNodeKind =
@@ -170,6 +171,8 @@ export interface TopologyGraph {
     totalTasks: number;
     runningAgents: number;
     peerMessages: number;
+    hiddenMembers: number;
+    hideableMembers: number;
   };
 }
 
@@ -184,6 +187,8 @@ export interface TopologyLayoutOptions {
   pinnedClusterOrder?: readonly string[];
   nodeOffsets?: Record<string, PointOffset>;
   clusterOffsets?: Record<string, PointOffset>;
+  hideCompleted?: boolean;
+  keepRunIds?: readonly string[];
 }
 
 export const LEAD_W = 294;
@@ -311,6 +316,7 @@ export interface TeamFamily {
   posts: Post[];
   approvals: Approval[];
   rollup: TopologyClusterRollup;
+  preserveConvergence?: boolean;
 }
 
 export interface RawCluster {
@@ -320,6 +326,7 @@ export interface RawCluster {
   width: number;
   height: number;
   isLive: boolean;
+  hiddenMemberCount: number;
   sandboxZones: TopologySandboxZone[];
   swimlanes: TopologySwimlaneRow[];
   nodes: TopologyNode[];

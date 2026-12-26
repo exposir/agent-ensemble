@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、react-dom、motion/react、lucide-react、../../lib/utils 与 ./primitives
 // [OUTPUT]: 导出 DialogFrame 通用模态框骨架与 ConfirmDialog 二次确认对话框组件
-// [POS]: web/src/components/ui 的 Portal 模态层基座，统一焦点锁定、ESC 关闭与遮罩过渡动画
+// [POS]: web/src/components/ui 的 Portal 模态层基座，统一焦点锁定、ESC 关闭与遮罩过渡动画，模态内容纵向滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect } from "react";
 import { createPortal } from "react-dom";
@@ -80,7 +80,7 @@ export function DialogFrame({
                 <X className="h-3.5 w-3.5" />
               </IconButton>
             </header>
-            <div className="max-h-[min(70vh,640px)] overflow-auto px-4 py-4">
+            <div className="max-h-[min(70vh,640px)] overflow-x-hidden overflow-y-auto px-4 py-4">
               {children}
             </div>
             {footer && (

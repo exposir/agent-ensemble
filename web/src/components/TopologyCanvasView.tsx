@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、../lib/api、../lib/topology-layout、../store/use-ensemble-store 及 ./topology/* 子模块
 // [OUTPUT]: 导出 TopologyCanvasView 双模态无限拓扑画布容器组件
-// [POS]: web/src/components 的拓扑画布主协调器，串联图计算、视口裁剪、按需抽屉懒加载与子层装配
+// [POS]: web/src/components 的拓扑画布主协调器，串联隐藏已完成裁剪、图计算、视口裁剪、按需抽屉懒加载与子层装配
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, {
   useCallback,
@@ -12,6 +12,7 @@ import React, {
 } from "react";
 
 import { api } from "../lib/api";
+import { collectTopologyKeepRunIds } from "../lib/topology-visibility";
 import {
   bezierHorizontalPath,
   buildTopologyGraph,
@@ -55,6 +56,8 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
   const searchQuery = useEnsembleStore((s) => s.searchQuery);
+  const topologyHideCompleted = useEnsembleStore((s) => s.topologyHideCompleted);
+  const setTopologyHideCompleted = useEnsembleStore((s) => s.setTopologyHideCompleted);
   const selectRun = useEnsembleStore((s) => s.selectRun);
   const setViewMode = useEnsembleStore((s) => s.setViewMode);
   const pushToast = useToastStore((s) => s.pushToast);
@@ -95,7 +98,9 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
 
   const effectiveScope: TopologyScope =
     scope === "focused" && !focusedRoot ? "all" : scope;
-  const autoFitKey = `${visualMode}:${effectiveScope}:${effectiveScope === "focused" ? focusedRoot?.id || "" : projectOnly ? selectedProjId || "" : "all"}`;
+  const autoFitKey = `${visualMode}:${effectiveScope}:${topologyHideCompleted ? "hide" : "show"}:${effectiveScope === "focused" ? focusedRoot?.id || "" : projectOnly ? selectedProjId || "" : "all"}`;
+
+  const keepRunIds = useMemo(() => collectTopologyKeepRunIds(overview.runs, selectedRunId, inspectedNodeId), [inspectedNodeId, overview.runs, selectedRunId]);
 
   const [nodeOffsetsState, setNodeOffsetsState] = useState<
     Record<string, { dx: number; dy: number }>
@@ -122,12 +127,15 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
           pinnedClusterOrder,
           nodeOffsets: nodeOffsetsState,
           clusterOffsets: clusterOffsetsState,
+          hideCompleted: topologyHideCompleted,
+          keepRunIds,
         },
       ),
     [
       clusterOffsetsState,
       effectiveScope,
       focusedRoot?.id,
+      keepRunIds,
       nodeOffsetsState,
       overview.approvals,
       overview.posts,
@@ -138,6 +146,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
       projectOnly,
       searchQuery,
       selectedProjId,
+      topologyHideCompleted,
       visualMode,
     ],
   );
@@ -331,6 +340,8 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
         projectId: projectOnly ? selectedProjId : null,
         searchQuery,
         approvals: overview.approvals,
+        hideCompleted: topologyHideCompleted,
+        keepRunIds,
       },
     );
     const el = stageRef.current;
@@ -340,6 +351,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
   }, [
     effectiveScope,
     focusedRoot?.id,
+    keepRunIds,
     overview.approvals,
     overview.posts,
     overview.projects,
@@ -354,6 +366,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
     stageRef,
     stageSize.height,
     stageSize.width,
+    topologyHideCompleted,
     visualMode,
   ]);
 
@@ -712,6 +725,8 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
           invalidateAutoFit();
           setProjectOnly((v) => !v);
         }}
+        hideCompleted={topologyHideCompleted}
+        onToggleHideCompleted={() => setTopologyHideCompleted(!topologyHideCompleted)}
       />
 
       {graph.clusters.length === 0 ? (

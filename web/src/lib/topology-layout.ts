@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 ../types、./utils、./topology-types 与 ./topology-dag 空间布局器
 // [OUTPUT]: 导出 buildTopologyGraph、computeFitViewport、bezierHorizontalPath、swimlaneCausalPath、peerMailArcPath、clusterToneClass 及全部拓扑类型
-// [POS]: web/src/lib 的拓扑计算门面与多轮唤醒时序泳道布局器，供 TopologyCanvasView 与单测直接引用
+// [POS]: web/src/lib 的拓扑计算门面与时序泳道布局器，接入同源隐藏已完成裁剪，供 TopologyCanvasView 与单测直接引用
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   Post,
@@ -11,6 +11,7 @@ import type {
   TeamTask,
 } from "../types";
 import { layoutDagCluster } from "./topology-dag";
+import { applyTopologyVisibility } from "./topology-visibility";
 import {
   buildTeamFamilies,
   buildTurnChips,
@@ -296,6 +297,7 @@ function layoutSwimlaneCluster(fam: TeamFamily): RawCluster {
     width,
     height,
     isLive: isRunLive(rollup.effectiveStatus),
+    hiddenMemberCount: 0,
     sandboxZones: [],
     swimlanes,
     nodes,
@@ -388,9 +390,16 @@ export function buildTopologyGraph(
         })
       : chosenBase;
 
-  const rawClusters = chosen.map((fam) =>
-    visualMode === "swimlane" ? layoutSwimlaneCluster(fam) : layoutDagCluster(fam),
-  );
+  const visibility = applyTopologyVisibility(chosen, {
+    hideCompleted: options.hideCompleted,
+    keepRunIds: options.keepRunIds,
+  });
+  const rawClusters = visibility.families.map(({ family, hiddenMembers }) => ({
+    ...(visualMode === "swimlane"
+      ? layoutSwimlaneCluster(family)
+      : layoutDagCluster(family)),
+    hiddenMemberCount: hiddenMembers,
+  }));
 
   const colCount =
     visualMode === "swimlane" ? 1 : rawClusters.length >= 3 ? 2 : 1;
@@ -475,6 +484,7 @@ export function buildTopologyGraph(
       width: cMaxX - cMinX,
       height: cMaxY - cMinY,
       isLive: raw.isLive,
+      hiddenMemberCount: raw.hiddenMemberCount,
     });
     edges.push(...raw.edges);
 
@@ -511,6 +521,8 @@ export function buildTopologyGraph(
       totalTasks,
       runningAgents,
       peerMessages,
+      hiddenMembers: visibility.hiddenMembers,
+      hideableMembers: visibility.hideableMembers,
     },
   };
 }

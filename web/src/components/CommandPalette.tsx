@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、react-dom、motion/react、lucide-react、../lib/api 与 ../store/use-ensemble-store
 // [OUTPUT]: 导出 CommandPalette 全局命令面板（⌘K）组件
-// [POS]: web/src/components 的键盘优先检索与动作派发浮层，支持秒级跳转工作区、会话、视图模式与审批开关
+// [POS]: web/src/components 的键盘优先检索与动作派发浮层，支持秒级跳转工作区、会话、视图模式与审批开关，结果列表收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -322,7 +322,7 @@ export function CommandPalette({
               </kbd>
             </div>
 
-            <div className="max-h-[380px] overflow-y-auto p-1.5">
+            <div className="max-h-[380px] overflow-x-hidden overflow-y-auto p-1.5">
               {filtered.length === 0 ? (
                 <div className="flex h-24 items-center justify-center gap-2 text-[12px] text-[var(--subtle-foreground)]">
                   <Terminal className="h-4 w-4 opacity-60" />

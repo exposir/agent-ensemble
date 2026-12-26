@@ -1,4 +1,4 @@
-// [INPUT]: 依赖同包 Daemon、internal/store 事务级信箱/任务池方法与标准库 context、strings
+// [INPUT]: 依赖同包 Daemon、internal/store 事务级信箱/任务池方法、pkg/peercore/orchestrator 唤醒策略与标准库 context、strings
 // [OUTPUT]: 提供常驻队友空闲态转换、未读信箱热唤醒、共享任务解锁派发、全队静默合成、蜂群遗留任务显式失败与 CloseTeam 方法
 // [POS]: internal/daemon 的平级团队状态机协调层，驱动多智能体异步交锋、失败工蜂复活与自然静默收敛
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -13,6 +13,7 @@ import (
 	"github.com/exposir/agent-ensemble/internal/runner"
 	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
+	"github.com/exposir/agent-peer/pkg/peercore/orchestrator"
 )
 
 const (
@@ -177,19 +178,18 @@ func formatIncomingMailSection(mail []store.Post, peerNames map[string]string) s
 }
 
 func isUrgentLeadMail(unread []store.Post) bool {
-	for _, m := range unread {
-		if m.NoWake {
-			continue
-		}
-		if m.FromRun == "human" || strings.HasPrefix(m.FromRun, "schedule:") {
-			return true
-		}
-		switch strings.ToLower(strings.TrimSpace(m.Kind)) {
-		case "question", "blocker", "escalation":
-			return true
+	items := make([]orchestrator.MailItem, len(unread))
+	for i, m := range unread {
+		items[i] = orchestrator.MailItem{
+			Seq:    int(m.Seq),
+			From:   m.FromRun,
+			To:     m.ToRun,
+			Kind:   m.Kind,
+			Body:   m.Body,
+			NoWake: m.NoWake,
 		}
 	}
-	return false
+	return orchestrator.IsUrgentLeadMail(items)
 }
 
 // finishRunTurn transitions a run after a verified turn completes:

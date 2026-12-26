@@ -620,3 +620,292 @@ describe("Topology & Causality Layout Engine (P0-P3)", () => {
     expect(collectTeamRuns(treeRuns, treeRuns[4]).length).toBeLessThanOrEqual(2);
   });
 });
+
+describe("Topology visibility filter (hide completed)", () => {
+  const mkRun = (
+    id: string,
+    status: Run["status"],
+    parent?: string,
+    depth = 1,
+  ): Run => ({
+    id,
+    project_id: "p1",
+    parent_run_id: parent,
+    depth,
+    label: id,
+    goal: id,
+    status,
+    priority: 50,
+    cost_usd: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    duration_ms: 0,
+    created_by: "human",
+    created_at: "2026-12-24T12:00:00Z",
+    updated_at: "2026-12-24T12:00:00Z",
+  });
+
+  const mkTask = (
+    id: string,
+    status: TeamTask["status"],
+    owner_run_id?: string,
+    assignee?: string,
+  ): TeamTask => ({
+    id,
+    root_run_id: "m_root",
+    project_id: "p1",
+    title: id,
+    status,
+    priority: 50,
+    owner_run_id,
+    assignee,
+    created_by: "m_root",
+    created_at: "2026-12-24T12:00:01Z",
+    updated_at: "2026-12-24T12:00:01Z",
+  });
+
+  const mixedRuns: Run[] = [
+    mkRun("m_root", "done", undefined, 0),
+    mkRun("m_running", "running", "m_root"),
+    mkRun("m_idle", "idle", "m_root"),
+    mkRun("m_failed", "failed", "m_root"),
+    mkRun("m_done", "done", "m_root"),
+    mkRun("m_cancel", "cancelled", "m_root"),
+    mkRun("m_ancestor_done", "done", "m_root"),
+    mkRun("m_grandchild", "running", "m_ancestor_done", 2),
+    mkRun("m_owner_done", "done", "m_root"),
+    mkRun("m_selected_done", "done", "m_root"),
+  ];
+
+  const mixedTasks: TeamTask[] = [
+    mkTask("task_done", "done", "m_running"),
+    mkTask("task_failed", "failed", "m_running"),
+    mkTask("task_open", "open", "m_owner_done"),
+    mkTask("task_inprog", "in_progress", "m_idle"),
+  ];
+
+  it("hides terminal members/tasks in mixed active clusters while keeping lead, active, idle, failed, ancestors, task owners, selected runs, rollup and convergence gate", () => {
+    const g = buildTopologyGraph(
+      mixedRuns,
+      [baseProj],
+      mixedTasks,
+      [],
+      {
+        visualMode: "dag",
+        scope: "focused",
+        focusedRootId: "m_root",
+        hideCompleted: true,
+        keepRunIds: ["m_selected_done"],
+      },
+    );
+    const nodeIds = new Set(g.nodes.map((n) => n.id));
+    // Hidden terminal members and terminal tasks
+    expect(nodeIds.has("m_done")).toBe(false);
+    expect(nodeIds.has("m_cancel")).toBe(false);
+    expect(nodeIds.has("task:task_done")).toBe(false);
+    expect(nodeIds.has("task:task_failed")).toBe(false);
+    // Kept: lead, active, idle, failed, detached done ancestor closure, task owner, selected run
+    for (const id of [
+      "m_root",
+      "m_running",
+      "m_idle",
+      "m_failed",
+      "m_ancestor_done",
+      "m_grandchild",
+      "m_owner_done",
+      "m_selected_done",
+      "task:task_open",
+      "task:task_inprog",
+      "conv:m_root",
+    ]) {
+      expect(nodeIds.has(id), `expected node ${id}`).toBe(true);
+    }
+    // Full rollup and convergence gate semantics stay intact
+    expect(g.clusters[0].hiddenMemberCount).toBe(2);
+    expect(g.clusters[0].rollup.totalAgents).toBe(mixedRuns.length);
+    expect(g.clusters[0].rollup.tasksTotal).toBe(mixedTasks.length);
+    expect(g.clusters[0].rollup.tasksDone).toBe(1);
+    expect(g.counts.hiddenMembers).toBe(2);
+    expect(g.counts.hideableMembers).toBe(2);
+    // Zero orphan edges
+    for (const e of g.edges) {
+      expect(nodeIds.has(e.fromId), `orphan edge from ${e.fromId}`).toBe(true);
+      expect(nodeIds.has(e.toId), `orphan edge to ${e.toId}`).toBe(true);
+    }
+  });
+
+  it("counts hideable members when toggle is off and adds selected run to kept set only while active", () => {
+    const off = buildTopologyGraph(
+      mixedRuns,
+      [baseProj],
+      mixedTasks,
+      [],
+      {
+        visualMode: "dag",
+        scope: "focused",
+        focusedRootId: "m_root",
+        hideCompleted: false,
+        keepRunIds: ["m_selected_done"],
+      },
+    );
+    const offIds = new Set(off.nodes.map((n) => n.id));
+    expect(offIds.has("m_done")).toBe(true);
+    expect(offIds.has("task:task_done")).toBe(true);
+    expect(off.counts.hiddenMembers).toBe(0);
+    expect(off.counts.hideableMembers).toBe(2);
+
+    const noKeep = buildTopologyGraph(
+      mixedRuns,
+      [baseProj],
+      mixedTasks,
+      [],
+      {
+        visualMode: "dag",
+        scope: "focused",
+        focusedRootId: "m_root",
+        hideCompleted: true,
+      },
+    );
+    const noKeepIds = new Set(noKeep.nodes.map((n) => n.id));
+    expect(noKeepIds.has("m_selected_done")).toBe(false);
+    expect(noKeep.counts.hiddenMembers).toBe(3);
+    expect(noKeep.counts.hideableMembers).toBe(3);
+  });
+
+  it("keeps pure historical completed clusters fully visible and treats pending approvals as active attention", () => {
+    const historyRuns: Run[] = [
+      mkRun("h_root", "done", undefined, 0),
+      mkRun("h_child", "done", "h_root"),
+    ];
+    const historyTasks: TeamTask[] = [
+      { ...mkTask("h_task", "done", "h_child"), root_run_id: "h_root" },
+    ];
+    const history = buildTopologyGraph(
+      historyRuns,
+      [baseProj],
+      historyTasks,
+      [],
+      {
+        visualMode: "dag",
+        scope: "focused",
+        focusedRootId: "h_root",
+        hideCompleted: true,
+      },
+    );
+    const historyIds = new Set(history.nodes.map((n) => n.id));
+    expect(historyIds.has("h_root")).toBe(true);
+    expect(historyIds.has("h_child")).toBe(true);
+    expect(historyIds.has("task:h_task")).toBe(true);
+    expect(historyIds.has("conv:h_root")).toBe(true);
+    expect(history.clusters[0].hiddenMemberCount).toBe(0);
+    expect(history.counts.hideableMembers).toBe(0);
+
+    const approvalRuns: Run[] = [
+      mkRun("a_root", "done", undefined, 0),
+      mkRun("a_child", "done", "a_root"),
+    ];
+    const approvals: Approval[] = [
+      {
+        id: "apr_pending",
+        project_id: "p1",
+        run_id: "a_child",
+        category: "external_write",
+        title: "Pending approval",
+        context: "manual",
+        status: "pending",
+        decision: "",
+        created_at: "2026-12-24T12:01:00Z",
+      },
+    ];
+    const withApproval = buildTopologyGraph(
+      approvalRuns,
+      [baseProj],
+      [],
+      [],
+      {
+        visualMode: "dag",
+        scope: "focused",
+        focusedRootId: "a_root",
+        approvals,
+        hideCompleted: true,
+      },
+    );
+    const approvalIds = new Set(withApproval.nodes.map((n) => n.id));
+    expect(approvalIds.has("a_child")).toBe(true);
+    expect(withApproval.counts.hiddenMembers).toBe(0);
+  });
+
+  it("preserves the convergence gate when all terminal tasks are hidden and syncs swimlane lanes/turns with zero orphan edges", () => {
+    const onlyHiddenRuns: Run[] = [
+      mkRun("z_root", "failed", undefined, 0),
+      mkRun("z_done", "done", "z_root"),
+    ];
+    const onlyHiddenTasks: TeamTask[] = [
+      { ...mkTask("z_task", "done", "z_done"), root_run_id: "z_root" },
+    ];
+    const dag = buildTopologyGraph(
+      onlyHiddenRuns,
+      [baseProj],
+      onlyHiddenTasks,
+      [],
+      {
+        visualMode: "dag",
+        scope: "focused",
+        focusedRootId: "z_root",
+        hideCompleted: true,
+      },
+    );
+    const dagIds = new Set(dag.nodes.map((n) => n.id));
+    expect(dagIds.has("z_done")).toBe(false);
+    expect(dagIds.has("task:z_task")).toBe(false);
+    expect(dagIds.has("z_root")).toBe(true);
+    expect(dagIds.has("conv:z_root")).toBe(true);
+    expect(dag.clusters[0].rollup.tasksTotal).toBe(1);
+    for (const e of dag.edges) {
+      expect(dagIds.has(e.fromId)).toBe(true);
+      expect(dagIds.has(e.toId)).toBe(true);
+    }
+
+    const sw = buildTopologyGraph(
+      mixedRuns,
+      [baseProj],
+      mixedTasks,
+      [],
+      {
+        visualMode: "swimlane",
+        scope: "focused",
+        focusedRootId: "m_root",
+        hideCompleted: true,
+        keepRunIds: ["m_selected_done"],
+      },
+    );
+    const swNodeIds = new Set(sw.nodes.map((n) => n.id));
+    expect(sw.clusters[0].hiddenMemberCount).toBe(2);
+    expect(sw.counts.hiddenMembers).toBe(2);
+    const laneRuns = new Set(sw.swimlanes.map((l) => l.run?.id));
+    expect(laneRuns.has("m_done")).toBe(false);
+    expect(laneRuns.has("m_cancel")).toBe(false);
+    for (const id of [
+      "m_root",
+      "m_running",
+      "m_idle",
+      "m_failed",
+      "m_ancestor_done",
+      "m_grandchild",
+      "m_owner_done",
+      "m_selected_done",
+    ]) {
+      expect(laneRuns.has(id), `expected lane ${id}`).toBe(true);
+    }
+    expect(swNodeIds.has("turn:m_done:1")).toBe(false);
+    expect(swNodeIds.has("turn:m_cancel:1")).toBe(false);
+    expect(swNodeIds.has("turn:m_running:1")).toBe(true);
+    expect(swNodeIds.has("turn:m_selected_done:1")).toBe(true);
+    for (const e of sw.edges) {
+      expect(swNodeIds.has(e.fromId), `swimlane orphan from ${e.fromId}`).toBe(
+        true,
+      );
+      expect(swNodeIds.has(e.toId), `swimlane orphan to ${e.toId}`).toBe(true);
+    }
+  });
+});

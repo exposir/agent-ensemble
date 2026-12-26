@@ -932,3 +932,35 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 		t.Fatalf("expected 0-Lead swarm + 3 workers from schedule trigger, got root=%s(%s) peers=%d", trigRoot.Mode, trigRoot.Status, len(swPeers))
 	}
 }
+
+func TestEmptyCollectionEndpointsReturnJSONArray(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	srv := NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	for _, ep := range []string{
+		"/api/schedules",
+		"/api/projects",
+		"/api/runs",
+		"/api/approvals",
+		"/api/board",
+		"/api/tasks",
+	} {
+		resp, err := http.Get(ts.URL + ep)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", ep, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		body := strings.TrimSpace(string(raw))
+		if resp.StatusCode != http.StatusOK || body != "[]" {
+			t.Fatalf("GET %s = (%d, %q), want (200, \"[]\")", ep, resp.StatusCode, body)
+		}
+	}
+}

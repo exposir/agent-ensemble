@@ -264,6 +264,9 @@ func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		if list == nil {
+			list = []store.Project{}
+		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
 		var p store.Project
@@ -299,6 +302,9 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
+		}
+		if list == nil {
+			list = []store.Run{}
 		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:

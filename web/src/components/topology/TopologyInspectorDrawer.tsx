@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils、../ApprovalCard 与 ../ui 基础组件
 // [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件
-// [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、任务依赖、审批审计与信箱报文
+// [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、任务依赖、审批审计与信箱报文，纵向详情区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type { FormEvent } from "react";
 import {
@@ -125,7 +125,7 @@ export function TopologyInspectorDrawer({
 
       <div
         data-topo-drawer-scroll
-        className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3"
+        className="min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-3.5 py-3"
       >
         {inspectedEdge && (
           <div className="space-y-2">
@@ -190,7 +190,7 @@ export function TopologyInspectorDrawer({
                 <Zap className="h-3 w-3 text-[var(--purple)]" />
                 唤醒触发原因与输入 ({inspectedNode.turn.created_by || "human"})
               </div>
-              <div className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2.5 font-mono text-[10.5px] text-[var(--muted-foreground)]">
+              <div className="max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2.5 font-mono text-[10.5px] text-[var(--muted-foreground)]">
                 {inspectedNode.turn.prompt}
               </div>
             </div>
@@ -199,7 +199,7 @@ export function TopologyInspectorDrawer({
                 <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
                   本轮产出
                 </div>
-                <div className="max-h-64 overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5">
+                <div className="max-h-64 overflow-x-hidden overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5">
                   <MarkdownView content={inspectedNode.turn.output} />
                 </div>
               </div>
@@ -364,7 +364,7 @@ export function TopologyInspectorDrawer({
               <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
                 最新输出摘要
               </div>
-              <div className="max-h-56 overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5">
+              <div className="max-h-56 overflow-x-hidden overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5">
                 <MarkdownView content={inspectedNode.run.output.slice(0, 2400)} />
               </div>
             </div>

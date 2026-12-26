@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、@dnd-kit/core、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/primitives
 // [OUTPUT]: 导出 KanbanBoardView 多列状态拖拽看板视图组件
-// [POS]: web/src/components 的第三视图模态，支持按运行态分列巡检、拖拽流转状态与单击直达会话现场
+// [POS]: web/src/components 的第三视图模态，支持按运行态分列巡检、拖拽流转状态与单击直达会话现场，看板与列滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -320,7 +320,7 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
   ];
 
   return (
-    <div className="grid h-full min-h-0 flex-1 grid-cols-1 gap-3 overflow-auto bg-[var(--background)] p-4 md:grid-cols-2 xl:grid-cols-4">
+    <div className="grid h-full min-h-0 flex-1 grid-cols-1 gap-3 overflow-x-hidden overflow-y-auto bg-[var(--background)] p-4 md:grid-cols-2 xl:grid-cols-4">
       {columns.map((col) => (
         <section
           key={col.id}
@@ -333,7 +333,7 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
             </Badge>
           </header>
 
-          <div className="flex-1 space-y-2.5 overflow-y-auto p-2.5">
+          <div className="flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto p-2.5">
             {col.items.length === 0 ? (
               <div className="flex h-24 items-center justify-center rounded-[var(--radius-md)] border border-dashed border-[var(--border)] text-[11.5px] text-[var(--subtle-foreground)]">
                 暂无任务

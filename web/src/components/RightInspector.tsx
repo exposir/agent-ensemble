@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/utils、../store/use-ensemble-store 及 ./ApprovalCard、./AutopilotPanel、./ui/*
 // [OUTPUT]: 导出 RightInspector 右侧多页签检视栏组件（团队进展拓扑树 / 巡航 Autopilot / 共享黑板 / STATE.md 编辑器），兼容归档家族完整成员与历史黑板注入
-// [POS]: web/src/components 的三栏工作台右侧治理面板，支撑跨会话黑板过滤、零 Token 信号巡航配置与持久记忆文件读写
+// [POS]: web/src/components 的三栏工作台右侧治理面板，支撑跨会话黑板过滤、零 Token 信号巡航配置与持久记忆文件读写，页签纵向滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "motion/react";
@@ -325,7 +325,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto p-3">
+      <div className="flex-1 overflow-x-hidden overflow-y-auto p-3">
         {rightTab === "progress" && (
           <div className="space-y-4">
             {/* Family Topology Tree Card */}

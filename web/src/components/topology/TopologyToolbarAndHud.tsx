@@ -1,10 +1,12 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils 与 ../ui/primitives
 // [OUTPUT]: 导出 TopologyTopToolbar、TopologyEmptyState、TopologyBottomHud 及 computeMinimapModel 辅助函数
-// [POS]: web/src/components/topology 的悬浮控制栏、图例、缩略导航图与缩放 HUD 层，由 TopologyCanvasView 组合挂载
+// [POS]: web/src/components/topology 的空间拓扑/时序泳道双模态控制栏、隐藏已完成开关、空状态卡片、图例、缩略导航图与缩放 HUD 层
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type { PointerEvent as ReactPointerEvent } from "react";
 import {
   Activity,
+  Eye,
+  EyeOff,
   GanttChart,
   History,
   LayoutGrid,
@@ -89,6 +91,7 @@ export function TopologyTopToolbar({
   showPeerMailEdges,
   showTaskEdges,
   showConvergeEdges,
+  hideCompleted,
   onSwitchVisualMode,
   onSwitchScope,
   onToggleDispatch,
@@ -96,6 +99,7 @@ export function TopologyTopToolbar({
   onToggleTask,
   onToggleConverge,
   onToggleProjectOnly,
+  onToggleHideCompleted,
 }: {
   visualMode: TopologyVisualMode;
   effectiveScope: TopologyScope;
@@ -107,6 +111,7 @@ export function TopologyTopToolbar({
   showPeerMailEdges: boolean;
   showTaskEdges: boolean;
   showConvergeEdges: boolean;
+  hideCompleted: boolean;
   onSwitchVisualMode: (next: TopologyVisualMode) => void;
   onSwitchScope: (next: TopologyScope) => void;
   onToggleDispatch: () => void;
@@ -114,6 +119,7 @@ export function TopologyTopToolbar({
   onToggleTask: () => void;
   onToggleConverge: () => void;
   onToggleProjectOnly: () => void;
+  onToggleHideCompleted: () => void;
 }) {
   return (
     <div
@@ -133,7 +139,7 @@ export function TopologyTopToolbar({
           )}
         >
           <Network className="h-3 w-3" />
-          <span>空间编排拓扑</span>
+          <span>空间拓扑</span>
         </button>
         <button
           type="button"
@@ -146,7 +152,34 @@ export function TopologyTopToolbar({
           )}
         >
           <GanttChart className="h-3 w-3" />
-          <span>多轮唤醒因果泳道</span>
+          <span>时序泳道</span>
+        </button>
+      </div>
+
+      <div className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)]/94 p-1 shadow-[0_4px_16px_rgba(0,0,0,0.3)] backdrop-blur-md">
+        <button
+          type="button"
+          data-topo-hide-completed
+          aria-pressed={hideCompleted}
+          title="隐藏或显示混合活跃团队簇中的已完成成员与任务"
+          onClick={onToggleHideCompleted}
+          className={cn(
+            "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium transition-colors",
+            hideCompleted
+              ? "bg-[var(--primary)] text-[var(--primary-foreground)]"
+              : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+          )}
+        >
+          {hideCompleted ? (
+            <EyeOff className="h-3 w-3" />
+          ) : (
+            <Eye className="h-3 w-3" />
+          )}
+          <span>
+            {hideCompleted && counts.hiddenMembers > 0
+              ? `已藏 ${counts.hiddenMembers} 个已完成`
+              : "隐藏已完成"}
+          </span>
         </button>
       </div>
 
@@ -299,7 +332,7 @@ export function TopologyEmptyState({
         </h3>
         <p className="text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
           {effectiveScope === "active"
-            ? "切换到「全局拓扑」即可在无限画布上查看多智能体沙盒域、独立任务依赖 DAG、点对点质询唤醒弧与多轮时序因果泳道。"
+            ? "切换到「全局拓扑」即可在无限画布上查看多智能体沙盒域、独立任务依赖 DAG、点对点质询唤醒弧与时序泳道。"
             : "在工作台发起任务后，全套编排与调度因果关系将在此实时展开。"}
         </p>
         {effectiveScope === "active" && allClustersCount > 0 && (

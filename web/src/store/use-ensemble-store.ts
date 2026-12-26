@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo 与 ../types 领域实体及 SseEvent 类型
-// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠隐藏偏好与 O(1) applySseEvent 增量合并器）及 useSelectedRunFamily 选择器
-// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流与归档家族按需加载
+// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠与拓扑隐藏已完成偏好、O(1) applySseEvent 增量合并器）及 useSelectedRunFamily 选择器
+// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流、持久化 UI 偏好与归档家族按需加载
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo } from "react";
 import { create } from "zustand";
@@ -149,6 +149,7 @@ interface EnsembleState {
   selectedProjId: string | null;
   composerMode: "lead" | "goal" | "steer";
   notifyEnabled: boolean;
+  topologyHideCompleted: boolean;
 
   // Drag & Drop workspace organization (persisted)
   pinnedProjectIds: string[];
@@ -179,6 +180,7 @@ interface EnsembleState {
   startNewGoal: (projId?: string) => void;
   setComposerMode: (mode: "lead" | "goal" | "steer") => void;
   setNotifyEnabled: (on: boolean) => void;
+  setTopologyHideCompleted: (hide: boolean) => void;
   togglePinProject: (projId: string) => void;
   setProjectOrder: (orderedIds: string[]) => void;
   toggleCollapseProject: (projId: string) => void;
@@ -510,6 +512,7 @@ export const useEnsembleStore = create<EnsembleState>()(
       selectedProjId: null,
       composerMode: "goal",
       notifyEnabled: false,
+      topologyHideCompleted: true,
 
       pinnedProjectIds: [],
       projectOrder: [],
@@ -568,6 +571,8 @@ export const useEnsembleStore = create<EnsembleState>()(
         })),
       setComposerMode: (composerMode) => set({ composerMode }),
       setNotifyEnabled: (notifyEnabled) => set({ notifyEnabled }),
+      setTopologyHideCompleted: (topologyHideCompleted) =>
+        set({ topologyHideCompleted }),
       togglePinProject: (projId) =>
         set((s) => {
           const exists = s.pinnedProjectIds.includes(projId);
@@ -613,6 +618,7 @@ export const useEnsembleStore = create<EnsembleState>()(
         inspectorOpen: s.inspectorOpen,
         rightTab: s.rightTab,
         notifyEnabled: s.notifyEnabled,
+        topologyHideCompleted: s.topologyHideCompleted,
         pinnedProjectIds: s.pinnedProjectIds,
         projectOrder: s.projectOrder,
         collapsedProjects: s.collapsedProjects,

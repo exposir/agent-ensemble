@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
 // [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话、子成员定向插话与多模态附件上传输入栏组件
-// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长
+// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长，主输入框收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -534,7 +534,7 @@ export function ComposerBar({
                   ? `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（支持多行 - 任务清单，${swarmWorkers} 名工蜂自抢锁并行清队列）…`
                   : `在 ${curProj?.name || "当前工作区"} 开启新会话（组长自动判断直答或拉小队）…`
           }
-          className="block max-h-[220px] min-h-[44px] w-full resize-none border-none bg-transparent px-0.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
+          className="block max-h-[220px] min-h-[44px] w-full resize-none overflow-x-hidden border-none bg-transparent px-0.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
         />
 
         <AnimatePresence initial={false}>

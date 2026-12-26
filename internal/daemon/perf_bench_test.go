@@ -135,3 +135,23 @@ func BenchmarkIncrementalLiveTailVsFull128KBParse(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkAIMDLimiterAndUrgentPolicyViaPeerCore(b *testing.B) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	lim := newAIMDLimiter(Config{MaxGlobal: 24, BurstLimit: 4, LaunchSpacing: 600 * time.Millisecond})
+	posts := []store.Post{
+		{Seq: 1, FromRun: "w1", Kind: "finding", Body: "done"},
+		{Seq: 2, FromRun: "w2", Kind: "ack", Body: "ok"},
+		{Seq: 3, FromRun: "w3", Kind: "question", Body: "need guidance"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ts := now.Add(time.Duration(i) * time.Millisecond)
+		_ = lim.EffectiveLimit(ts)
+		_ = lim.ReserveLaunchDelay(ts, i%4)
+		if !isUrgentLeadMail(posts) {
+			b.Fatal("expected urgent mail")
+		}
+	}
+}

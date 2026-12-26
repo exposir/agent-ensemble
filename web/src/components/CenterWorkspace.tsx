@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../lib/utils、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
 // [OUTPUT]: 导出 CenterWorkspace 主对话、内联附件渲染与多轮协作工作台容器组件（支持归档家族完整只读视图）
-// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线、附件缩略图与差异落地
+// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线、附件缩略图与差异落地，主滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -327,7 +327,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-5 py-6"
+        className="flex-1 overflow-x-hidden overflow-y-auto px-5 py-6"
       >
         <div className="mx-auto flex w-full max-w-[820px] flex-col gap-4">
           {!curRun ? (

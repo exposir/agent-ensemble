@@ -238,4 +238,45 @@ func TestP2P3ConcurrentSharedPrepareWithBaseAndCommittedChangedFiles(t *testing.
 
 	_ = CleanWorktree(ctx, homeDir, repo, isoLease.WorkDir, isoLease.BranchName, true)
 	_ = CleanWorktree(ctx, homeDir, repo, sharedLease.WorkDir, sharedLease.BranchName, true)
+
+	// Verify shared peercore/worktree five-state physical probe reports orphaned after cleanup.
+	probe := ProbePhysical(repo, sharedLease.WorkDir, sharedLease.BranchName, false)
+	if probe.State != "orphaned" {
+		t.Fatalf("expected ProbePhysical orphaned after full cleanup, got %+v", probe)
+	}
+}
+
+func TestProbePhysicalAllFiveStatesAndPackedRefs(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	_, _ = gitOut(ctx, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "seed.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = gitOut(ctx, repo, "add", "seed.txt")
+	_, _ = gitOut(ctx, repo, "commit", "-m", "init")
+	_, _ = gitOut(ctx, repo, "branch", "ensemble/packed-check")
+	_, _ = gitOut(ctx, repo, "pack-refs", "--all", "--prune")
+
+	if sha := ReadRepoHeadSHA(repo); len(sha) != 40 {
+		t.Fatalf("ReadRepoHeadSHA = %q, want 40-char hex", sha)
+	}
+	if p := ProbePhysical(repo, "", "ensemble/packed-check", true); p.State != "cleaned" {
+		t.Fatalf("cleaned state = %+v", p)
+	}
+	existingDir := t.TempDir()
+	if p := ProbePhysical(repo, existingDir, "ensemble/packed-check", false); p.State != "pending" || !p.PathExists {
+		t.Fatalf("pending state = %+v", p)
+	}
+	missingDir := filepath.Join(t.TempDir(), "absent-wt")
+	if p := ProbePhysical(repo, missingDir, "ensemble/packed-check", false); p.State != "branch_only" || !p.BranchExists {
+		t.Fatalf("packed-ref branch_only state = %+v", p)
+	}
+	_, _ = gitOut(ctx, repo, "branch", "-D", "ensemble/packed-check")
+	if p := ProbePhysical(repo, missingDir, "ensemble/packed-check", false); p.State != "orphaned" {
+		t.Fatalf("orphaned state = %+v", p)
+	}
+	if p := ProbePhysical(filepath.Join(t.TempDir(), "missing-repo"), missingDir, "ensemble/packed-check", false); p.State != "unknown" {
+		t.Fatalf("unknown state = %+v", p)
+	}
 }

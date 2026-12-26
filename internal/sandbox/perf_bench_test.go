@@ -69,3 +69,22 @@ func BenchmarkPureGoProtectedRefSnapshotAndVerify(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkProbePhysicalFiveStateViaPeerCore(b *testing.B) {
+	dir := b.TempDir()
+	dotGit := filepath.Join(dir, ".git")
+	_ = os.MkdirAll(filepath.Join(dotGit, "refs", "heads"), 0o755)
+	const fakeSHA = "0123456789abcdef0123456789abcdef01234567"
+	_ = os.WriteFile(filepath.Join(dotGit, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dotGit, "packed-refs"), []byte(fakeSHA+" refs/heads/ensemble/bench\n"), 0o644)
+	missingWT := filepath.Join(b.TempDir(), "gone-wt")
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		p := ProbePhysical(dir, missingWT, "ensemble/bench", false)
+		if p.State != "branch_only" {
+			b.Fatalf("unexpected probe state: %+v", p)
+		}
+	}
+}

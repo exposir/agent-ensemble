@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 ../types 实体类型、./utils 终态判定与 ./topology-types 布局常量和家族树模型
 // [OUTPUT]: 导出空间编排 DAG 簇布局算法 layoutDagCluster（含沙盒域框、质询唤醒弧、共享任务池 DAG 与静默收敛门）
-// [POS]: web/src/lib 的空间 DAG 布局器，由 topology-layout.ts 在 visualMode === "dag" 时调用
+// [POS]: web/src/lib 的空间拓扑 DAG 布局器，保留隐藏已完成后的收敛门语义，由 topology-layout.ts 在 visualMode === "dag" 时调用
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type { Run, TeamTask } from "../types";
 import { isTerminalStatus } from "./utils";
@@ -44,7 +44,8 @@ export function layoutDagCluster(fam: TeamFamily): RawCluster {
     descendants.length > 0 ||
     tasks.length > 0 ||
     posts.length > 0 ||
-    approvals.length > 0;
+    approvals.length > 0 ||
+    Boolean(fam.preserveConvergence);
 
   const tasksByOwner = new Map<string, TeamTask[]>();
   for (const t of tasks) {
@@ -488,6 +489,7 @@ export function layoutDagCluster(fam: TeamFamily): RawCluster {
     width,
     height,
     isLive: isRunLive(rollup.effectiveStatus),
+    hiddenMemberCount: 0,
     sandboxZones,
     swimlanes: [],
     nodes,

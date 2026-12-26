@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 internal/guard、internal/sandbox、internal/store 与标准库 os、os/exec、encoding/json、context
+// [INPUT]: 依赖 internal/guard、internal/sandbox、internal/store、pkg/peercore/procgroup 与标准库 os、os/exec、encoding/json、context
 // [OUTPUT]: 导出 Result 结构、DetectDefaultVerifyCmd 仓库默认门禁探测器与 Run 确定性验收执行器
 // [POS]: internal/verifier 的独立客观验收层，在轮次结束时核验受保护分支/路径并在代码改动时兜底执行仓库测试门禁
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -19,6 +19,7 @@ import (
 	"github.com/exposir/agent-ensemble/internal/guard"
 	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
+	"github.com/exposir/agent-peer/pkg/peercore/procgroup"
 )
 
 type Result struct {
@@ -73,38 +74,61 @@ func Run(ctx context.Context, lease *sandbox.Lease, policy guard.Policy, verifyC
 	}
 	res.EffectiveCmd = verifyCmd
 
-	vctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-
-	var cmd *exec.Cmd
 	if lease.Mode == store.SandboxOrbStack {
-		cmd = exec.CommandContext(vctx, "docker", sandbox.BuildOrbStackArgs(lease.WorkDir, "", verifyCmd)...)
-	} else {
-		cmd = exec.CommandContext(vctx, "sh", "-lc", verifyCmd)
-		cmd.Dir = lease.WorkDir
-		cmd.Env = guard.FilterWorkerEnv(os.Environ(), nil)
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
+		vctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(vctx, "docker", sandbox.BuildOrbStackArgs(lease.WorkDir, "", verifyCmd)...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Cancel = func() error {
+			if cmd.Process != nil && cmd.Process.Pid > 0 {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				return cmd.Process.Kill()
+			}
+			return nil
 		}
-		return nil
+		cmd.WaitDelay = 500 * time.Millisecond
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		err := cmd.Run()
+		res.Output = strings.TrimSpace(buf.String())
+		if err != nil {
+			res.Passed = false
+			if res.Output == "" {
+				res.Output = err.Error()
+			} else {
+				res.Output += "\n(exit: " + err.Error() + ")"
+			}
+			if res.AutoDetected {
+				res.Output = fmt.Sprintf("[auto-verify: %s]\n%s", verifyCmd, res.Output)
+			}
+		}
+		return res
 	}
-	cmd.WaitDelay = 500 * time.Millisecond
 
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	res.Output = strings.TrimSpace(buf.String())
-	if err != nil {
+	sres, err := procgroup.RunShell(ctx, verifyCmd, procgroup.ShellOpts{
+		ShellBin:  "sh",
+		Login:     true,
+		CWD:       lease.WorkDir,
+		Env:       guard.FilterWorkerEnv(os.Environ(), nil),
+		Timeout:   5 * time.Minute,
+		WaitDelay: 500 * time.Millisecond,
+	})
+	res.Output = strings.TrimSpace(sres.Output)
+	if err != nil || sres.ExitCode != 0 {
 		res.Passed = false
-		if res.Output == "" {
-			res.Output = err.Error()
+		exitNote := ""
+		if err != nil {
+			exitNote = err.Error()
+		} else if sres.TimedOut {
+			exitNote = "timed out (exit 124)"
 		} else {
-			res.Output += "\n(exit: " + err.Error() + ")"
+			exitNote = fmt.Sprintf("exit status %d", sres.ExitCode)
+		}
+		if res.Output == "" {
+			res.Output = exitNote
+		} else {
+			res.Output += "\n(exit: " + exitNote + ")"
 		}
 		if res.AutoDetected {
 			res.Output = fmt.Sprintf("[auto-verify: %s]\n%s", verifyCmd, res.Output)

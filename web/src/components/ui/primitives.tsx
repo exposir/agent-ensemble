@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react 与 ../../lib/utils 的 cn 样式合并函数
 // [OUTPUT]: 导出 Button、Badge、Input、Textarea、MicroLabel、Kbd、StatusDot、LivePingDot、LiveWaveBars 原子 UI 原语
-// [POS]: web/src/components/ui 的 Nova 设计系统原子层，统一全站按钮尺寸、状态色标与运行波纹动效
+// [POS]: web/src/components/ui 的 Nova 设计系统原子层，统一全站按钮尺寸、状态色标、运行波纹动效与 textarea 横向溢流收口
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React from "react";
 
@@ -182,7 +182,7 @@ export const Textarea = React.forwardRef<
     <textarea
       ref={ref}
       className={cn(
-        "min-w-0 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[12px] text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)] focus:border-[var(--border-strong)]",
+        "min-w-0 overflow-x-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[12px] text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)] focus:border-[var(--border-strong)]",
         className,
       )}
       {...props}

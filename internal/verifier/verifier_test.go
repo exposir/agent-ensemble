@@ -243,3 +243,28 @@ func TestVerifierStripsHostCredentialsFromVerifyCmdEnv(t *testing.T) {
 		t.Fatalf("expected host credentials to be stripped from verify_cmd env, got %q", res.Output)
 	}
 }
+
+func TestVerifierProcgroupCancelAndNonZeroExit(t *testing.T) {
+	lease := &sandbox.Lease{
+		Mode:    store.SandboxReadonly,
+		WorkDir: t.TempDir(),
+	}
+
+	// Non-zero exit preserves output and exit status via peercore/procgroup.
+	failRes := Run(context.Background(), lease, guard.Policy{}, `echo "unit-failed"; exit 9`)
+	if failRes.Passed || !strings.Contains(failRes.Output, "unit-failed") || !strings.Contains(failRes.Output, "exit status 9") {
+		t.Fatalf("expected non-zero exit capture, got %+v", failRes)
+	}
+
+	// Context cancel reaps backgrounded grandchildren promptly via Setpgid SIGKILL.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(150*time.Millisecond, cancel)
+	t0 := time.Now()
+	cancelRes := Run(ctx, lease, guard.Policy{}, `sleep 30 & sleep 30`)
+	if cancelRes.Passed {
+		t.Fatalf("cancelled verify command must not pass: %+v", cancelRes)
+	}
+	if time.Since(t0) > 3*time.Second {
+		t.Fatalf("cancelled verify command hung reaping grandchildren: %v", time.Since(t0))
+	}
+}

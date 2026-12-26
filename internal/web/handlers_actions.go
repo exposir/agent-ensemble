@@ -481,6 +481,9 @@ func (s *Server) handleBoard(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		if list == nil {
+			list = []store.Post{}
+		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:
 		var p store.Post
@@ -575,6 +578,9 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
+		}
+		if list == nil {
+			list = []store.Schedule{}
 		}
 		writeJSON(w, http.StatusOK, list)
 	case http.MethodPost:

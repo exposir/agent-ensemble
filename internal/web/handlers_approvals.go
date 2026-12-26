@@ -27,6 +27,9 @@ func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if list == nil {
+		list = []store.Approval{}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 

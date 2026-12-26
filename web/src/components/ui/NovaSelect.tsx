@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、lucide-react 与 ../../lib/utils
 // [OUTPUT]: 导出 NovaSelectOption 类型与 NovaSelect 定制化无原生丑框下拉选择器组件
-// [POS]: web/src/components/ui 的弹出式单选基础控件，供 ComposerBar 与 TopBar 切换工作区、Agent、模型与沙盒
+// [POS]: web/src/components/ui 的弹出式单选基础控件，供 ComposerBar 与 TopBar 切换工作区、Agent、模型与沙盒，下拉列表收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -115,7 +115,7 @@ export function NovaSelect({
             }}
             transition={{ duration: 0.12 }}
             className={cn(
-              "absolute z-50 max-h-64 min-w-[204px] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-[0_16px_48px_rgba(0,0,0,0.48)]",
+              "absolute z-50 max-h-64 min-w-[204px] overflow-x-hidden overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-[0_16px_48px_rgba(0,0,0,0.48)]",
               placement === "top" ? "bottom-full mb-1.5" : "top-full mt-1.5",
               align === "right" ? "right-0" : "left-0",
               menuClassName,

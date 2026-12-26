@@ -1,5 +1,5 @@
 /* [INPUT]: 依赖 tailwindcss v4 引擎与 Nova 暗色/亮色语义色彩变量
- * [OUTPUT]: 提供全局 CSS Design Tokens、滚动条规范、拓扑画布样式（.topo-*）与实时运行波纹动画
+ * [OUTPUT]: 提供全局 CSS Design Tokens、滚动条规范、textarea 防横向溢流基线、拓扑画布样式（.topo-*）与实时运行波纹动画
  * [POS]: web/src 的唯一全局样式表与设计令牌真源，由 main.tsx 在应用启动时注入
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md */
 @import "tailwindcss";
@@ -114,6 +114,11 @@
   textarea {
     font: inherit;
     color: inherit;
+  }
+
+  textarea {
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   :where(button, a[href], input, select, textarea, [tabindex]):focus-visible {

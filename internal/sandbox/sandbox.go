@@ -1,5 +1,5 @@
-// [INPUT]: 依赖文件系统 .git 元数据（HEAD/commondir/packed-refs）与 git worktree/merge 子进程命令
-// [OUTPUT]: 导出 Prepare、Cleanup、InspectDiff、LandWorktree、CleanWorktree、ExecuteApprovedOnHost 与纯 Go ReadRepoHeadSHA
+// [INPUT]: 依赖 pkg/peercore/worktree 零子进程 .git 解析真源与 git worktree/merge 子进程命令
+// [OUTPUT]: 导出 Prepare、Cleanup、InspectDiff、LandWorktree、CleanWorktree、ExecuteApprovedOnHost、ProbePhysical 与纯 Go ReadRepoHeadSHA
 // [POS]: internal/sandbox 的物理隔离层，提供共享团队分支、独立子工作树、只读视图、零子进程 HEAD 传感与本地合并落地能力
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package sandbox
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/exposir/agent-ensemble/internal/store"
+	"github.com/exposir/agent-peer/pkg/peercore/worktree"
 )
 
 var wtCreateMu sync.Mutex
@@ -32,143 +33,30 @@ type Lease struct {
 }
 
 func isHexSHA(s string) bool {
-	if len(s) != 40 && len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
-			return false
-		}
-	}
-	return true
+	return worktree.IsHexSHA(s)
 }
 
-// resolveGitDirs locates the active gitDir (worktree-specific) and commonDir (shared refs/objects)
-// in pure Go (~10µs) without spawning `git rev-parse` subprocesses (~70ms each under macOS EDR).
 func resolveGitDirs(dir string) (gitDir, commonDir string, ok bool) {
-	if dir == "" {
-		return "", "", false
-	}
-	cur, err := filepath.Abs(dir)
-	if err != nil {
-		return "", "", false
-	}
-	for depth := 0; depth < 24; depth++ {
-		dotGit := filepath.Join(cur, ".git")
-		if st, err := os.Stat(dotGit); err == nil {
-			if st.IsDir() {
-				gd := dotGit
-				cd := dotGit
-				if b, cerr := os.ReadFile(filepath.Join(gd, "commondir")); cerr == nil {
-					rel := strings.TrimSpace(string(b))
-					if rel != "" {
-						if !filepath.IsAbs(rel) {
-							rel = filepath.Clean(filepath.Join(gd, rel))
-						}
-						cd = rel
-					}
-				}
-				if _, herr := os.Stat(filepath.Join(gd, "HEAD")); herr == nil {
-					return gd, cd, true
-				}
-			} else {
-				b, rerr := os.ReadFile(dotGit)
-				if rerr == nil {
-					line := strings.TrimSpace(string(b))
-					if strings.HasPrefix(line, "gitdir:") {
-						gd := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-						if !filepath.IsAbs(gd) {
-							gd = filepath.Clean(filepath.Join(cur, gd))
-						}
-						cd := gd
-						if cb, cerr := os.ReadFile(filepath.Join(gd, "commondir")); cerr == nil {
-							rel := strings.TrimSpace(string(cb))
-							if rel != "" {
-								if !filepath.IsAbs(rel) {
-									rel = filepath.Clean(filepath.Join(gd, rel))
-								}
-								cd = rel
-							}
-						}
-						if _, herr := os.Stat(filepath.Join(gd, "HEAD")); herr == nil {
-							return gd, cd, true
-						}
-					}
-				}
-			}
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return "", "", false
+	return worktree.ResolveGitDirs(dir)
 }
 
 func readRefSHAPure(commonDir, ref string) string {
-	curRef := strings.TrimSpace(ref)
-	for hop := 0; hop < 5 && curRef != ""; hop++ {
-		if isHexSHA(curRef) {
-			return strings.ToLower(curRef)
-		}
-		loosePath := filepath.Join(commonDir, filepath.FromSlash(curRef))
-		if b, err := os.ReadFile(loosePath); err == nil {
-			val := strings.TrimSpace(string(b))
-			if strings.HasPrefix(val, "ref:") {
-				curRef = strings.TrimSpace(strings.TrimPrefix(val, "ref:"))
-				continue
-			}
-			if isHexSHA(val) {
-				return strings.ToLower(val)
-			}
-		}
-		if pb, err := os.ReadFile(filepath.Join(commonDir, "packed-refs")); err == nil {
-			for _, line := range strings.Split(string(pb), "\n") {
-				line = strings.TrimSpace(line)
-				if line == "" || line[0] == '#' || line[0] == '^' {
-					continue
-				}
-				sha, name, found := strings.Cut(line, " ")
-				if found && strings.TrimSpace(name) == curRef && isHexSHA(sha) {
-					return strings.ToLower(sha)
-				}
-			}
-		}
-		break
-	}
-	return ""
+	return worktree.ReadRefSHA(commonDir, ref)
 }
 
 func readHeadPure(dir string) (symRef, sha, commonDir string, ok bool) {
-	gd, cd, found := resolveGitDirs(dir)
-	if !found {
-		return "", "", "", false
-	}
-	b, err := os.ReadFile(filepath.Join(gd, "HEAD"))
-	if err != nil {
-		return "", "", cd, false
-	}
-	val := strings.TrimSpace(string(b))
-	if strings.HasPrefix(val, "ref:") {
-		sym := strings.TrimSpace(strings.TrimPrefix(val, "ref:"))
-		return sym, readRefSHAPure(cd, sym), cd, true
-	}
-	if isHexSHA(val) {
-		return "", strings.ToLower(val), cd, true
-	}
-	return "", "", cd, true
+	return worktree.ReadHeadPure(dir)
 }
 
 // ReadRepoHeadSHA resolves a Git repository's current HEAD commit SHA in pure Go
-// (zero git subprocesses, <0.05ms) for zero-token git_change autopilot sensors.
+// via the shared peercore/worktree core (~10µs, zero git subprocesses).
 func ReadRepoHeadSHA(repoRoot string) string {
-	_, sha, _, ok := readHeadPure(repoRoot)
-	if !ok {
-		return ""
-	}
-	return sha
+	return worktree.ReadRepoHeadSHA(repoRoot)
+}
+
+// ProbePhysical delegates five-state physical worktree verification to peercore/worktree.
+func ProbePhysical(repoRoot, worktreePath, branchName string, markedCleaned bool) worktree.PhysicalProbe {
+	return worktree.ProbePhysical(repoRoot, worktreePath, branchName, markedCleaned)
 }
 
 func snapshotProtectedRefs(_ context.Context, repoRoot string) map[string]string {

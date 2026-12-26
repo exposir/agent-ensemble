@@ -1,6 +1,8 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+// @ts-expect-error - web tsconfig omits @types/node; Vitest runs this test under Node.
+import { readFileSync } from "node:fs";
 
 import { App } from "./App";
 import { useEnsembleStore } from "./store/use-ensemble-store";
@@ -221,6 +223,7 @@ describe("Agent Ensemble Nova UI", () => {
       selectedRunId: null,
       selectedProjId: null,
       composerMode: "goal",
+      topologyHideCompleted: true,
       pinnedProjectIds: [],
       projectOrder: [],
       collapsedProjects: {},
@@ -425,6 +428,33 @@ describe("Agent Ensemble Nova UI", () => {
     });
   });
 
+  it("clips horizontal overflow in ComposerBar, shared Textarea, and vertical scroll panels", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    const composerTextarea = screen.getByPlaceholderText(/继续追问或追加任务/);
+    expect(composerTextarea).toHaveClass("overflow-x-hidden");
+
+    const sidebar = screen
+      .getByPlaceholderText("搜索任务或工作区...")
+      .closest("aside");
+    const sidebarScroll = sidebar?.querySelector(":scope > .overflow-y-auto");
+    expect(sidebarScroll).not.toBeNull();
+    expect(sidebarScroll).toHaveClass("overflow-x-hidden");
+
+    fireEvent.click(screen.getByRole("button", { name: "STATE.md" }));
+    const sharedTextarea = await screen.findByDisplayValue(/initial state/);
+    expect(sharedTextarea).toHaveClass("overflow-x-hidden");
+
+    for (const panel of Array.from(document.querySelectorAll(".overflow-y-auto"))) {
+      expect(panel).toHaveClass("overflow-x-hidden");
+    }
+
+    const indexCss = readFileSync("src/index.css", "utf8");
+    expect(indexCss).toMatch(/(?:^|\n)\s*textarea\s*\{[^}]*overflow-x:\s*hidden/);
+    expect(indexCss).toMatch(/(?:^|\n)\s*textarea\s*\{[^}]*overflow-y:\s*auto/);
+  });
+
   it("renders GFM markdown code blocks, opens Cmd+K command palette, and switches team peers via TopBar", async () => {
     render(<App />);
     await screen.findByText("Team 自治决策结论");
@@ -602,8 +632,8 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(edgePill);
     expect(await screen.findByText("EDGE PROTOCOL")).toBeInTheDocument();
 
-    // P1: Switch to Temporal Causality Swimlane mode (`多轮唤醒因果泳道`) and click a Turn block
-    fireEvent.click(screen.getByRole("button", { name: /多轮唤醒因果泳道/ }));
+    // P1: Switch to Temporal Swimlane mode (`时序泳道`) and click a Turn block
+    fireEvent.click(screen.getByRole("button", { name: /时序泳道/ }));
     expect(canvas.getAttribute("data-visual-mode")).toBe("swimlane");
     expect(await screen.findByText("TEAM LEAD")).toBeInTheDocument();
     const turnBlock = canvas.querySelector(
@@ -2635,5 +2665,76 @@ describe("Agent Ensemble Nova UI", () => {
       useEnsembleStore.getState().setOverview(archivedOverview as never);
     });
     await waitFor(() => expect(familyFetches).toBe(2));
+  });
+
+  it("aligns topology terminology and toggles hide-completed across spatial DAG and temporal swimlane views", async () => {
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        const base = makeOverviewFixture();
+        return {
+          ok: true,
+          json: async () => ({
+            ...base,
+            runs: base.runs.map((r) =>
+              r.id === "run_root1" ? { ...r, status: "running" } : r,
+            ),
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+    expect(
+      screen.getByRole("button", { name: /空间拓扑/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /时序泳道/ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("空间编排拓扑")).not.toBeInTheDocument();
+    expect(screen.queryByText("多轮唤醒因果泳道")).not.toBeInTheDocument();
+
+    expect(
+      canvas.querySelector('[data-topo-node="run_child1"]'),
+    ).toBeNull();
+    expect(canvas.querySelector('[data-topo-node="task:task_1"]')).toBeNull();
+    const toggleOn = canvas.querySelector(
+      "[data-topo-hide-completed]",
+    ) as HTMLElement;
+    expect(toggleOn).toBeTruthy();
+    expect(toggleOn.getAttribute("aria-pressed")).toBe("true");
+    expect(toggleOn.textContent).toContain("已藏 1 个已完成");
+    expect(
+      canvas.querySelector(".topo-cluster-head")?.textContent,
+    ).toContain("已藏 1");
+
+    fireEvent.click(toggleOn);
+    expect(useEnsembleStore.getState().topologyHideCompleted).toBe(false);
+    expect(
+      canvas.querySelector('[data-topo-node="run_child1"]'),
+    ).toBeTruthy();
+    expect(
+      canvas.querySelector('[data-topo-node="task:task_1"]'),
+    ).toBeTruthy();
+    const toggleOff = canvas.querySelector(
+      "[data-topo-hide-completed]",
+    ) as HTMLElement;
+    expect(toggleOff.getAttribute("aria-pressed")).toBe("false");
+    expect(toggleOff.textContent).toContain("隐藏已完成");
+
+    fireEvent.click(toggleOff);
+    expect(useEnsembleStore.getState().topologyHideCompleted).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /时序泳道/ }));
+    expect(canvas.getAttribute("data-visual-mode")).toBe("swimlane");
+    expect(
+      canvas.querySelector('[data-topo-node="turn:run_child1:1"]'),
+    ).toBeNull();
+    expect(
+      canvas.querySelector('[data-topo-node="turn:run_root1:1"]'),
+    ).toBeTruthy();
   });
 });

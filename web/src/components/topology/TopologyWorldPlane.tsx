@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils、../ui/primitives 与 ./TopologyNodeCard
 // [OUTPUT]: 导出 TopologyWorldPlane 世界坐标图层组件及 RenderedTopologyEdge 类型
-// [POS]: web/src/components/topology 的 GPU 合成世界平面，承载团队簇边框、沙盒隔离区、因果泳道、SVG 矢量弧与节点卡片
+// [POS]: web/src/components/topology 的 GPU 合成世界平面，承载团队簇边框与已藏计数、沙盒隔离区、时序泳道、SVG 矢量弧与节点卡片
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   MouseEvent as ReactMouseEvent,
@@ -124,6 +124,9 @@ export function TopologyWorldPlane({
                   : ""}
                 {cluster.rollup.totalCostUsd > 0
                   ? ` · $${cluster.rollup.totalCostUsd.toFixed(2)}`
+                  : ""}
+                {cluster.hiddenMemberCount > 0
+                  ? ` · 已藏 ${cluster.hiddenMemberCount}`
                   : ""}
               </span>
             </header>

@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、@dnd-kit/*、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/*
 // [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与支持搜索过滤计数的已归档会话折叠区导航栏组件
-// [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤匹配与预算计量栏
+// [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤匹配与预算计量栏，纵向滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -323,7 +323,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 pb-3">
+      <div className="flex-1 overflow-x-hidden overflow-y-auto px-2 pb-3">
         {pendingApprovals.length > 0 && (
           <div className="mb-2">
             <div className="flex items-center justify-between px-2 py-1.5">
@@ -472,7 +472,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
               >
                 <div
                   data-testid="archived-runs-list"
-                  className="mt-1 max-h-[168px] space-y-0.5 overflow-y-auto"
+                  className="mt-1 max-h-[168px] space-y-0.5 overflow-x-hidden overflow-y-auto"
                 >
                   {filteredArchivedRuns.length === 0 ? (
                     <p className="px-2 py-1 text-[10.5px] text-[var(--subtle-foreground)]">
