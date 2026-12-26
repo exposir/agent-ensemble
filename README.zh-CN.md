@@ -1,5 +1,7 @@
 # agent-ensemble
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 [English](README.md) | **简体中文**
 
 用纯 Go（零 CGO）写的本地常驻多智能体协作运行时：单二进制可执行文件，内置 Nova Web 控制台与原生 macOS 桌面端 `Agent Ensemble.app`，状态存在本地 SQLite WAL 读写双连接池里。
