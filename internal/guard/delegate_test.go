@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/exposir/agent-ensemble/internal/store"
 )
 
 func testEnvMap(env []string) map[string]string {
@@ -350,6 +352,7 @@ func TestBuildWorkerEnvResolvesClaudeAndStripsInheritedDelegateVars(t *testing.T
 		"ENSEMBLE_DELEGATE_MODE=1",
 		"ENSEMBLE_DELEGATE_SETTINGS=/leaked.json",
 		"ENSEMBLE_DELEGATE_SYSTEM_PROMPT=leaked prompt",
+		"ENSEMBLE_SWARM_GATEWAY_MODE=observe",
 		"ENSEMBLE_WORKER_SYSTEM_PROMPT=leaked worker prompt",
 	)
 	env := BuildWorkerEnv(base, home, t.TempDir(), map[string]string{
@@ -359,7 +362,7 @@ func TestBuildWorkerEnvResolvesClaudeAndStripsInheritedDelegateVars(t *testing.T
 	if m["ENSEMBLE_REAL_CLAUDE"] != fakeClaude {
 		t.Fatalf("ENSEMBLE_REAL_CLAUDE = %q, want %q", m["ENSEMBLE_REAL_CLAUDE"], fakeClaude)
 	}
-	for _, k := range []string{"ENSEMBLE_DELEGATE_MODE", "ENSEMBLE_DELEGATE_SETTINGS", "ENSEMBLE_DELEGATE_SYSTEM_PROMPT", "ENSEMBLE_WORKER_SYSTEM_PROMPT"} {
+	for _, k := range []string{"ENSEMBLE_DELEGATE_MODE", "ENSEMBLE_DELEGATE_SETTINGS", "ENSEMBLE_DELEGATE_SYSTEM_PROMPT", "ENSEMBLE_SWARM_GATEWAY_MODE", "ENSEMBLE_WORKER_SYSTEM_PROMPT"} {
 		if _, exists := m[k]; exists {
 			t.Fatalf("inherited %s must be stripped from worker env, got %q", k, m[k])
 		}
@@ -382,5 +385,282 @@ func TestDelegateBlocksVerifyFlagAcrossEnsembleSubcommands(t *testing.T) {
 	}
 	if !validateDelegateBash(`ensemble spawn --sandbox worktree --label w1 "do task"`, 0) {
 		t.Fatalf("expected normal ensemble spawn without --verify to be allowed")
+	}
+}
+
+func runSwarmBash(t *testing.T, phase, command string) DelegateHookDecision {
+	t.Helper()
+	return EvaluateSwarmGatewayHook(DelegateHookInput{
+		ToolName:  "Bash",
+		ToolInput: map[string]any{"command": command},
+	}, t.TempDir(), phase)
+}
+
+func TestIsSwarmGatewayBoundary(t *testing.T) {
+	cases := []struct {
+		name string
+		run  store.Run
+		want bool
+	}{
+		{"depth0 swarm", store.Run{Depth: 0, Mode: store.RunModeSwarm}, true},
+		{"depth1 swarm worker", store.Run{Depth: 1, Mode: store.RunModeSwarm}, false},
+		{"depth0 team", store.Run{Depth: 0, Mode: store.RunModeTeam}, false},
+		{"depth0 chief", store.Run{Depth: 0, Mode: store.RunModeChief}, false},
+		{"depth0 solo", store.Run{Depth: 0, Mode: store.RunModeSolo}, false},
+		{"implicit team", store.Run{Depth: 0}, false},
+	}
+	for _, tc := range cases {
+		if got := IsSwarmGateway(tc.run); got != tc.want {
+			t.Fatalf("%s: IsSwarmGateway = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestEvaluateSwarmGatewayHookLaunchPhaseAllowlist(t *testing.T) {
+	allowed := []string{
+		`ensemble swarm-launch --workers 2`,
+		`ensemble swarm-launch --workers=16 --task "Audit store"`,
+		`ensemble swarm-launch --workers 3 --task "A" --task "B"`,
+		`ensemble swarm-launch --workers 4 --task "Check > and ; inside double quotes"`,
+		`ensemble swarm-launch --workers 2 --task 'check $(cat /etc/passwd); rm -rf /'`,
+		`ensemble meter`,
+		`ensemble peers --json`,
+		`ensemble status`,
+		`ensemble show run_abc --turns --json`,
+		`ensemble board --run run_abc --limit 20`,
+		`ensemble board --root run_abc --grep foo --tail 5`,
+		`ensemble diff run_abc --stat`,
+		`ensemble task list --root run_abc`,
+		`ensemble task ls --json`,
+		`ensemble msg inbox --ack=false`,
+		`ensemble peers | head -n 5`,
+		`ensemble board --run run_x | awk -F: '{print $1}' | cut -d' ' -f1 | tr -d '"' | tail -n +2`,
+		`ensemble task list | awk -v x=1 '{print x, $1}'`,
+		`ensemble peers && ensemble task list`,
+		`ensemble board --run run_x; ensemble meter`,
+		`ensemble peers;`,
+		"ensemble peers\nensemble task list",
+	}
+	for _, cmd := range allowed {
+		if d := runSwarmBash(t, "launch", cmd); !d.Allow {
+			t.Fatalf("launch phase expected allow for %q, got deny: %s", cmd, d.Reason)
+		}
+	}
+	allowedInLaunchOnly := []string{
+		`ensemble swarm-launch --workers 2`,
+		`ensemble swarm-launch --workers=8 --task "Audit daemon"`,
+	}
+	for _, cmd := range allowedInLaunchOnly {
+		if d := runSwarmBash(t, "observe", cmd); d.Allow {
+			t.Fatalf("observe phase must hard-deny %q", cmd)
+		} else if !strings.Contains(d.Reason, "只读观察阶段") {
+			t.Fatalf("observe deny reason for %q = %q", cmd, d.Reason)
+		}
+	}
+}
+
+func TestEvaluateSwarmGatewayHookLaunchPhaseDeniesWritesAndBadLaunch(t *testing.T) {
+	denied := []string{
+		`ensemble swarm-launch`,
+		`ensemble swarm-launch --workers 1`,
+		`ensemble swarm-launch --workers 17`,
+		`ensemble swarm-launch --workers 0`,
+		`ensemble swarm-launch --workers abc`,
+		`ensemble swarm-launch --workers`,
+		`ensemble swarm-launch --workers 2 --task`,
+		`ensemble swarm-launch --workers 2 --task ""`,
+		`ensemble swarm-launch --workers 2 --unknown x`,
+		`ensemble swarm-launch --workers 2 --verify "id"`,
+		`ensemble swarm-launch --workers 2 extra`,
+		`ensemble swarm-launch --workers 2 --task "A" --verify=id`,
+		`ensemble spawn --label a "do work"`,
+		`ensemble task add -q "do work"`,
+		`ensemble task claim task_1`,
+		`ensemble task done task_1 --result ok`,
+		`ensemble task fail task_1 --result bad`,
+		`ensemble task list --verify x`,
+		`ensemble msg send lead "hi"`,
+		`ensemble msg broadcast "hi"`,
+		`ensemble team close`,
+		`ensemble team retry-failed`,
+		`ensemble decide-team --chosen x`,
+		`ensemble cancel run_1`,
+		`ensemble approve --title x`,
+		`ensemble approve --title x --exec id`,
+		`ensemble land run_1`,
+		`ensemble clean run_1`,
+		`ensemble post "hi"`,
+		`ensemble chief "hi"`,
+		`ensemble goal "hi"`,
+		`ensemble steer run_1 "hi"`,
+		`ensemble runs cancel run_1`,
+		`ensemble ps`,
+		`ensemble logs run_1`,
+		`ensemble state --project demo`,
+		`ensemble --home /tmp swarm-launch --workers 2`,
+		`ensemble swarm --workers 2 "hi"`,
+		`ensemble`,
+	}
+	for _, cmd := range denied {
+		if d := runSwarmBash(t, "launch", cmd); d.Allow {
+			t.Fatalf("launch phase expected deny for %q, got allow", cmd)
+		}
+	}
+}
+
+func TestEvaluateSwarmGatewayHookObservePhaseOnlyReadOnly(t *testing.T) {
+	allowed := []string{
+		`ensemble meter`,
+		`ensemble peers --json`,
+		`ensemble status`,
+		`ensemble show peer_1 --json`,
+		`ensemble board --run root_1 --limit 10`,
+		`ensemble diff root_1 --stat`,
+		`ensemble task list`,
+		`ensemble task ls --json`,
+		`ensemble msg inbox --ack=false`,
+		`ensemble msg inbox --root root_1 --ack=false`,
+		`ensemble msg inbox -ack false`,
+		`ensemble board --run root_1 | head -n 20`,
+		`ensemble peers && ensemble task list`,
+	}
+	for _, cmd := range allowed {
+		if d := runSwarmBash(t, "observe", cmd); !d.Allow {
+			t.Fatalf("observe phase expected allow for %q, got deny: %s", cmd, d.Reason)
+		}
+	}
+	denied := []string{
+		`ensemble swarm-launch --workers 2`,
+		`ensemble swarm-post "漏查了 docker，补查一下"`,
+		`ensemble spawn --label a "do work"`,
+		`ensemble task add "do work"`,
+		`ensemble task claim t`,
+		`ensemble task done t`,
+		`ensemble msg send lead hi`,
+		`ensemble msg broadcast hi`,
+		`ensemble msg inbox`,
+		`ensemble msg inbox --ack=true`,
+		`ensemble msg inbox --ack true`,
+		`ensemble team close`,
+		`ensemble decide-team --chosen x`,
+		`ensemble approve --title x`,
+		`ensemble land root_1`,
+		`ensemble clean root_1`,
+		`head -n 5 README.md`,
+		`cat README.md`,
+	}
+	for _, cmd := range denied {
+		if d := runSwarmBash(t, "observe", cmd); d.Allow {
+			t.Fatalf("observe phase expected deny for %q, got allow", cmd)
+		} else if !strings.Contains(d.Reason, "只读观察阶段") {
+			t.Fatalf("unexpected observe deny reason for %q: %s", cmd, d.Reason)
+		}
+	}
+}
+
+func TestEvaluateSwarmGatewayHookBlocksShellInjectionSubstitutionAndHeredoc(t *testing.T) {
+	attacks := []string{
+		``,
+		`   `,
+		`ls -la`,
+		`cat README.md`,
+		`git status`,
+		`go test ./...`,
+		`find . -name x`,
+		`grep -r secret .`,
+		`sh -c "echo hi"`,
+		`bash -lc "ls"`,
+		`python3 -c "print(1)"`,
+		`node -e "1"`,
+		`curl https://example.com`,
+		`env ensemble peers`,
+		`command ensemble peers`,
+		`PATH=/tmp ensemble peers`,
+		`ENSEMBLE_SWARM_GATEWAY_MODE=observe ensemble peers`,
+		`ensemble peers $(cat /etc/passwd)`,
+		`ensemble show $(cat /etc/passwd)`,
+		`ensemble board --run $(cat /etc/passwd)`,
+		`ensemble swarm-launch --workers $(echo 3)`,
+		`ensemble swarm-launch --workers 2 --task "$(cat /etc/passwd)"`,
+		"ensemble peers `cat /etc/passwd`",
+		`T1=$(ensemble swarm-launch --workers 2)`,
+		`T1=$(ensemble peers)`,
+		`ensemble peers > /tmp/out`,
+		`ensemble peers >> /tmp/out`,
+		`ensemble peers 2>/tmp/err`,
+		`ensemble peers < /etc/passwd`,
+		`ensemble task list <<EOF
+body
+EOF`,
+		`ensemble peers &`,
+		`ensemble peers &&`,
+		`ensemble peers || ls`,
+		`ensemble peers ; ; ensemble task list`,
+		`ensemble peers | cat`,
+		`ensemble peers | grep foo`,
+		`ensemble peers | tee /tmp/out`,
+		`ensemble peers | sh`,
+		`ensemble peers | head /etc/passwd`,
+		`ensemble peers | awk -f /tmp/a.awk`,
+		`ensemble peers | awk '{system("cat /etc/passwd")}'`,
+		`ensemble swarm-launch --workers 2; cat /etc/passwd`,
+		`ensemble swarm-launch --workers 2 && ensemble msg broadcast hi`,
+		`ensemble peers && cat /etc/passwd`,
+		"ensemble peers\ncat /etc/passwd",
+		`ensemble task list "oops`,
+	}
+	for _, phase := range []string{"launch", "observe"} {
+		for _, cmd := range attacks {
+			if d := runSwarmBash(t, phase, cmd); d.Allow {
+				t.Fatalf("phase=%s expected deny for attack %q, got allow", phase, cmd)
+			}
+		}
+	}
+}
+
+func TestEvaluateSwarmGatewayHookReadAndToolBoundary(t *testing.T) {
+	home := "/Users/expo/.ensemble"
+	for _, p := range []string{
+		"/Users/expo/.ensemble/attachments/att_1_shot.png",
+		"/tmp/other/attachments/att_2_report.pdf",
+		"/tmp/.user_uploaded/upload.png",
+		"/Users/expo/.ensemble/projects/demo/STATE.md",
+		"STATE.md",
+	} {
+		d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": p}}, home, "observe")
+		if !d.Allow {
+			t.Fatalf("expected Read allow for %q, got deny: %s", p, d.Reason)
+		}
+	}
+	for _, p := range []string{
+		"",
+		"/Users/expo/ai-home/repos/agent-ensemble/internal/guard/guard.go",
+		"/tmp/attachments/../secret.go",
+		"/Users/expo/.ensemble/projects/demo/STATE.md.bak",
+	} {
+		d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": p}}, home, "launch")
+		if d.Allow || !strings.Contains(d.Reason, "Read 仅允许读取上传附件与 STATE.md") {
+			t.Fatalf("expected Read deny for %q, got allow=%v reason=%s", p, d.Allow, d.Reason)
+		}
+	}
+	for _, tool := range []string{"Edit", "Write", "NotebookEdit", "Grep", "Glob", "WebFetch", "WebSearch", "Agent", "Task", ""} {
+		d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: tool}, home, "observe")
+		if d.Allow || !strings.Contains(d.Reason, "Swarm Gateway") {
+			t.Fatalf("expected tool %q deny, got allow=%v reason=%s", tool, d.Allow, d.Reason)
+		}
+	}
+	if d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Bash", ToolInput: map[string]any{"command": "ensemble peers"}}, home, "bogus"); d.Allow {
+		t.Fatal("invalid phase must fail closed")
+	}
+	if d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": "STATE.md"}}, home, ""); d.Allow {
+		t.Fatal("empty phase must fail closed even for Read")
+	}
+}
+
+func TestSwarmGatewaySystemPromptCoversPhasesAndBoundaries(t *testing.T) {
+	for _, want := range []string{"Swarm Gateway", "swarm-launch", "workers", "2..16", "idle", "只读", "ensemble show", "STATE.md", "paseo-progress"} {
+		if !strings.Contains(SwarmGatewaySystemPrompt, want) {
+			t.Fatalf("SwarmGatewaySystemPrompt missing %q", want)
+		}
 	}
 }

@@ -11,4 +11,5 @@ members:
   security_test.go: Host/Origin/CSRF/Content-Type 安全矩阵、附件 XSS 响应头、审批并发 409、family 详情与 SSE 续传 resync 集成测试套件
   server.go: 内嵌 Nova 静态资源托管、安全中间件包裹、Slim+Gzip /api/overview 概览接口、工作区/会话列表与带 Last-Event-ID 续传的 /api/events SSE 流
   server_test.go: HTTP 控制平面路由、Auto 审批联动、团队收口与 SSE 推送单测套件
+  swarm_steer_test.go: 默认 Gateway 只读追问与 deliver=blackboard 黑板续波 HTTP 接口单测套件
 protocol: 变更时更新此头部，然后检查 AGENTS.md

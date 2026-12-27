@@ -294,19 +294,42 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 	case "steer":
 		var req struct {
 			Message string `json:"message"`
+			Deliver string `json:"deliver"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		out, queued, err := s.store.SteerOrQueueRun(ctx, id, "human", req.Message)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		deliver := strings.ToLower(strings.TrimSpace(req.Deliver))
+		var (
+			out    store.Run
+			queued bool
+		)
+		switch deliver {
+		case "", "gateway":
+			var err error
+			out, queued, err = s.store.SteerOrQueueRun(ctx, id, "human", req.Message)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		case "blackboard":
+			var err error
+			out, err = s.store.PostSwarmBlackboard(ctx, id, "human", req.Message)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid deliver %q (expected gateway|blackboard)", req.Deliver)})
 			return
 		}
 		slim := store.CompactRunForOverview(out)
 		evMsg := "Steered " + out.ID
-		if queued {
+		switch {
+		case deliver == "blackboard":
+			evMsg = "Broadcast follow-up to swarm blackboard " + out.ID
+		case queued:
 			evMsg = "Queued follow-up to active Lead mailbox " + out.ID
 			w.Header().Set("X-Ensemble-Queued", "1")
 		}
@@ -652,7 +675,7 @@ func (s *Server) handleScheduleAction(w http.ResponseWriter, r *http.Request) {
 				ProjectID:   sc.ProjectID,
 				Label:       "巡航蜂群 · " + sc.Name,
 				Goal:        sc.Goal,
-				Workers:     3,
+				Workers:     0,
 				SandboxMode: sc.SandboxMode,
 				VerifyCmd:   sc.VerifyCmd,
 				CreatedBy:   "schedule:" + sc.ID,

@@ -469,7 +469,7 @@ func steerRunTx(ctx context.Context, tx *sql.Tx, r Run, actor, message string) (
 	}
 	r.Turns = append(r.Turns, nextTurn)
 	prio := 90
-	if r.Depth > 0 {
+	if r.Depth > 0 || (r.Depth == 0 && r.Mode == RunModeSwarm) {
 		prio = 95
 	}
 	res, err := tx.ExecContext(ctx, `

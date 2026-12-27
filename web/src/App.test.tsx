@@ -175,6 +175,7 @@ describe("Agent Ensemble Nova UI", () => {
 
   beforeEach(() => {
     window.scrollTo = vi.fn();
+    useToastStore.setState({ toasts: [] });
     if (typeof window.PointerEvent === "undefined") {
       class PolyfillPointerEvent extends MouseEvent {
         pointerId: number;
@@ -231,6 +232,13 @@ describe("Agent Ensemble Nova UI", () => {
       expandedRunTeams: {},
       searchQuery: "",
       boardFilter: "",
+      runMode: "team",
+      swarmWorkers: 0,
+      agentCli: "",
+      model: "group/deepseek1214",
+      sandboxMode: "",
+      verifyOpen: false,
+      verifyCmd: "",
     });
 
     fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1649,7 +1657,86 @@ describe("Agent Ensemble Nova UI", () => {
     });
   });
 
-  it("supports leaderless peer swarm mode with worker count selector and swarm badge", async () => {
+  it("defaults new swarm sessions to auto workers (workers: 0) with gateway placeholder and toast", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const ov = {
+      ...base,
+      runs: [
+        ...base.runs,
+        {
+          id: "run_swarm_1",
+          project_id: "proj_1",
+          depth: 0,
+          mode: "swarm" as const,
+          label: "无组长蜂群 (3工蜂)",
+          goal: "- Fix parser\n- Fix lexer",
+          status: "idle" as const,
+          priority: 70,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "human",
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith("/api/overview")) {
+        return { ok: true, json: async () => ov };
+      }
+      if (url === "/api/runs" && init?.method === "POST") {
+        return { ok: true, json: async () => ({ id: "run_swarm_auto", mode: "swarm", status: "pending" }) };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByTestId("swarm-badge");
+
+    fireEvent.click(screen.getByTestId("composer-new-session"));
+    fireEvent.click(screen.getByTitle("协作模式"));
+    fireEvent.click(await screen.findByText("无组长蜂群"));
+
+    // Default swarm headcount must be "自动人数" (value 0), never coerced back to 3.
+    const workerSelect = screen.getByTitle("平级工蜂数量");
+    expect(workerSelect).toHaveTextContent("自动人数");
+    fireEvent.click(workerSelect);
+    expect(
+      await screen.findByText("入口代理按任务复杂度自动决定工蜂数"),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: /自动人数/ }));
+
+    const swarmArea = screen.getByPlaceholderText(
+      /入口代理自动评估人数，工蜂全自主协作，收官结构化汇总/,
+    );
+    fireEvent.change(swarmArea, { target: { value: "- Audit A\n- Audit B" } });
+    fireEvent.keyDown(swarmArea, { key: "Enter" });
+
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) => String(u) === "/api/runs" && (init as RequestInit)?.method === "POST",
+      );
+      expect(postCall).toBeTruthy();
+      const body = JSON.parse(String((postCall![1] as RequestInit).body));
+      expect(body).toMatchObject({
+        project_id: "proj_1",
+        mode: "swarm",
+        workers: 0,
+      });
+    });
+    expect(
+      await screen.findByText(
+        /已在 agent-ensemble 启动无组长蜂群（入口代理自动评估人数，工蜂全自主协作，收官结构化汇总）/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("supports leaderless peer swarm mode with manual worker count selector and swarm badge", async () => {
     const now = new Date().toISOString();
     const base = makeOverviewFixture();
     const ov = {
@@ -1696,8 +1783,11 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(await screen.findByText("无组长蜂群"));
     fireEvent.click(screen.getByTitle("平级工蜂数量"));
     fireEvent.click(await screen.findByText("4 工蜂"));
+    expect(screen.getByTitle("平级工蜂数量")).toHaveTextContent("4 工蜂");
 
-    const swarmArea = screen.getByPlaceholderText(/启动无组长蜂群/);
+    const swarmArea = screen.getByPlaceholderText(
+      /4 名工蜂 0 秒直发，入口代理只读待命并收官汇总/,
+    );
     fireEvent.change(swarmArea, { target: { value: "- Audit A\n- Audit B" } });
     fireEvent.keyDown(swarmArea, { key: "Enter" });
 
@@ -1712,6 +1802,29 @@ describe("Agent Ensemble Nova UI", () => {
         workers: 4,
       });
     });
+    expect(
+      await screen.findByText(
+        /已在 agent-ensemble 启动无组长蜂群（4 名平级工蜂 · 0 秒直发 · 入口代理只读待命）/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("defaults swarmWorkers to auto (0) and preserves every persisted legal headcount while normalizing unknown values", async () => {
+    expect(useEnsembleStore.getInitialState().swarmWorkers).toBe(0);
+
+    const merge = useEnsembleStore.persist.getOptions().merge!;
+    const current = useEnsembleStore.getState();
+
+    // Missing legacy key falls back to auto mode without dropping store actions.
+    const migratedOld = merge({}, current);
+    expect(migratedOld.swarmWorkers).toBe(0);
+    expect(typeof migratedOld.setOverview).toBe("function");
+
+    for (const valid of [0, 2, 3, 4, 6]) {
+      expect(merge({ swarmWorkers: valid }, current).swarmWorkers).toBe(valid);
+    }
+    expect(merge({ swarmWorkers: 5 }, current).swarmWorkers).toBe(0);
+    expect(merge({ swarmWorkers: "3" }, current).swarmWorkers).toBe(3);
   });
 
   it("uploads image attachments via file input and paste, previews and removes chips, and renders inline thumbnails in CenterWorkspace", async () => {
@@ -1976,7 +2089,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(screen.getByText("first.png")).toBeInTheDocument();
   });
 
-  it("shows TopBar swarm badge, Composer swarm banner, and steers a swarm run from the sidebar", async () => {
+  it("defaults active swarm sessions to read-only gateway queries, routes explicit blackboard deliveries, and resets deliver mode when switching sessions", async () => {
     const now = new Date().toISOString();
     const base = makeOverviewFixture();
     const ov = {
@@ -2021,42 +2134,98 @@ describe("Agent Ensemble Nova UI", () => {
 
     render(<App />);
     await screen.findByTestId("swarm-badge");
-
     const sidebar = document.querySelector("aside")!;
-    const swarmRow = await waitFor(() => {
-      const btn = [...sidebar.querySelectorAll("button")].find((b) =>
-        b.textContent?.includes("无组长蜂群 (3工蜂)"),
-      );
-      expect(btn).toBeTruthy();
-      return btn!;
-    });
-    fireEvent.click(swarmRow);
-    expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_1");
+    const findSidebarRunButton = (text: string) =>
+      [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes(text),
+      )!;
+    const steerCalls = () =>
+      fetchMock.mock.calls
+        .filter(
+          ([u, init]) =>
+            String(u) === "/api/runs/run_swarm_1/steer" &&
+            (init as RequestInit)?.method === "POST",
+        )
+        .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
 
+    fireEvent.click(findSidebarRunButton("无组长蜂群 (3工蜂)"));
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_1");
     expect(
       within(screen.getByRole("banner")).getByText("无组长蜂群"),
     ).toBeInTheDocument();
+
+    // Default target is the read-only entry agent: never wakes or interrupts workers.
     const banner = screen.getByTestId("composer-lead-banner");
-    expect(banner).toHaveTextContent("向无组长蜂群追加任务");
-    expect(banner).toHaveTextContent("无组长蜂群 (3工蜂)");
+    expect(banner).toHaveTextContent("只读问入口");
+    expect(banner).toHaveTextContent("向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）");
+    const gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
+    const blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
+    expect(gatewayBtn).toHaveAttribute("aria-pressed", "true");
+    expect(blackboardBtn).toHaveAttribute("aria-pressed", "false");
 
-    const textarea = screen.getByPlaceholderText(/向无组长蜂群.*追加新任务/);
-    fireEvent.change(textarea, { target: { value: "追加检查 router 边界" } });
-    fireEvent.keyDown(textarea, { key: "Enter" });
-
-    await waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledWith(
-        "/api/runs/run_swarm_1/steer",
-        expect.objectContaining({ method: "POST" }),
-      );
-    });
-    const steerCall = fetchMock.mock.calls.find(
-      ([u, init]) =>
-        String(u) === "/api/runs/run_swarm_1/steer" &&
-        (init as RequestInit)?.method === "POST",
+    let textarea = screen.getByPlaceholderText(
+      /向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）/,
     );
-    expect(JSON.parse(String((steerCall![1] as RequestInit).body))).toMatchObject({
-      message: "追加检查 router 边界",
+    fireEvent.change(textarea, { target: { value: "现在进展如何？" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(steerCalls()).toHaveLength(1));
+    expect(steerCalls()[0]).toEqual({
+      message: "现在进展如何？",
+      deliver: "gateway",
+    });
+    expect(
+      await screen.findByText("已向蜂群入口代理发送只读查询（未打断运行中工蜂）"),
+    ).toBeInTheDocument();
+
+    // Explicit blackboard switch highlights amber and carries deliver: "blackboard".
+    fireEvent.click(blackboardBtn);
+    expect(gatewayBtn).toHaveAttribute("aria-pressed", "false");
+    expect(blackboardBtn).toHaveAttribute("aria-pressed", "true");
+    const boardBanner = screen.getByTestId("composer-lead-banner");
+    expect(boardBanner).toHaveTextContent("投递黑板");
+    expect(boardBanner).toHaveTextContent("向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）");
+    expect(boardBanner).toHaveClass("text-[var(--amber)]");
+    textarea = screen.getByPlaceholderText(
+      /向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）/,
+    );
+    fireEvent.change(textarea, { target: { value: "新增任务：补齐 parser 边界单测" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(steerCalls()).toHaveLength(2));
+    expect(steerCalls()[1]).toEqual({
+      message: "新增任务：补齐 parser 边界单测",
+      deliver: "blackboard",
+    });
+    expect(
+      await screen.findByText("已投递到蜂群共享黑板并唤醒工蜂"),
+    ).toBeInTheDocument();
+
+    // Switching to another session resets the target back to read-only gateway.
+    fireEvent.click(findSidebarRunButton("sqlite-pool-debate"));
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_root1");
+    expect(
+      screen.queryByTestId("composer-swarm-deliver-gateway"),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(findSidebarRunButton("无组长蜂群 (3工蜂)"));
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_1");
+    expect(screen.getByTestId("composer-swarm-deliver-gateway")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("composer-swarm-deliver-blackboard")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(
+      "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
+    );
+    textarea = screen.getByPlaceholderText(/向蜂群入口代理询问进展或追问/);
+    fireEvent.change(textarea, { target: { value: "收口前请汇总证据" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(steerCalls()).toHaveLength(3));
+    expect(steerCalls()[2]).toEqual({
+      message: "收口前请汇总证据",
+      deliver: "gateway",
     });
   });
 
@@ -2096,7 +2265,7 @@ describe("Agent Ensemble Nova UI", () => {
     const options = [...targetSelect!.options];
     expect(options.map((opt) => opt.textContent?.trim())).toEqual([
       "组长协作（专属巡航组长）",
-      "无组长蜂群（3 名平级工蜂）",
+      "无组长蜂群（入口代理自动评估人数）",
     ]);
     expect(
       options.some(

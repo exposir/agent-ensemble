@@ -1038,17 +1038,19 @@ func TestP0P1MailboxWaveResetCappedTeammateNoLivelockAndConcurrentScheduleDispat
 }
 
 type leaderlessSwarmRunner struct {
-	st          *store.Store
-	leadCalls   atomic.Int32
-	workerCalls atomic.Int32
+	st             *store.Store
+	gatewayCalls   atomic.Int32
+	workerCalls    atomic.Int32
+	lastGatewayReq atomic.Value
 }
 
 func (r *leaderlessSwarmRunner) Name() string { return "leaderless-swarm" }
 
 func (r *leaderlessSwarmRunner) Run(ctx context.Context, req runner.Request) (runner.Response, error) {
 	if req.Run.Depth == 0 {
-		r.leadCalls.Add(1)
-		return runner.Response{}, errors.New("swarm virtual root anchor MUST NEVER be dispatched to an LLM")
+		r.gatewayCalls.Add(1)
+		r.lastGatewayReq.Store(req)
+		return runner.Response{Output: "synthesized final answer from swarm evidence", CostUSD: 0.02, Duration: 5 * time.Millisecond}, nil
 	}
 	r.workerCalls.Add(1)
 	rootID := req.RootRunID
@@ -1064,7 +1066,7 @@ func (r *leaderlessSwarmRunner) Run(ctx context.Context, req runner.Request) (ru
 	}, nil
 }
 
-func TestLeaderlessPeerSwarmSelfClaimZeroLeadTokensAndHostAutoSummary(t *testing.T) {
+func TestLeaderlessPeerSwarmSelfClaimGatewaySynthesisAndReadOnlyFollowUp(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1119,34 +1121,42 @@ func TestLeaderlessPeerSwarmSelfClaimZeroLeadTokensAndHostAutoSummary(t *testing
 
 	finalRoot, _ := st.GetRun(ctx, root.ID)
 	if finalRoot.Status != store.RunDone {
-		t.Fatalf("expected leaderless swarm root auto-closed to RunDone, got %s", finalRoot.Status)
+		t.Fatalf("expected swarm root auto-closed to RunDone, got %s", finalRoot.Status)
 	}
-	if sr.leadCalls.Load() != 0 {
-		t.Fatalf("expected ZERO Lead LLM calls in leaderless swarm, got %d", sr.leadCalls.Load())
+	if sr.gatewayCalls.Load() != 1 {
+		t.Fatalf("expected exactly ONE gateway quiescence synthesis call, got %d", sr.gatewayCalls.Load())
 	}
-	if !strings.Contains(finalRoot.Output, "无组长蜂群自动汇总（0 Lead Token）") || !strings.Contains(finalRoot.Output, "完成 `4`") {
-		t.Fatalf("expected zero-token host scoreboard summary in root output, got:\n%s", finalRoot.Output)
+	if finalRoot.Output != "synthesized final answer from swarm evidence" {
+		t.Fatalf("expected gateway structured synthesis output, got:\n%s", finalRoot.Output)
+	}
+	if req, ok := sr.lastGatewayReq.Load().(runner.Request); !ok || req.Run.ID != root.ID || !req.SwarmHasWorkers {
+		t.Fatalf("expected synthesis turn request with SwarmHasWorkers=true, got %+v", sr.lastGatewayReq.Load())
 	}
 
-	// Follow-up steer on a finished swarm injects Task #5 + broadcasts to peers and auto-converges again with 0 Lead tokens!
-	if _, queued, err := st.SteerOrQueueRun(ctx, root.ID, "human", "Fix optimizer pass #5"); err != nil || !queued {
-		t.Fatalf("swarm follow-up steer failed: queued=%v err=%v", queued, err)
+	// Default follow-up steer on a finished swarm wakes ONLY the Gateway (no new task/broadcast, workers stay done).
+	beforeWorkers := sr.workerCalls.Load()
+	if _, queued, err := st.SteerOrQueueRun(ctx, root.ID, "human", "what shipped?"); err != nil || queued {
+		t.Fatalf("swarm follow-up Gateway steer failed: queued=%v err=%v", queued, err)
 	}
 	d.Notify()
-
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		got, _ := st.GetRun(ctx, root.ID)
-		_, _, doneCnt, _ := st.CountTeamTasksByStatus(ctx, root.ID)
-		if got.Status == store.RunDone && doneCnt == 5 {
+		if got.Status == store.RunDone && sr.gatewayCalls.Load() >= 2 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	after2, _ := st.GetRun(ctx, root.ID)
+	afterFollowUp, _ := st.GetRun(ctx, root.ID)
 	_, _, doneAfter, _ := st.CountTeamTasksByStatus(ctx, root.ID)
-	if after2.Status != store.RunDone || doneAfter != 5 || sr.leadCalls.Load() != 0 {
-		t.Fatalf("expected swarm follow-up Task #5 completed & auto-closed with 0 Lead calls, got status=%s done=%d leadCalls=%d", after2.Status, doneAfter, sr.leadCalls.Load())
+	if afterFollowUp.Status != store.RunDone || doneAfter != 4 {
+		t.Fatalf("expected read-only follow-up to return done with 4 tasks, got status=%s done=%d", afterFollowUp.Status, doneAfter)
+	}
+	if sr.workerCalls.Load() != beforeWorkers {
+		t.Fatalf("read-only Gateway follow-up must not wake workers: workerCalls %d -> %d", beforeWorkers, sr.workerCalls.Load())
+	}
+	if len(afterFollowUp.Turns) != 3 {
+		t.Fatalf("expected gateway initial + synthesis + follow-up turns, got %d", len(afterFollowUp.Turns))
 	}
 }
 
@@ -1170,17 +1180,26 @@ func TestSwarmBoundaryClampingNumberedTasksCapExhaustionAndAutopilotTrigger(t *t
 		t.Fatal(err)
 	}
 
-	// 1. Validation & worker clamping (0->3, 1->2, 99->16) + numbered list extraction + dedup.
+	// 1. Validation & dispatch modes: Workers=0 -> pending Swarm Gateway with 0 workers;
+	//    explicit N clamps to 2..16 with numbered-task extraction & dedup.
 	if _, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{ProjectID: proj.ID}); err == nil {
 		t.Fatal("expected CreateSwarm with empty goal & tasks to fail")
 	}
-	_, wDefault, tNumbered, err := st.CreateSwarm(ctx, store.SwarmRequest{
+	autoRoot, wAuto, tAuto, err := st.CreateSwarm(ctx, store.SwarmRequest{
 		ProjectID: proj.ID,
 		Workers:   0,
+		Goal:      "Audit the codebase",
+	})
+	if err != nil || autoRoot.Status != store.RunPending || autoRoot.Mode != store.RunModeSwarm || len(wAuto) != 0 || len(tAuto) != 0 {
+		t.Fatalf("expected Workers=0 auto gateway pending with 0 workers/tasks, got root=%s(%s) w=%d t=%d err=%v", autoRoot.Mode, autoRoot.Status, len(wAuto), len(tAuto), err)
+	}
+	_, wNumbered, tNumbered, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID: proj.ID,
+		Workers:   3,
 		Goal:      "1. Audit A\n2. Audit B\n3) Audit C\n4) Audit A",
 	})
-	if err != nil || len(wDefault) != 3 || len(tNumbered) != 3 {
-		t.Fatalf("expected default 3 workers & 3 deduplicated numbered tasks, got w=%d t=%d err=%v", len(wDefault), len(tNumbered), err)
+	if err != nil || len(wNumbered) != 3 || len(tNumbered) != 3 {
+		t.Fatalf("expected explicit 3 workers & 3 deduplicated numbered tasks, got w=%d t=%d err=%v", len(wNumbered), len(tNumbered), err)
 	}
 	_, wMin, _, err := st.CreateSwarm(ctx, store.SwarmRequest{ProjectID: proj.ID, Workers: 1, Goal: "Min clamp"})
 	if err != nil || len(wMin) != 2 {
@@ -1219,7 +1238,7 @@ func TestSwarmBoundaryClampingNumberedTasksCapExhaustionAndAutopilotTrigger(t *t
 		t.Fatalf("leftover open task must stay open, got %+v", tasksLeft)
 	}
 
-	// 3. Daemon processDueSchedules with TargetMode=RunModeSwarm creates 0-Lead swarm root + 3 workers!
+	// 3. Daemon processDueSchedules with TargetMode=RunModeSwarm creates auto Swarm Gateway root (Workers=0)!
 	sc, err := st.CreateSchedule(ctx, store.Schedule{
 		ProjectID:   proj.ID,
 		Name:        "timer-swarm",
@@ -1243,11 +1262,11 @@ func TestSwarmBoundaryClampingNumberedTasksCapExhaustionAndAutopilotTrigger(t *t
 			break
 		}
 	}
-	if foundSchedSwarm == nil || foundSchedSwarm.Status != store.RunIdle {
-		t.Fatalf("expected processDueSchedules to spawn 0-Lead swarm anchor, got %+v", foundSchedSwarm)
+	if foundSchedSwarm == nil || foundSchedSwarm.Status != store.RunPending {
+		t.Fatalf("expected processDueSchedules to spawn auto Swarm Gateway root (pending), got %+v", foundSchedSwarm)
 	}
 	schedPeers, _ := st.ListTeamPeers(ctx, foundSchedSwarm.ID)
-	if len(schedPeers) != 4 {
-		t.Fatalf("expected 1 anchor + 3 workers from autopilot swarm, got %d", len(schedPeers))
+	if len(schedPeers) != 1 {
+		t.Fatalf("expected 1 auto Swarm Gateway root (deferred worker launch), got %d", len(schedPeers))
 	}
 }

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 vitest、./api 的 api 单例与 ApiError 错误类型
-// [OUTPUT]: 验证全部写请求附加 X-Ensemble-CSRF、Slim 概览头、归档家族接口契约与审批 409 清晰错误
+// [OUTPUT]: 验证全部写请求附加 X-Ensemble-CSRF、Slim 概览头、归档家族接口契约、steerRun 按需 deliver 载荷与审批 409 清晰错误
 // [POS]: web/src/lib 的统一 HTTP 通信出口契约回归单测，锁定跨端 CSRF 与冲突处理边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -75,6 +75,26 @@ describe("web api gateway contract", () => {
     expect(upload.init?.method).toBe("POST");
     expect(upload.init?.body).toBeInstanceOf(FormData);
     expect(plainHeaders(upload.init)["Content-Type"]).toBeUndefined();
+  });
+
+  it("includes steer deliver target only when explicitly requested", async () => {
+    const { calls } = installFetchMock();
+
+    await api.steerRun("run/1", "status?");
+    await api.steerRun("run/1", "status?", "gateway");
+    await api.steerRun("run/1", "new task", "blackboard");
+
+    expect(calls).toHaveLength(3);
+    expect(calls.map((c) => JSON.parse(String(c.init?.body)))).toEqual([
+      { message: "status?" },
+      { message: "status?", deliver: "gateway" },
+      { message: "new task", deliver: "blackboard" },
+    ]);
+    for (const call of calls) {
+      expect(call.url).toBe("/api/runs/run%2F1/steer");
+      expect(call.init?.method).toBe("POST");
+      expect(plainHeaders(call.init)["Content-Type"]).toBe("application/json");
+    }
   });
 
   it("keeps read requests CSRF-free and requests slim overview", async () => {

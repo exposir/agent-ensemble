@@ -83,27 +83,43 @@ func cmdBoard(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("board", flag.ExitOnError)
 	projName := fs.String("project", "", "project filter")
 	rootID := fs.String("root", "", "filter to a specific root run's team debate stream")
+	runID := fs.String("run", "", "alias for --root (defaults to current ENSEMBLE_ROOT_RUN_ID)")
 	channel := fs.String("channel", "", "channel filter")
 	tag := fs.String("tag", "", "tag filter")
 	grep := fs.String("grep", "", "substring search across body/ref/tag")
 	since := fs.Int64("since", 0, "since seq")
 	tail := fs.Int("tail", 30, "limit")
+	limit := fs.Int("limit", 0, "limit (alias for --tail)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	_ = fs.Parse(args)
+	effectiveRoot := strings.TrimSpace(*rootID)
+	if effectiveRoot == "" {
+		effectiveRoot = strings.TrimSpace(*runID)
+	}
+	if effectiveRoot == "" {
+		effectiveRoot = resolveActiveRootID(ctx, st, "")
+	}
 	var (
 		posts []store.Post
 		err   error
 	)
-	if *rootID != "" {
-		posts, err = st.ListTeamPosts(ctx, *rootID)
+	if effectiveRoot != "" {
+		posts, err = st.ListTeamPosts(ctx, effectiveRoot)
+		if err == nil && *limit > 0 && len(posts) > *limit {
+			posts = posts[len(posts)-*limit:]
+		}
 	} else {
+		lim := *limit
+		if lim <= 0 {
+			lim = *tail
+		}
 		var pid string
 		if *projName != "" {
 			if p, gerr := st.GetProject(ctx, *projName); gerr == nil {
 				pid = p.ID
 			}
 		}
-		posts, err = st.ListPosts(ctx, pid, *channel, *tag, *grep, *since, *tail)
+		posts, err = st.ListPosts(ctx, pid, *channel, *tag, *grep, *since, lim)
 	}
 	if err != nil {
 		fatal("%v", err)

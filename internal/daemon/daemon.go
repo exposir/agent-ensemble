@@ -430,7 +430,7 @@ func (d *Daemon) processDueSchedules(ctx context.Context) {
 				ProjectID:   sc.ProjectID,
 				Label:       "巡航蜂群 · " + sc.Name,
 				Goal:        prompt,
-				Workers:     3,
+				Workers:     0,
 				SandboxMode: sc.SandboxMode,
 				VerifyCmd:   sc.VerifyCmd,
 				CreatedBy:   "schedule:" + sc.ID,
@@ -533,8 +533,10 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	}
 
 	// Hard outer wall 1: per-session budget ceiling (0 = unlimited).
-	// Never block the Lead's final post-quiescence synthesis turn so already-completed teammate work always converges.
-	if policy.MaxBudgetUSD > 0 && !isTeamQuiescenceSynthesisTurn(run) {
+	// Never block the Lead's final post-quiescence synthesis turn or the Swarm Gateway's
+	// read-only observation/synthesis turns, so already-completed work always converges.
+	swarmGateway := guard.IsSwarmGateway(run)
+	if policy.MaxBudgetUSD > 0 && !isTeamQuiescenceSynthesisTurn(run) && !swarmGateway {
 		sessionSpend := d.store.TeamSpendUSD(ctx, run.ID)
 		if err := policy.CheckBudget(sessionSpend); err != nil {
 			_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", err.Error(), 0, 0)
@@ -561,6 +563,11 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	mode := run.SandboxMode
 	if mode == "" {
 		mode = proj.SandboxMode
+	}
+	if swarmGateway {
+		// Swarm Gateway never owns or touches a writable worktree; it always leases read-only
+		// so it can never create/steal the shared `ensemble/<root_id>` worker worktree.
+		mode = store.SandboxReadonly
 	}
 	basePath := proj.Path
 	if run.WorktreePath != "" && (mode == store.SandboxReadonly || mode == store.SandboxNone) {
@@ -605,6 +612,18 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", "sandbox prepare failed: "+err.Error(), 0, 0)
 		return
 	}
+	// Keep the Swarm Gateway's persisted worktree/branch empty so ResolveRunWorktree keeps
+	// resolving the workers' shared `ensemble/<root_id>` worktree for diff/land.
+	recLease := lease
+	if swarmGateway {
+		recLease = &sandbox.Lease{
+			Mode:          lease.Mode,
+			WorkDir:       run.WorktreePath,
+			BranchName:    run.BranchName,
+			RepoRoot:      lease.RepoRoot,
+			ProtectedRefs: lease.ProtectedRefs,
+		}
+	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	d.registerActive(run.ID, cancelRun)
@@ -615,21 +634,60 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 
 	// Refresh run from DB in case it was cancelled or closed just before launch.
 	if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status.IsTerminal() {
-		d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, lease)
+		d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, recLease)
 		return
 	}
 
-	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunRunning, lease.WorkDir, lease.BranchName, "", "", 0, 0)
+	_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunRunning, recLease.WorkDir, recLease.BranchName, "", "", 0, 0)
 	d.publishRunEvent(ctx, "run.running", proj.ID, run.ID, fmt.Sprintf("Started %s (%s) in %s", run.ID, d.runner.Name(), lease.WorkDir))
+
+	swarmHasWorkers := false
+	swarmPhase := ""
+	if swarmGateway {
+		peers, perr := d.store.ListTeamPeers(ctx, run.ID)
+		workerCnt := 0
+		allWorkersTerminal := true
+		if perr == nil {
+			for _, p := range peers {
+				if p.Depth == 0 {
+					continue
+				}
+				workerCnt++
+				if !p.Status.IsTerminal() {
+					allWorkersTerminal = false
+				}
+			}
+		}
+		swarmHasWorkers = workerCnt > 0
+		if workerCnt == 0 {
+			swarmPhase = "launch"
+		} else {
+			openCnt, inProgCnt, _, _ := d.store.CountTeamTasksByStatus(ctx, run.ID)
+			if allWorkersTerminal && openCnt == 0 && inProgCnt == 0 && !isTeamQuiescenceSynthesisTurn(run) {
+				swarmPhase = "settled"
+			} else {
+				swarmPhase = "observe"
+			}
+		}
+	}
+
+	execRun := run
+	if swarmGateway {
+		// Propagate effective readonly sandbox into runner.Request so ALL agent CLIs
+		// (codex, pi, dst, qoder, claude) receive `--readonly` and never mutate proj.Path.
+		execRun.SandboxMode = store.SandboxReadonly
+	}
 
 	meter, _ := d.store.GetMeter(ctx, proj.ID, run.ID)
 	resp, runErr := d.runner.Run(runCtx, runner.Request{
-		HomeDir:   d.store.HomeDir(),
-		Project:   proj,
-		Run:       run,
-		RootRunID: d.store.ResolveRootRunID(ctx, run.ID),
-		WorkDir:   lease.WorkDir,
-		Meter:     meter,
+		HomeDir:         d.store.HomeDir(),
+		Project:         proj,
+		Run:             execRun,
+		RootRunID:       d.store.ResolveRootRunID(ctx, run.ID),
+		WorkDir:         lease.WorkDir,
+		Meter:           meter,
+		SwarmHasWorkers: swarmHasWorkers,
+		SwarmPhase:      swarmPhase,
 	})
 	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
 	if resp.SessionID != "" {
@@ -638,11 +696,11 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 
 	if runCtx.Err() != nil {
 		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status.IsTerminal() {
-			_ = d.store.UpdateRunMetrics(ctx, run.ID, latest.Status, lease.WorkDir, lease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+			_ = d.store.UpdateRunMetrics(ctx, run.ID, latest.Status, recLease.WorkDir, recLease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
 			if latest.Status == store.RunCancelled {
 				d.cleanupFailedRun(ctx, run)
 			} else {
-				d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, lease)
+				d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, recLease)
 			}
 			return
 		}
@@ -650,9 +708,14 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 
 	if runErr != nil {
 		if runCtx.Err() == nil && runner.IsRateLimitError(runErr, resp.Output) {
-			if retryOK, attempt, delay, capNow := d.limiter.OnRateLimit(time.Now(), run.ID, len(d.sem)); retryOK {
+			now := time.Now()
+			// AIMD shrinks the congestion window by one per 429 wave; feeding a transient
+			// slot count below the current window would collapse it to 1 and starve retries
+			// behind unrelated in-flight runs.
+			observed := max(len(d.sem), d.limiter.EffectiveLimit(now))
+			if retryOK, attempt, delay, capNow := d.limiter.OnRateLimit(now, run.ID, observed); retryOK {
 				note := fmt.Sprintf("[429 rate-limited, warm retry #%d in %s, aimd_cap=%d] %s", attempt, delay.Round(10*time.Millisecond), capNow, runErr.Error())
-				if requeued, rerr := d.store.RequeueRateLimitedRun(ctx, run.ID, lease.WorkDir, lease.BranchName, note, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds()); rerr == nil && requeued {
+				if requeued, rerr := d.store.RequeueRateLimitedRun(ctx, run.ID, recLease.WorkDir, recLease.BranchName, note, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds()); rerr == nil && requeued {
 					d.logger.Printf("[aimd-429] suspended %s (attempt=%d, backoff=%s, cap=%d)", run.ID, attempt, delay, capNow)
 					d.publishRunEvent(ctx, "run.updated", proj.ID, run.ID, note)
 					time.AfterFunc(delay, func() {
@@ -665,7 +728,11 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 			}
 		}
 		d.limiter.ClearRun(run.ID)
-		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+		if swarmGateway && d.handleSwarmGatewayFailure(ctx, proj, run, resp, runErr) {
+			return
+		}
+		_, _ = d.store.ReleaseOwnerTasks(ctx, run.ID)
+		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, recLease.WorkDir, recLease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
 		d.cleanupFailedRun(ctx, run)
 		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, runErr.Error())
 		return
@@ -673,10 +740,15 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	d.limiter.ClearRun(run.ID)
 
 	// Hard outer wall 3: out-of-band protected-path check + optional deterministic verify_cmd.
-	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunVerifying, lease.WorkDir, lease.BranchName, resp.Output, "", resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
-	vres := verifier.Run(runCtx, lease, policy, run.VerifyCmd)
+	// The read-only Swarm Gateway never edits code; shard verify_cmd already gates every worker.
+	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunVerifying, recLease.WorkDir, recLease.BranchName, resp.Output, "", resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+	verifyCmd := run.VerifyCmd
+	if swarmGateway {
+		verifyCmd = ""
+	}
+	vres := verifier.Run(runCtx, lease, policy, verifyCmd)
 	if !vres.Passed {
-		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, lease.WorkDir, lease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
+		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, recLease.WorkDir, recLease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
 		d.cleanupFailedRun(ctx, run)
 		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, "verify failed: "+vres.Output)
 		if len(vres.ProtectedViolation) > 0 {
@@ -695,5 +767,5 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		return
 	}
 
-	d.finishRunTurn(ctx, proj, run, lease, resp)
+	d.finishRunTurn(ctx, proj, run, recLease, resp)
 }

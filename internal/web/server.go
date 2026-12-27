@@ -339,11 +339,15 @@ func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			slimRoot := store.CompactRunForOverview(root)
+			startMsg := fmt.Sprintf("Started leaderless swarm %s (%d peers)", root.ID, len(workers))
+			if len(workers) == 0 {
+				startMsg = fmt.Sprintf("Started Swarm Gateway %s (auto mode: evaluating mission)", root.ID)
+			}
 			s.publishEvent(daemon.Event{
 				Type:      "run.created",
 				ProjectID: root.ProjectID,
 				RefID:     root.ID,
-				Message:   fmt.Sprintf("Started leaderless swarm %s (%d peers)", root.ID, len(workers)),
+				Message:   startMsg,
 				Run:       &slimRoot,
 			})
 			for i := range workers {

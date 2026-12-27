@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
-// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话、子成员定向插话与多模态附件上传输入栏组件
-// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长，主输入框收口横向溢流
+// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群只读问入口/黑板投递切换与多模态附件上传输入栏组件
+// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长，蜂群会话默认只读询问入口代理且切换会话自动回落，主输入框收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -9,10 +9,12 @@ import {
   Bot,
   CornerDownRight,
   Cpu,
+  Eye,
   FileText,
   GitBranch,
   Hexagon,
   LoaderCircle,
+  Megaphone,
   Paperclip,
   Plus,
   Terminal,
@@ -20,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 
-import { api } from "../lib/api";
+import { api, type SteerDeliver } from "../lib/api";
 import { appendAttachmentsToPrompt, fmtFileSize } from "../lib/attachments";
 import { cn, resolveRootRun } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
@@ -42,6 +44,33 @@ interface PendingAttachment {
   status: "uploading" | "ready";
   meta?: AttachmentMeta;
 }
+
+const SWARM_DELIVER_MODES = ["gateway", "blackboard"] as const;
+
+const SWARM_DELIVER_COPY = {
+  gateway: {
+    label: "只读问入口",
+    activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
+    hint: "只读问入口 · 不打断运行中工蜂 · Enter 发送",
+    banner: "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
+    toast: "已向蜂群入口代理发送只读查询（未打断运行中工蜂）",
+  },
+  blackboard: {
+    label: "投递黑板",
+    activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
+    hint: "投递共享黑板 · 写入高优任务并广播唤醒平级工蜂 · Enter 发送",
+    banner: "向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）",
+    toast: "已投递到蜂群共享黑板并唤醒工蜂",
+  },
+};
+
+const SWARM_SETTLED_GATEWAY_COPY = {
+  label: "问入口/补查",
+  activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
+  hint: "蜂群已收口 · 问入口可直答细节，要求补查将自动写黑板唤醒全部热工蜂 · Enter 发送",
+  banner: "向蜂群入口代理追问细节，或直接要求补查遗漏（自动投递黑板唤醒全队）",
+  toast: "已发送给蜂群入口代理（可直答或自动发起补查）",
+};
 
 export function ComposerBar({
   curRun,
@@ -81,6 +110,7 @@ export function ComposerBar({
   const [submitting, setSubmitting] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
+  const [swarmDeliver, setSwarmDeliver] = useState<SteerDeliver>("gateway");
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSeqRef = useRef(0);
@@ -99,8 +129,30 @@ export function ComposerBar({
         (composerMode === "steer" && !isChildView)),
   );
   const targetLeadRun = isIntervenePeer ? curRun : rootRun || curRun;
+  const swarmSessionRunId =
+    isSessionLead && targetLeadRun?.mode === "swarm" ? targetLeadRun.id : null;
+  const isSwarmSession = Boolean(swarmSessionRunId);
+  const isSwarmSettled = Boolean(
+    isSwarmSession &&
+      targetLeadRun &&
+      (targetLeadRun.status === "done" ||
+        targetLeadRun.status === "failed" ||
+        targetLeadRun.status === "cancelled"),
+  );
+  const swarmCopy =
+    swarmDeliver === "gateway" && isSwarmSettled
+      ? SWARM_SETTLED_GATEWAY_COPY
+      : SWARM_DELIVER_COPY[swarmDeliver];
+  const isSwarmBlackboard = isSwarmSession && swarmDeliver === "blackboard";
+  const BannerIcon = isSwarmSession ? (isSwarmBlackboard ? Megaphone : Eye) : Users;
+  const bannerIconClass = isSwarmSession ? (isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--green)]") : "text-[var(--blue)]";
   const hasText = promptText.trim().length > 0;
   const hasVerify = Boolean(verifyCmd.trim());
+
+  // Any switch to another session must fall back to read-only gateway queries before paint so a stray Enter can't wake workers.
+  useLayoutEffect(() => {
+    setSwarmDeliver("gateway");
+  }, [swarmSessionRunId]);
   const readyAttachments = useMemo(
     () =>
       attachments.flatMap((item) =>
@@ -131,18 +183,19 @@ export function ComposerBar({
 
   const modeOptions = useMemo(
     () => [
-      { value: "team", label: "组长协作", sub: "Claude Agent Teams · 入口主将轻侦察、自由编排派队并汇总收口" },
-      { value: "swarm", label: "无组长蜂群", sub: "Anthropic 16-Claude 范式 · 0 组长，N 名平级工蜂抢锁自组织清队列" },
+      { value: "team", label: "组长协作", sub: "Claude Agent Teams · 入口组长纯编排派队、零改码并汇总收口" },
+      { value: "swarm", label: "无组长蜂群", sub: "只读入口/收口代理 · 自动定人数、不打断工蜂自治、收官结构化汇总" },
     ],
     [],
   );
 
   const workerOptions = useMemo(
     () => [
-      { value: "2", label: "2 工蜂", sub: "轻量双路并行自组织" },
-      { value: "3", label: "3 工蜂", sub: "默认三路均衡吞吐" },
-      { value: "4", label: "4 工蜂", sub: "四路高并发清队列" },
-      { value: "6", label: "6 工蜂", sub: "大规模批量攻坚" },
+      { value: "0", label: "自动人数", sub: "入口代理按任务复杂度自动决定工蜂数" },
+      { value: "2", label: "2 工蜂", sub: "手动指定 · 0 秒直发 · 轻量双路并行" },
+      { value: "3", label: "3 工蜂", sub: "手动指定 · 0 秒直发 · 三路均衡吞吐" },
+      { value: "4", label: "4 工蜂", sub: "手动指定 · 0 秒直发 · 四路高并发清队列" },
+      { value: "6", label: "6 工蜂", sub: "手动指定 · 0 秒直发 · 大规模批量攻坚" },
     ],
     [],
   );
@@ -290,14 +343,20 @@ export function ComposerBar({
     setSubmitting(true);
     try {
       if ((isIntervenePeer || isSessionLead) && targetLeadRun) {
-        await api.steerRun(targetLeadRun.id, text);
+        if (isSwarmSession) {
+          await api.steerRun(targetLeadRun.id, text, swarmDeliver);
+        } else {
+          await api.steerRun(targetLeadRun.id, text);
+        }
         setPromptText("");
         setAttachments([]);
         pushToast(
-          isIntervenePeer
-            ? `已向子成员 ${targetLeadRun.label || targetLeadRun.id} 发送插话指令`
-            : `已发送给会话组长 ${targetLeadRun.label || targetLeadRun.id}`,
-          "green",
+          isSwarmSession
+            ? swarmCopy.toast
+            : isIntervenePeer
+              ? `已向子成员 ${targetLeadRun.label || targetLeadRun.id} 发送插话指令`
+              : `已发送给会话组长 ${targetLeadRun.label || targetLeadRun.id}`,
+          isSwarmBlackboard ? "amber" : "green",
         );
         onRefresh();
       } else {
@@ -322,7 +381,9 @@ export function ComposerBar({
         selectRun(created.id);
         pushToast(
           normalizedRunMode === "swarm"
-            ? `已在 ${curProj.name} 启动无组长蜂群（${swarmWorkers} 名平级工蜂 · 0 组长 Token）`
+            ? swarmWorkers === 0
+              ? `已在 ${curProj.name} 启动无组长蜂群（入口代理自动评估人数，工蜂全自主协作，收官结构化汇总）`
+              : `已在 ${curProj.name} 启动无组长蜂群（${swarmWorkers} 名平级工蜂 · 0 秒直发 · 入口代理只读待命）`
             : `已在 ${curProj.name} 启动新会话组长`,
           "green",
         );
@@ -372,19 +433,16 @@ export function ComposerBar({
                 </>
               ) : isSessionLead && targetLeadRun ? (
                 <>
-                  {targetLeadRun.mode === "swarm" ? (
-                    <Hexagon className="h-3 w-3 shrink-0 text-[var(--green)]" />
-                  ) : (
-                    <Users className="h-3 w-3 shrink-0 text-[var(--blue)]" />
-                  )}
-                  <span className="truncate" data-testid="composer-lead-banner">
-                    {targetLeadRun.mode === "swarm" ? (
+                  <BannerIcon className={cn("h-3 w-3 shrink-0", bannerIconClass)} />
+                  <span className={cn("truncate", isSwarmBlackboard && "text-[var(--amber)]")} data-testid="composer-lead-banner">
+                    {isSwarmSession ? (
                       <>
-                        向无组长蜂群追加任务{" "}
-                        <span className="font-medium text-[var(--foreground)]">
+                        {swarmCopy.label}{" "}
+                        <span className={cn("font-medium", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--foreground)]")}>
                           {targetLeadRun.label || targetLeadRun.id}
                         </span>
-                        （0 组长 · 直接写入任务板并广播唤醒平级工蜂）
+                        {" · "}
+                        {swarmCopy.banner}
                       </>
                     ) : (
                       <>
@@ -413,6 +471,28 @@ export function ComposerBar({
               )}
             </div>
             <div className="flex shrink-0 items-center gap-1">
+              {isSwarmSession && (
+                <div role="group" aria-label="蜂群发送目标" className="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[10.5px]">
+                  {SWARM_DELIVER_MODES.map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      data-testid={`composer-swarm-deliver-${mode}`}
+                      aria-pressed={swarmDeliver === mode}
+                      onClick={() => setSwarmDeliver(mode)}
+                      className={cn(
+                        "inline-flex cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
+                        swarmDeliver === mode
+                          ? SWARM_DELIVER_COPY[mode].activeClass
+                          : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
+                      )}
+                    >
+                      {mode === "blackboard" ? <Megaphone className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      {SWARM_DELIVER_COPY[mode].label}
+                    </button>
+                  ))}
+                </div>
+              )}
               {isChildView && !isIntervenePeer && (
                 <button
                   type="button"
@@ -527,11 +607,13 @@ export function ComposerBar({
             isIntervenePeer && curRun
               ? `向子成员 ${curRun.label || curRun.id} 追加纠偏或补充要求…`
               : isSessionLead && targetLeadRun
-                ? targetLeadRun.mode === "swarm"
-                  ? `向无组长蜂群 ${targetLeadRun.label || targetLeadRun.id} 追加新任务或广播要求…`
+                ? isSwarmSession
+                  ? `${swarmCopy.banner}…`
                   : `向当前会话组长 ${targetLeadRun.label || targetLeadRun.id} 继续追问或追加任务…`
                 : normalizedRunMode === "swarm"
-                  ? `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（支持多行 - 任务清单，${swarmWorkers} 名工蜂自抢锁并行清队列）…`
+                  ? swarmWorkers === 0
+                    ? `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（入口代理自动评估人数，工蜂全自主协作，收官结构化汇总）…`
+                    : `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（${swarmWorkers} 名工蜂 0 秒直发，入口代理只读待命并收官汇总）…`
                   : `在 ${curProj?.name || "当前工作区"} 开启新会话（组长自动判断直答或拉小队）…`
           }
           className="block max-h-[220px] min-h-[44px] w-full resize-none overflow-x-hidden border-none bg-transparent px-0.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
@@ -587,10 +669,12 @@ export function ComposerBar({
               <Paperclip className="h-3.5 w-3.5" />
             </button>
             {isSessionLead || isIntervenePeer ? (
-              <span className="truncate px-0.5 text-[11px] text-[var(--subtle-foreground)]">
+              <span className={cn("truncate px-0.5 text-[11px]", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--subtle-foreground)]")}>
                 {isIntervenePeer
                   ? "定向插话子成员 · Enter 发送"
-                  : "复用当前会话热上下文与独立分支 · 忙时自动入箱排队 · Enter 发送"}
+                  : isSwarmSession
+                    ? swarmCopy.hint
+                    : "复用当前会话热上下文与独立分支 · 忙时自动入箱排队 · Enter 发送"}
               </span>
             ) : (
               <>
@@ -617,7 +701,10 @@ export function ComposerBar({
                     variant="ghost"
                     value={String(swarmWorkers)}
                     options={workerOptions}
-                    onChange={(v) => setSwarmWorkers(Number(v) || 3)}
+                    onChange={(v) => {
+                      const n = Number(v);
+                      setSwarmWorkers(Number.isFinite(n) ? n : 0);
+                    }}
                     title="平级工蜂数量"
                   />
                 )}
@@ -678,13 +765,17 @@ export function ComposerBar({
               isIntervenePeer
                 ? "发送定向插话指令"
                 : isSessionLead
-                  ? "发送给当前会话组长"
+                  ? isSwarmSession
+                    ? swarmCopy.label
+                    : "发送给当前会话组长"
                   : "启动新会话"
             }
             className={cn(
               "grid h-7 w-7 shrink-0 place-items-center rounded-full transition-all",
               canSend && !submitting
-                ? "cursor-pointer bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm hover:opacity-90 active:scale-[0.94]"
+                ? isSwarmBlackboard
+                  ? "cursor-pointer bg-[var(--amber)] text-[var(--background)] shadow-sm hover:opacity-90 active:scale-[0.94]"
+                  : "cursor-pointer bg-[var(--primary)] text-[var(--primary-foreground)] shadow-sm hover:opacity-90 active:scale-[0.94]"
                 : "cursor-not-allowed bg-[var(--surface-active)] text-[var(--subtle-foreground)]",
             )}
           >

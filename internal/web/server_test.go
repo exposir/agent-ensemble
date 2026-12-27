@@ -910,7 +910,7 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	}
 	bigRes.Body.Close()
 
-	// 7. Autopilot schedule with target_mode=swarm triggers a 0-Lead 3-worker swarm via POST /api/schedules/{id}/run!
+	// 7. Autopilot schedule with target_mode=swarm triggers an auto Swarm Gateway root via POST /api/schedules/{id}/run!
 	proj, _ := st.UpsertProject(context.Background(), store.Project{Name: "sw-sched", Path: t.TempDir(), SandboxMode: store.SandboxNone})
 	scRes, err := postWithCSRF(ts.URL+"/api/schedules", "application/json",
 		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","name":"nightly-swarm","interval_sec":3600,"trigger_mode":"timer","target_mode":"swarm","sandbox_mode":"readonly","goal":"- Sweep A\n- Sweep B"}`))
@@ -928,8 +928,8 @@ func TestWebAPIAttachmentsUploadFetchAndTraversalBlock(t *testing.T) {
 	_ = json.NewDecoder(trigRes.Body).Decode(&trigRoot)
 	trigRes.Body.Close()
 	swPeers, _ := st.ListTeamPeers(context.Background(), trigRoot.ID)
-	if trigRoot.Mode != store.RunModeSwarm || trigRoot.Status != store.RunIdle || len(swPeers) != 4 {
-		t.Fatalf("expected 0-Lead swarm + 3 workers from schedule trigger, got root=%s(%s) peers=%d", trigRoot.Mode, trigRoot.Status, len(swPeers))
+	if trigRoot.Mode != store.RunModeSwarm || trigRoot.Status != store.RunPending || len(swPeers) != 1 {
+		t.Fatalf("expected auto Swarm Gateway root (pending) from schedule trigger, got root=%s(%s) peers=%d", trigRoot.Mode, trigRoot.Status, len(swPeers))
 	}
 }
 

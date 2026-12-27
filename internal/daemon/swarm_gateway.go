@@ -1,0 +1,307 @@
+// [INPUT]: 依赖同包 Daemon、internal/store 领域模型、internal/runner Response 与 internal/sandbox Lease，以及标准库 context、fmt、strings
+// [OUTPUT]: 提供 Swarm Gateway 轮次收口、中段失败隔离、宿主汇总兜底与静默合成提示词构造器
+// [POS]: internal/daemon 的 Swarm Gateway 状态机扩展，保证只读观察、单次结构化收口与失败兜底收敛
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/exposir/agent-ensemble/internal/runner"
+	"github.com/exposir/agent-ensemble/internal/sandbox"
+	"github.com/exposir/agent-ensemble/internal/store"
+)
+
+func hasCompletedTurnByActor(r store.Run, actor string) bool {
+	for _, t := range r.Turns {
+		if t.CreatedBy == actor {
+			return true
+		}
+	}
+	return false
+}
+
+// finishSwarmGatewayTurn settles a completed Swarm Gateway turn:
+//   - No workers (auto direct answer or post-finalization question): finalize root immediately.
+//   - Workers still active / wakeable: yield to idle and let processTeamEvents wake on demand.
+//   - Quiescent swarm after the single `team-quiesced` synthesis: atomically close the whole family.
+//   - Finished (all-terminal) workers after a post-done follow-up: close root again without reviving workers.
+func (d *Daemon) finishSwarmGatewayTurn(ctx context.Context, proj store.Project, run store.Run, latest store.Run, lease *sandbox.Lease, resp runner.Response) {
+	peers, _ := d.store.ListTeamPeers(ctx, run.ID)
+	openCnt, inProgCnt, _, _ := d.store.CountTeamTasksByStatus(ctx, run.ID)
+	hasHumanMail := d.store.HasUnreadHumanOrScheduleMail(ctx, run.ID)
+	activeTeammates := d.hasActiveTeammates(ctx, run.ID)
+
+	workerCount := 0
+	allWorkersTerminal := true
+	for _, p := range peers {
+		if p.Depth == 0 {
+			continue
+		}
+		workerCount++
+		if !p.Status.IsTerminal() {
+			allWorkersTerminal = false
+		}
+	}
+	if workerCount == 0 {
+		if openCnt == 0 && inProgCnt == 0 && !hasHumanMail {
+			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, false, true)
+			return
+		}
+		d.markIdle(ctx, proj.ID, run.ID, lease, resp)
+		return
+	}
+
+	hasWakeableWorkerMail := d.store.HasUndeliveredWakeableMailWithCaps(ctx, run.ID, 0, d.maxTeamTurns(), true)
+	settled := !activeTeammates && openCnt == 0 && inProgCnt == 0 && !hasHumanMail && !hasWakeableWorkerMail
+	if settled {
+		if lastTurnActor(latest) == "team-quiesced" && !hasTeammateActivityAfterLeadTurn(peers, latest) {
+			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, true)
+			return
+		}
+		if allWorkersTerminal && hasCompletedTurnByActor(latest, "team-quiesced") && !hasTeammateActivityAfterLeadTurn(peers, latest) {
+			// Post-done follow-up answer: finish root again; never reopen finished workers.
+			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, true)
+			return
+		}
+		if len(latest.Turns) >= d.maxTurnsForRun(latest) {
+			d.finalizeSwarmFallback(ctx, proj.ID, run.ID, "gateway turn cap reached")
+			return
+		}
+	}
+	d.markIdle(ctx, proj.ID, run.ID, lease, resp)
+}
+
+// handleSwarmGatewayFailure keeps the swarm alive when a Gateway turn fails:
+//   - Mid-run progress query failure (or synthesis failure when new work arrived concurrently):
+//     root returns to idle with the error noted; running workers are untouched.
+//   - Truly quiescent synthesis failure: fall back to the zero-token host summary and close the family.
+func (d *Daemon) handleSwarmGatewayFailure(ctx context.Context, proj store.Project, run store.Run, resp runner.Response, runErr error) bool {
+	peers, _ := d.store.ListTeamPeers(ctx, run.ID)
+	workerCount := 0
+	for _, p := range peers {
+		if p.Depth > 0 {
+			workerCount++
+		}
+	}
+	if workerCount == 0 {
+		return false
+	}
+	active := d.hasActiveTeammates(ctx, run.ID)
+	openCnt, inProgCnt, _, _ := d.store.CountTeamTasksByStatus(ctx, run.ID)
+	hasWakeableWorkerMail := d.store.HasUndeliveredWakeableMailWithCaps(ctx, run.ID, 0, d.maxTeamTurns(), true)
+	quiescent := !active && openCnt == 0 && inProgCnt == 0 && !hasWakeableWorkerMail
+	if quiescent {
+		closed, ferr := d.finalizeSwarmFallback(ctx, proj.ID, run.ID, "gateway turn failed: "+runErr.Error())
+		if ferr == nil {
+			if closed {
+				d.publishRunEvent(ctx, "run.updated", proj.ID, run.ID, "Swarm gateway synth failed; host fallback summary closed swarm")
+			}
+			return true
+		}
+		return false
+	}
+	// Mid-run failure isolation: never kill running workers, never mark root failed.
+	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunIdle, run.WorktreePath, run.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
+	d.publishRunEvent(ctx, "run.updated", proj.ID, run.ID, "Swarm gateway query failed; workers continue unaffected: "+truncateRunes(runErr.Error(), 160))
+	return true
+}
+
+// finalizeSwarmFallback closes a quiescent swarm with the zero-token host scoreboard summary.
+// Returns closed=false, err=nil when active workers, unfinished tasks, wakeable worker mail,
+// or concurrent human mail deferred the close.
+func (d *Daemon) finalizeSwarmFallback(ctx context.Context, projectID, rootID, note string) (bool, error) {
+	if d.hasActiveTeammates(ctx, rootID) {
+		return false, nil
+	}
+	openCnt, inProgCnt, _, _ := d.store.CountTeamTasksByStatus(ctx, rootID)
+	if openCnt > 0 || inProgCnt > 0 {
+		return false, nil
+	}
+	if d.store.HasUndeliveredWakeableMailWithCaps(ctx, rootID, 0, d.maxTeamTurns(), true) {
+		return false, nil
+	}
+	root, err := d.store.GetRun(ctx, rootID)
+	if err != nil {
+		return false, err
+	}
+	peers, _ := d.store.ListTeamPeers(ctx, rootID)
+	tasks, _ := d.store.ListTeamTasks(ctx, rootID)
+	summary := formatSwarmHostSummary(peers, tasks)
+	if strings.TrimSpace(note) != "" {
+		summary += "\n\n> 收口兜底说明：" + truncateRunes(note, 240)
+	}
+	closed, err := d.store.FinalizeRootIfNoUnreadMail(ctx, rootID, root.WorktreePath, root.BranchName, summary, 0, true, true)
+	if err != nil {
+		return false, err
+	}
+	if !closed {
+		d.publishRunEvent(ctx, "run.updated", projectID, rootID, "Swarm fallback summary deferred for concurrent human mail")
+		return false, nil
+	}
+	d.cleanupTeamEmptyWorktree(ctx, root)
+	for _, p := range peers {
+		d.publishRunEvent(ctx, "run.done", projectID, p.ID, fmt.Sprintf("Leaderless swarm %s converged (host fallback)", rootID))
+	}
+	return true, nil
+}
+
+func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText string, peerNames map[string]string, tasks []store.TeamTask) string {
+	var b strings.Builder
+	b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
+	b.WriteString("Do NOT launch workers, message peers, or modify tasks/board. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+	if rosterText != "" {
+		b.WriteString("\n### Team Roster\n")
+		b.WriteString(rosterText)
+	}
+	if len(tasks) > 0 {
+		b.WriteString("\n\n### Shared Task Board\n")
+		b.WriteString(formatTaskBrief(tasks, peerNames))
+	}
+	b.WriteString("\n\n### Incoming Human Message\n")
+	b.WriteString(formatIncomingMailSection(mail, peerNames))
+	b.WriteString("\n\nAnswer concisely for the human from verified state, then end this turn back to `idle`.")
+	return b.String()
+}
+
+func buildSwarmQuiescencePrompt(root store.Run, peers []store.Run, tasks []store.TeamTask, recentPosts []store.Post, unread []store.Post) string {
+	peerNames := make(map[string]string, len(peers))
+	for _, p := range peers {
+		peerNames[p.ID] = peerDisplayName(p)
+	}
+	var b strings.Builder
+	b.WriteString("### Swarm Quiescence — All Workers Settled (Single-Pass Gateway Synthesis)\n")
+	b.WriteString("Synthesize ONE de-duplicated, priority-ordered structured final answer for the user from the evidence below.\n")
+	b.WriteString("\n### Roster (all peers quiescent)\n")
+	b.WriteString(formatTeamRoster(peers))
+	if len(tasks) > 0 {
+		b.WriteString("\n\n### Shared Task Outcomes\n")
+		for _, t := range tasks {
+			owner := peerNames[t.OwnerRunID]
+			if owner == "" {
+				owner = t.OwnerRunID
+			}
+			ownerStr := ""
+			if owner != "" {
+				ownerStr = " · owner=" + owner
+			}
+			res := strings.TrimSpace(t.Result)
+			if res != "" {
+				res = " — " + truncateRunes(res, 700)
+			}
+			fmt.Fprintf(&b, "- [%s, prio=%d] %s%s%s\n", t.Status, t.Priority, t.Title, ownerStr, res)
+		}
+	} else {
+		b.WriteString("\n\n### Shared Task Outcomes\n(none)\n")
+	}
+	if len(recentPosts) > 0 {
+		b.WriteString("\n### Blackboard Discussion (latest)\n")
+		start := 0
+		if len(recentPosts) > 16 {
+			start = len(recentPosts) - 16
+		}
+		for _, m := range recentPosts[start:] {
+			from := peerNames[m.FromRun]
+			if from == "" {
+				from = m.FromRun
+			}
+			to := "team"
+			if m.ToRun != "" && m.ToRun != "*" {
+				if tn, ok := peerNames[m.ToRun]; ok {
+					to = tn
+				} else {
+					to = m.ToRun
+				}
+			}
+			fmt.Fprintf(&b, "- [#%d %s] %s -> %s: %s\n", m.Seq, m.Kind, from, to, truncateRunes(m.Body, 600))
+		}
+	}
+	b.WriteString("\n### Worker Outputs\n")
+	workerCount := 0
+	for _, p := range peers {
+		if p.Depth == 0 {
+			continue
+		}
+		workerCount++
+		out := truncateRunes(strings.ReplaceAll(strings.TrimSpace(p.Output), "\n", " "), 600)
+		if out == "" && p.LastError != "" {
+			out = "error: " + truncateRunes(p.LastError, 600)
+		}
+		fmt.Fprintf(&b, "- `%s` [%s, %d turns, $%.4f]: %s\n", peerDisplayName(p), p.Status, len(p.Turns), p.CostUSD, out)
+	}
+	if workerCount == 0 {
+		b.WriteString("(no workers)\n")
+	}
+	if len(unread) > 0 {
+		b.WriteString("\n### Unread Reports & Mail\n")
+		b.WriteString(formatIncomingMailSection(unread, peerNames))
+		b.WriteString("\n")
+	}
+	b.WriteString("\n### Read-Only Inspection\n")
+	fmt.Fprintf(&b, "Full originals & code changes are available via `ensemble show <peer_id>`, `ensemble diff %s`, `ensemble board --run %s`, `ensemble task list`, `ensemble peers`, `ensemble meter`.\n", root.ID, root.ID)
+	b.WriteString("\nReturn the final verified answer (key conclusions, evidence/artifacts, tests, unresolved risks or failed tasks). Do NOT call `ensemble swarm-launch` or modify the board/tasks; end this turn and the host will close the swarm atomically.")
+	return b.String()
+}
+
+func formatSwarmHostSummary(peers []store.Run, tasks []store.TeamTask) string {
+	var (
+		b            strings.Builder
+		doneTasks    int
+		failedTasks  int
+		openTasks    int
+		totalCostUSD float64
+		workerCount  int
+	)
+	peerNames := make(map[string]string, len(peers))
+	for _, p := range peers {
+		peerNames[p.ID] = peerDisplayName(p)
+		if p.Depth > 0 {
+			workerCount++
+			totalCostUSD += p.CostUSD
+		}
+	}
+	for _, t := range tasks {
+		switch t.Status {
+		case store.TaskDone:
+			doneTasks++
+		case store.TaskFailed:
+			failedTasks++
+		default:
+			openTasks++
+		}
+	}
+	fmt.Fprintf(&b, "## 无组长蜂群自动汇总（0 Lead Token）\n\n")
+	fmt.Fprintf(&b, "- **平级工蜂**：%d 名（合计开销 `$%.4f`）\n", workerCount, totalCostUSD)
+	fmt.Fprintf(&b, "- **共享任务板**：完成 `%d` · 失败 `%d` · 剩余 `%d`\n", doneTasks, failedTasks, openTasks)
+	if len(tasks) > 0 {
+		b.WriteString("\n### 任务产出清单\n")
+		for _, t := range tasks {
+			owner := peerNames[t.OwnerRunID]
+			if owner == "" {
+				owner = t.OwnerRunID
+			}
+			if owner != "" {
+				owner = " · " + owner
+			}
+			res := strings.TrimSpace(t.Result)
+			if res != "" {
+				res = " — " + truncateRunes(strings.ReplaceAll(res, "\n", " "), 220)
+			}
+			fmt.Fprintf(&b, "- [%s] **%s**%s%s\n", t.Status, t.Title, owner, res)
+		}
+	}
+	b.WriteString("\n### 工蜂摘要\n")
+	for _, p := range peers {
+		if p.Depth == 0 {
+			continue
+		}
+		outHead := truncateRunes(strings.ReplaceAll(strings.TrimSpace(p.Output), "\n", " "), 180)
+		if outHead == "" && p.LastError != "" {
+			outHead = "error: " + truncateRunes(p.LastError, 140)
+		}
+		fmt.Fprintf(&b, "- `%s` [%s, %d轮, $%.4f]: %s\n", peerDisplayName(p), p.Status, len(p.Turns), p.CostUSD, outHead)
+	}
+	return strings.TrimSpace(b.String())
+}

@@ -274,7 +274,7 @@ func TestApprovalClaimCASConcurrentAndRecoverWaiting(t *testing.T) {
 	}
 }
 
-func TestSwarmSteerRevivesFailedAndCancelledWorkers(t *testing.T) {
+func TestSwarmSteerGatewayVsBlackboardSemantics(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	proj, err := st.UpsertProject(ctx, Project{Name: "swarm-revive", Path: t.TempDir()})
@@ -296,15 +296,46 @@ func TestSwarmSteerRevivesFailedAndCancelledWorkers(t *testing.T) {
 	if _, err := st.ArchiveRunFamily(ctx, root.ID, true); err != nil {
 		t.Fatal(err)
 	}
+
+	// Default steer wakes ONLY the Gateway root: no task, no broadcast, workers untouched.
 	out, queued, err := st.SteerOrQueueRun(ctx, root.ID, "human", "follow up wave")
-	if err != nil || !queued || out.Status != RunIdle {
-		t.Fatalf("swarm steer = out=%+v queued=%v err=%v", out, queued, err)
+	if err != nil || queued || out.Status != RunPending || out.Priority != 95 || len(out.Turns) != 2 {
+		t.Fatalf("swarm default steer = out=%+v queued=%v err=%v", out, queued, err)
 	}
 	for _, id := range []string{root.ID, workers[0].ID, workers[1].ID, workers[2].ID} {
 		got, _ := st.GetRun(ctx, id)
 		if got.ArchivedAt != nil {
 			t.Fatalf("member %s still archived after swarm steer", id)
 		}
+	}
+	if got0, _ := st.GetRun(ctx, workers[0].ID); got0.Status != RunFailed {
+		t.Fatalf("default steer must not revive failed worker, got %s", got0.Status)
+	}
+	if got1, _ := st.GetRun(ctx, workers[1].ID); got1.Status != RunCancelled {
+		t.Fatalf("default steer must not revive cancelled worker, got %s", got1.Status)
+	}
+	if got2, _ := st.GetRun(ctx, workers[2].ID); got2.Status != RunDone {
+		t.Fatalf("default steer must not reopen done worker, got %s", got2.Status)
+	}
+	if tasks, _ := st.ListTeamTasks(ctx, root.ID); len(tasks) != 2 {
+		t.Fatalf("default steer must not write team_tasks, got %d", len(tasks))
+	}
+	if posts, _ := st.ListTeamPosts(ctx, root.ID); len(posts) != 0 {
+		t.Fatalf("default steer must not broadcast posts, got %d", len(posts))
+	}
+
+	// Explicit blackboard delivery writes task + broadcast and reopens the peer swarm.
+	if err := st.UpdateRunStatus(ctx, root.ID, RunDone, "", "", "done", "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := st.PostSwarmBlackboard(ctx, root.ID, "human", "follow up wave")
+	if err != nil || reopened.Status != RunIdle {
+		t.Fatalf("PostSwarmBlackboard = out=%+v err=%v", reopened, err)
+	}
+	tasks, _ := st.ListTeamTasks(ctx, root.ID)
+	posts, _ := st.ListTeamPosts(ctx, root.ID)
+	if len(tasks) != 3 || tasks[0].Priority != 90 || len(posts) != 1 || posts[0].ToRun != "*" || posts[0].Ref != tasks[0].ID {
+		t.Fatalf("blackboard follow-up mismatch: tasks=%+v posts=%+v", tasks, posts)
 	}
 	for _, w := range workers {
 		got, _ := st.GetRun(ctx, w.ID)

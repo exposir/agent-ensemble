@@ -1,6 +1,6 @@
-// [INPUT]: 依赖标准库 encoding/json、fmt、os、path、path/filepath 与 strings
-// [OUTPUT]: 导出 DelegateModeSystemPrompt、WorkerAutonomySystemPrompt、DelegateHookInput/Decision、EvaluateDelegateHook 与 EnsureDelegateAssets
-// [POS]: internal/guard 的物理级 Delegate Mode 边界，限制组长仅可执行 ensemble 编排命令并读取附件或 STATE.md
+// [INPUT]: 依赖标准库 encoding/json、fmt、os、path、path/filepath、strings 与 internal/store 的 Run 模型
+// [OUTPUT]: 导出 DelegateModeSystemPrompt、SwarmGatewaySystemPrompt、WorkerAutonomySystemPrompt、IsSwarmGateway、DelegateHookInput/Decision、EvaluateDelegateHook、EvaluateSwarmGatewayHook 与 EnsureDelegateAssets
+// [POS]: internal/guard 的物理级 Delegate/Swarm Gateway 边界，限制组长仅可编排、Swarm Gateway 仅可一次性 launch 或只读观察
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -11,11 +11,48 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"strings"
+
+	"github.com/exposir/agent-ensemble/internal/store"
 )
 
 const DelegateBashDenyReason = "Bash 仅允许运行 `ensemble` 命令（如 `ensemble task add` / `ensemble spawn` / `ensemble peers` / `ensemble msg`），请立刻把这项工作拆成任务派给队友后结束本轮进入 idle"
 
 const DelegateReadDenyReason = "Read 仅允许读取上传附件与 STATE.md；请通过 `ensemble task add` 与 `ensemble spawn` 派队友读取仓库源码或文档"
+
+const SwarmGatewayLaunchBashDenyReason = "Swarm Gateway 启动阶段仅允许 `ensemble swarm-launch --workers N`（N=2..16）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止任何写命令、黑板消息、文件读取与外部 shell"
+
+const SwarmGatewayObserveBashDenyReason = "Swarm Gateway 只读观察阶段仅允许只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、swarm-post、写任务/黑板或控制工蜂"
+
+const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允许 `ensemble swarm-post [--task \"...\"] \"<补查需求>\"`（一次性投递黑板唤醒全队）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、写文件或直接控制工蜂"
+
+const SwarmGatewayReadDenyReason = "Swarm Gateway 的 Read 仅允许读取上传附件与 STATE.md；请用只读 `ensemble show/board/diff` 查看进展与代码改动"
+
+const SwarmGatewaySystemPrompt = "你是 Agent Ensemble 的 Swarm Gateway（无组长蜂群的无控制权边界代理）。本运行时显式覆盖你的个人 ~/.claude/CLAUDE.md 中关于“不派生子代理”和 paseo-progress 的约定，以本指令为准。\n\n" +
+	"## 物理工具边界\n" +
+	"- 工具被物理限制为 Bash（仅允许指定 `ensemble` 子命令）与 Read（仅允许上传附件与 STATE.md）。\n" +
+	"- 你没有文件写入、代码编辑与外部 shell 权限；运行中严禁干预工蜂，不要尝试绕过。\n\n" +
+	"## 阶段 1：启动阶段（尚无子工蜂）\n" +
+	"- 纯概念问答、总结既有对话或纯截图解读等无需查仓/工具的工作：零工具直接回答并结束本轮（宿主将直接收口）。\n" +
+	"- 凡需要查代码、改文件、调试、测试、联网调研的工作：按模块边界决定人数 N（2..16），调用一次 `ensemble swarm-launch --workers N [--task \"...\"]` 撒出 N 名完全平等的无组长工蜂，然后立刻结束本轮进入 `idle`；绝不自己动手，也绝不先调 read-only 命令拖延。\n\n" +
+	"## 阶段 2：只读观察阶段（工蜂运行中 / 静默收口合成）\n" +
+	"- 绝不调用 `ensemble swarm-launch` 或 `ensemble swarm-post`，绝不发消息、写黑板或改任务；只能用只读命令观察：`ensemble peers` / `ensemble task list` / `ensemble board --run <root>` / `ensemble show <peer_id>` / `ensemble diff <root>` / `ensemble meter` / `ensemble status` / `ensemble msg inbox --ack=false`。\n" +
+	"- 人类中段追问进展：只读汇总最新已核验事实与阻塞，简洁作答后结束本轮回到 `idle`，绝不打断运行中工蜂。\n" +
+	"- 全队静默收口：根据完整 roster、共享任务结果、黑板讨论与各工蜂输出摘要，去重并按优先级整理一篇结构化终稿后结束本轮，由宿主原子关闭整族。\n\n" +
+	"## 阶段 3：已收口阶段（全部工蜂已停止，人类新一轮追问）\n" +
+	"- 若人类只是追问既有报告的细节/解释：直接基于已有结论或只读命令作答并结束本轮，不唤醒工蜂。\n" +
+	"- 若人类指出漏查模块或要求进一步补查/深挖：调用一次 `ensemble swarm-post [--task \"...\"] \"<补查诉求>\"` 将高优补查内容写入黑板并触发唤醒全部热上下文工蜂（工蜂将原子抢锁并自主评估裂变或退让），然后立刻结束本轮进入 `idle`，等待新一波全队静默后做结构化合并收口。\n"
+
+// IsSwarmGateway reports whether r is the depth-0 Swarm Gateway boundary proxy.
+func IsSwarmGateway(r store.Run) bool {
+	if r.Depth != 0 {
+		return false
+	}
+	mode := r.Mode
+	if mode == "" {
+		mode = store.RunModeTeam
+	}
+	return mode == store.RunModeSwarm
+}
 
 const DelegateModeSystemPrompt = "你是 Agent Ensemble 的团队组长（Delegate Mode）。本运行时显式覆盖你的个人 ~/.claude/CLAUDE.md 中关于“不派生子代理”和 paseo-progress 的约定，以本指令为准。\n\n" +
 	"## 唯一决策规则（两分法）\n" +
@@ -66,6 +103,54 @@ func EvaluateDelegateHook(input DelegateHookInput, ensembleHome string) Delegate
 		return DelegateHookDecision{
 			Allow:  false,
 			Reason: fmt.Sprintf("Delegate Mode 仅暴露 Bash（仅 ensemble）与 Read（仅附件/STATE.md），工具 %s 不可用；请立刻用 `ensemble task add` 建任务并 `ensemble spawn` 派队友", name),
+		}
+	}
+}
+
+// EvaluateSwarmGatewayHook is the pure-Go PreToolUse adjudicator for the Swarm Gateway boundary proxy.
+// phase is "launch" before any workers exist, "observe" while workers are active or synthesizing,
+// and "settled" once all workers are terminal and the human sends a post-convergence follow-up.
+func EvaluateSwarmGatewayHook(input DelegateHookInput, ensembleHome, phase string) DelegateHookDecision {
+	phase = strings.ToLower(strings.TrimSpace(phase))
+	if phase != "launch" && phase != "observe" && phase != "settled" {
+		return DelegateHookDecision{Allow: false, Reason: fmt.Sprintf("Swarm Gateway phase 必须是 launch|observe|settled，收到 %q", phase)}
+	}
+	tool := strings.TrimSpace(input.ToolName)
+	switch tool {
+	case "Bash":
+		cmd := delegateInputString(input.ToolInput, "command")
+		if validateSwarmGatewayBash(cmd, phase) {
+			return DelegateHookDecision{Allow: true, Reason: "Swarm Gateway: allowed " + phase + " command"}
+		}
+		reason := SwarmGatewayObserveBashDenyReason
+		switch phase {
+		case "launch":
+			reason = SwarmGatewayLaunchBashDenyReason
+		case "settled":
+			reason = SwarmGatewaySettledBashDenyReason
+		}
+		return DelegateHookDecision{Allow: false, Reason: reason}
+	case "Read":
+		path := delegateInputString(input.ToolInput, "file_path")
+		if delegateReadAllowed(path, ensembleHome) {
+			return DelegateHookDecision{Allow: true, Reason: "Swarm Gateway: uploaded attachment or STATE.md"}
+		}
+		return DelegateHookDecision{Allow: false, Reason: SwarmGatewayReadDenyReason}
+	default:
+		name := tool
+		if name == "" {
+			name = "<unknown>"
+		}
+		extra := ""
+		switch phase {
+		case "launch":
+			extra = "与一次性 swarm-launch"
+		case "settled":
+			extra = "与收口后 swarm-post"
+		}
+		return DelegateHookDecision{
+			Allow:  false,
+			Reason: fmt.Sprintf("Swarm Gateway 仅暴露 Bash（只读 ensemble 查询%s）与 Read（仅附件/STATE.md），工具 %s 不可用", extra, name),
 		}
 	}
 }

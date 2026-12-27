@@ -27,12 +27,14 @@ import (
 )
 
 type Request struct {
-	HomeDir   string
-	Project   store.Project
-	Run       store.Run
-	RootRunID string
-	WorkDir   string
-	Meter     store.Meter
+	HomeDir         string
+	Project         store.Project
+	Run             store.Run
+	RootRunID       string
+	WorkDir         string
+	Meter           store.Meter
+	SwarmHasWorkers bool
+	SwarmPhase      string
 }
 
 // ActiveTurnPrompt returns the prompt for the run's latest turn while keeping Run.Goal immutable.
@@ -212,19 +214,24 @@ func delegateSettingsFor(req Request) string {
 }
 
 func delegateClaudeArgs(req Request) []string {
-	if !IsDelegateLead(req.Run) {
+	swarmGateway := guard.IsSwarmGateway(req.Run)
+	if !IsDelegateLead(req.Run) && !swarmGateway {
 		return nil
 	}
 	args := []string{"--tools", "Bash,Read"}
 	if sp := delegateSettingsFor(req); sp != "" {
 		args = append(args, "--settings", sp)
 	}
-	args = append(args, "--append-system-prompt", guard.DelegateModeSystemPrompt)
+	prompt := guard.DelegateModeSystemPrompt
+	if swarmGateway {
+		prompt = guard.SwarmGatewaySystemPrompt
+	}
+	args = append(args, "--append-system-prompt", prompt)
 	return args
 }
 
 func claudeRoleArgs(req Request) []string {
-	if IsDelegateLead(req.Run) {
+	if IsDelegateLead(req.Run) || guard.IsSwarmGateway(req.Run) {
 		return delegateClaudeArgs(req)
 	}
 	return []string{"--append-system-prompt", guard.WorkerAutonomySystemPrompt}
@@ -247,8 +254,22 @@ func workerEnv(req Request) []string {
 	}
 	if IsDelegateLead(req.Run) {
 		extra["ENSEMBLE_DELEGATE_MODE"] = "1"
+		extra["ENSEMBLE_HOOK_ROLE"] = "delegate-lead"
 		extra["ENSEMBLE_DELEGATE_SETTINGS"] = delegateSettingsFor(req)
 		extra["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"] = guard.DelegateModeSystemPrompt
+	} else if guard.IsSwarmGateway(req.Run) {
+		extra["ENSEMBLE_DELEGATE_MODE"] = "1"
+		extra["ENSEMBLE_HOOK_ROLE"] = "swarm-gateway"
+		extra["ENSEMBLE_DELEGATE_SETTINGS"] = delegateSettingsFor(req)
+		extra["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"] = guard.SwarmGatewaySystemPrompt
+		phase := strings.ToLower(strings.TrimSpace(req.SwarmPhase))
+		if phase == "" {
+			phase = "launch"
+			if req.SwarmHasWorkers {
+				phase = "observe"
+			}
+		}
+		extra["ENSEMBLE_SWARM_GATEWAY_MODE"] = phase
 	} else {
 		extra["ENSEMBLE_WORKER_SYSTEM_PROMPT"] = guard.WorkerAutonomySystemPrompt
 	}

@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 flag、encoding/json、io、os
-// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、cmdSwarm 含 --turn、resolveActiveRootID、轮内未读信箱与活跃任务随路提示）
-// [POS]: cmd/ensemble 的平级多智能体运行时杠杆，供沙盒内 Agent 与人类执行任务池自认领、点对点发信、失败分片补跑与团队收口
+// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 flag、encoding/json、fmt、io、os
+// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、cmdSwarm 含 --turn、cmdSwarmLaunch、resolveActiveRootID、轮内未读信箱与活跃任务随路提示）
+// [POS]: cmd/ensemble 的平级多智能体运行时杠杆，供沙盒内 Agent 与人类执行 Swarm Gateway 一次性 launch、任务池自认领、点对点发信、失败分片补跑与团队收口
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
 
@@ -459,6 +459,10 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		if rootID == "" || runID == "" {
 			fatal("msg inbox requires ENSEMBLE_RUN_ID or --root")
 		}
+		if strings.TrimSpace(os.Getenv("ENSEMBLE_SWARM_GATEWAY_MODE")) != "" || strings.TrimSpace(os.Getenv("ENSEMBLE_HOOK_ROLE")) == "swarm-gateway" {
+			// Defense in depth: Swarm Gateway must never mutate delivered_to_json.
+			*ack = false
+		}
 		var (
 			msgs []store.Post
 			err  error
@@ -626,7 +630,7 @@ func (m *multiStringFlag) Set(v string) error {
 func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("swarm", flag.ExitOnError)
 	projRef := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
-	workers := fs.Int("workers", 3, "number of equal leaderless peer workers (2..16)")
+	workers := fs.Int("workers", 0, "number of equal leaderless peer workers (2..16; 0 = auto Swarm Gateway decides)")
 	label := fs.String("label", "", "optional swarm label")
 	sandboxMode := fs.String("sandbox", "", "sandbox mode override (worktree|isolated|readonly|orbstack|none)")
 	agentCLI := fs.String("agent", "", "agent CLI override")
@@ -680,6 +684,8 @@ func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
 			"tasks":   tasks,
 		}, "", "  ")
 		fmt.Println(string(b))
+	} else if len(peers) == 0 {
+		fmt.Printf("Started Swarm Gateway %s (auto mode: gateway will evaluate and launch workers)\n", root.ID)
 	} else {
 		fmt.Printf("Started leaderless swarm %s (%d equal peers, %d seeded tasks, 0 Lead tokens)\n", root.ID, len(peers), len(tasks))
 	}
@@ -688,4 +694,93 @@ func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
 			fatal("%v", err)
 		}
 	}
+}
+
+func cmdSwarmLaunch(ctx context.Context, st *store.Store, args []string) {
+	if err := runSwarmLaunch(ctx, st, args, os.Stdout); err != nil {
+		fatal("%v", err)
+	}
+}
+
+func runSwarmLaunch(ctx context.Context, st *store.Store, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("swarm-launch", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	workers := fs.Int("workers", 3, "number of equal leaderless peer workers (2..16)")
+	var taskFlags multiStringFlag
+	fs.Var(&taskFlags, "task", "seed shared lock task (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("swarm-launch accepts no positional arguments: %v", fs.Args())
+	}
+	callerID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	if callerID == "" {
+		return fmt.Errorf("swarm-launch requires ENSEMBLE_RUN_ID of a depth-0 swarm root")
+	}
+	caller, err := st.GetRun(ctx, callerID)
+	if err != nil {
+		return fmt.Errorf("load caller run %s: %w", callerID, err)
+	}
+	if caller.Depth != 0 || caller.Mode != store.RunModeSwarm {
+		return fmt.Errorf("caller %s is not a depth-0 swarm root (depth=%d mode=%s)", caller.ID, caller.Depth, caller.Mode)
+	}
+	peers, tasks, err := st.LaunchSwarmWorkers(ctx, caller.ID, *workers, taskFlags)
+	if err != nil {
+		return err
+	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
+	fmt.Fprintf(out, "Launched %d leaderless swarm workers under %s:\n", len(peers), caller.ID)
+	for _, p := range peers {
+		label := p.Label
+		if label == "" {
+			label = p.ID
+		}
+		fmt.Fprintf(out, "- %s\t%s\t[%s]\n", label, p.ID, p.Status)
+	}
+	if len(tasks) > 0 {
+		fmt.Fprintf(out, "Seeded %d shared task(s).\n", len(tasks))
+	}
+	return nil
+}
+
+func cmdSwarmPost(ctx context.Context, st *store.Store, args []string) {
+	if err := runSwarmPost(ctx, st, args, os.Stdout); err != nil {
+		fatal("%v", err)
+	}
+}
+
+func runSwarmPost(ctx context.Context, st *store.Store, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("swarm-post", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var taskFlags multiStringFlag
+	fs.Var(&taskFlags, "task", "high-priority follow-up task (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	body := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if body == "" && len(taskFlags) == 0 {
+		return fmt.Errorf("usage: ensemble swarm-post [--task \"...\"] \"<follow-up mission>\"")
+	}
+	callerID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	if callerID == "" {
+		return fmt.Errorf("swarm-post requires ENSEMBLE_RUN_ID of a depth-0 swarm root")
+	}
+	caller, err := st.GetRun(ctx, callerID)
+	if err != nil {
+		return fmt.Errorf("load caller run %s: %w", callerID, err)
+	}
+	if caller.Depth != 0 || caller.Mode != store.RunModeSwarm {
+		return fmt.Errorf("caller %s is not a depth-0 swarm root (depth=%d mode=%s)", caller.ID, caller.Depth, caller.Mode)
+	}
+	_, tasks, woken, err := st.PostSwarmFollowupWave(ctx, caller.ID, caller.ID, body, taskFlags, true)
+	if err != nil {
+		return err
+	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
+	fmt.Fprintf(out, "Posted follow-up wave to swarm %s blackboard (%d high-priority task(s), reopened %d warm worker(s)):\n", caller.ID, len(tasks), woken)
+	for _, t := range tasks {
+		fmt.Fprintf(out, "- %s [prio=%d] %s\n", t.ID, t.Priority, t.Title)
+	}
+	return nil
 }

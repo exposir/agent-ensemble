@@ -260,7 +260,7 @@ export function AutopilotPanel({
                 className="h-7 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--background)] px-2 text-[11px] text-[var(--foreground)]"
               >
                 <option value="team">组长协作（专属巡航组长）</option>
-                <option value="swarm">无组长蜂群（3 名平级工蜂）</option>
+                <option value="swarm">无组长蜂群（入口代理自动评估人数）</option>
               </select>
               <Input
                 type="number"

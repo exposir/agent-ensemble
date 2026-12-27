@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo 与 ../types 领域实体及 SseEvent 类型
-// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠与拓扑隐藏已完成偏好、O(1) applySseEvent 增量合并器）及 useSelectedRunFamily 选择器
+// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠与拓扑隐藏已完成偏好、O(1) applySseEvent 增量合并器）、normalizeSwarmWorkers 与 useSelectedRunFamily 选择器
 // [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流、持久化 UI 偏好与归档家族按需加载
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo } from "react";
@@ -55,6 +55,14 @@ import type {
 export type ViewMode = "workspace" | "topology" | "board";
 export type InspectorTab = "progress" | "autopilot" | "board" | "state";
 export type ThemeMode = "dark" | "light";
+
+const VALID_SWARM_WORKERS = new Set([0, 2, 3, 4, 6]);
+
+// 0 means the Swarm Gateway entry agent picks worker count automatically; old persisted 2/3/4/6 stay manual.
+export function normalizeSwarmWorkers(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return VALID_SWARM_WORKERS.has(n) ? n : 0;
+}
 
 const emptyOverview: OverviewData = {
   approval_mode: "auto",
@@ -523,7 +531,7 @@ export const useEnsembleStore = create<EnsembleState>()(
       searchQuery: "",
       boardFilter: "",
       runMode: "team",
-      swarmWorkers: 3,
+      swarmWorkers: 0,
       agentCli: "",
       model: "group/deepseek1214",
       sandboxMode: "",
@@ -602,7 +610,8 @@ export const useEnsembleStore = create<EnsembleState>()(
       setSearchQuery: (searchQuery) => set({ searchQuery }),
       setBoardFilter: (boardFilter) => set({ boardFilter }),
       setRunMode: (runMode) => set({ runMode }),
-      setSwarmWorkers: (swarmWorkers) => set({ swarmWorkers }),
+      setSwarmWorkers: (swarmWorkers) =>
+        set({ swarmWorkers: normalizeSwarmWorkers(swarmWorkers) }),
       setAgentCli: (agentCli) => set({ agentCli }),
       setModel: (model) => set({ model }),
       setSandboxMode: (sandboxMode) => set({ sandboxMode }),
@@ -612,6 +621,14 @@ export const useEnsembleStore = create<EnsembleState>()(
     {
       name: "agent-ensemble-ui-v1",
       storage: createJSONStorage(() => safeStorage),
+      merge: (persisted, current) => {
+        const merged = {
+          ...current,
+          ...(persisted as Partial<EnsembleState>),
+        };
+        merged.swarmWorkers = normalizeSwarmWorkers(merged.swarmWorkers);
+        return merged;
+      },
       partialize: (s) => ({
         theme: s.theme,
         viewMode: s.viewMode,

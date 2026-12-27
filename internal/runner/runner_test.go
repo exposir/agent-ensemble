@@ -247,6 +247,48 @@ func TestP2P3ShellRunnerProcessGroupCancelSteerHeadersAndLiveLog(t *testing.T) {
 	}
 }
 
+func TestSwarmGatewayRuntimeCardAndSteerPrompt(t *testing.T) {
+	card := BuildRuntimeCard(Request{
+		HomeDir: "/tmp/ens",
+		Project: store.Project{Name: "demo", SandboxMode: store.SandboxWorktree},
+		Run:     store.Run{ID: "run_gw", Depth: 0, Mode: store.RunModeSwarm, Goal: "- Audit A\n- Audit B"},
+		WorkDir: "/tmp/ens/projects/demo",
+		Meter:   store.Meter{ProjectName: "demo", RunID: "run_gw", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
+	})
+	if len(card) > 3400 {
+		t.Fatalf("swarm gateway runtime card should stay lean, got %d chars", len(card))
+	}
+	for _, want := range []string{
+		"Swarm Gateway", "ensemble swarm-launch --workers N", "2..16",
+		"Read-Only Boundary Proxy", "Observe phase", "ensemble board --run", "ensemble show", "ensemble diff", "idle",
+	} {
+		if !strings.Contains(card, want) {
+			t.Fatalf("swarm gateway card missing %q:\n%s", want, card)
+		}
+	}
+	for _, forbidden := range []string{"ensemble msg send", "ensemble task add", "ensemble spawn --label", "ensemble team close"} {
+		if strings.Contains(card, forbidden) {
+			t.Fatalf("swarm gateway card must not advertise control lever %q:\n%s", forbidden, card)
+		}
+	}
+	if strings.Index(card, "## Runtime Environment") > strings.Index(card, "[meter]") {
+		t.Fatal("gateway static instructions must precede dynamic [meter] for prompt cache stability")
+	}
+	steer := BuildSteerPrompt(Request{
+		Run: store.Run{
+			ID:    "run_gw",
+			Depth: 0,
+			Mode:  store.RunModeSwarm,
+			Goal:  "audit",
+			Turns: []store.RunTurn{{Seq: 2, CreatedBy: "team-quiesced", Prompt: "synthesize"}},
+		},
+		Meter: store.Meter{ProjectName: "demo", RunID: "run_gw"},
+	})
+	if !strings.Contains(steer, "## Swarm Quiescence — Gateway Synthesis") || !strings.Contains(steer, "synthesize") {
+		t.Fatalf("swarm quiescence steer prompt mismatch:\n%s", steer)
+	}
+}
+
 func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	cases := []struct {
 		name string
@@ -331,11 +373,23 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 		WorkDir: projectDir,
 	}
 	swarmEnv := toMap(workerEnv(swarmReq))
-	if _, exists := swarmEnv["ENSEMBLE_DELEGATE_MODE"]; exists {
-		t.Fatalf("swarm must not receive delegate mode, got %q", swarmEnv["ENSEMBLE_DELEGATE_MODE"])
+	if swarmEnv["ENSEMBLE_DELEGATE_MODE"] != "1" {
+		t.Fatalf("swarm gateway must receive delegate tool/settings injection, got %q", swarmEnv["ENSEMBLE_DELEGATE_MODE"])
 	}
-	if !strings.Contains(swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "主观能动性") {
-		t.Fatalf("swarm missing worker autonomy system prompt: %q", swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"])
+	if swarmEnv["ENSEMBLE_SWARM_GATEWAY_MODE"] != "launch" {
+		t.Fatalf("swarm gateway launch phase = %q, want launch", swarmEnv["ENSEMBLE_SWARM_GATEWAY_MODE"])
+	}
+	if !strings.Contains(swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "Swarm Gateway") || !strings.Contains(swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "swarm-launch") {
+		t.Fatalf("swarm gateway missing system prompt: %q", swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"])
+	}
+	if _, exists := swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"]; exists {
+		t.Fatalf("swarm gateway must not receive worker autonomy prompt, got %q", swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"])
+	}
+	swarmObserveReq := swarmReq
+	swarmObserveReq.SwarmHasWorkers = true
+	swarmObserveEnv := toMap(workerEnv(swarmObserveReq))
+	if swarmObserveEnv["ENSEMBLE_SWARM_GATEWAY_MODE"] != "observe" {
+		t.Fatalf("swarm gateway observe phase = %q, want observe", swarmObserveEnv["ENSEMBLE_SWARM_GATEWAY_MODE"])
 	}
 
 	leadFlags := delegateClaudeArgs(leadReq)
@@ -349,14 +403,22 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	if got := delegateClaudeArgs(childReq); len(got) != 0 {
 		t.Fatalf("teammate delegateClaudeArgs must be empty, got %#v", got)
 	}
-	if got := delegateClaudeArgs(swarmReq); len(got) != 0 {
-		t.Fatalf("swarm delegateClaudeArgs must be empty, got %#v", got)
+	swarmFlags := delegateClaudeArgs(swarmReq)
+	if strings.Join(swarmFlags, "|") != strings.Join([]string{
+		"--tools", "Bash,Read",
+		"--settings", settingsPath,
+		"--append-system-prompt", swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"],
+	}, "|") {
+		t.Fatalf("delegateClaudeArgs swarm gateway = %#v", swarmFlags)
 	}
 	if got := claudeRoleArgs(childReq); len(got) != 2 || got[0] != "--append-system-prompt" || !strings.Contains(got[1], "主观能动性") {
 		t.Fatalf("teammate claudeRoleArgs = %#v, want --append-system-prompt worker autonomy", got)
 	}
 	if got := claudeRoleArgs(leadReq); strings.Join(got, "|") != strings.Join(leadFlags, "|") {
 		t.Fatalf("lead claudeRoleArgs = %#v, want %#v", got, leadFlags)
+	}
+	if got := claudeRoleArgs(swarmReq); strings.Join(got, "|") != strings.Join(swarmFlags, "|") {
+		t.Fatalf("swarm claudeRoleArgs = %#v, want %#v", got, swarmFlags)
 	}
 }
 

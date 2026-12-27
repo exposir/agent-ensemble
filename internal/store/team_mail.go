@@ -217,9 +217,10 @@ func (s *Store) WakeIdleRunWithMailFilter(
 		return 0, err
 	}
 	resetActor := waveResetSender(unread)
-	// Allow a fresh human/schedule follow-up on the root Session Lead to open a new wave even if
-	// the previous autonomous wave hit maxTurns.
-	if maxTurns > 0 && len(r.Turns) >= maxTurns && !(recipientRunID == rootRunID && resetActor != "") {
+	followupWave := recipientRunID != rootRunID && r.Mode == RunModeSwarm && hasFollowupBroadcast(unread)
+	// Allow a fresh human/schedule follow-up on the root Session Lead or a new swarm follow-up wave
+	// on workers to open a fresh wave even if the previous autonomous wave hit maxTurns.
+	if maxTurns > 0 && len(r.Turns) >= maxTurns && !(recipientRunID == rootRunID && resetActor != "") && !followupWave {
 		return 0, nil
 	}
 	if shouldWake != nil && !shouldWake(unread) {
@@ -229,6 +230,8 @@ func (s *Store) WakeIdleRunWithMailFilter(
 	wakeActor := "mailbox"
 	if recipientRunID == rootRunID && resetActor != "" {
 		wakeActor = resetActor
+	} else if followupWave {
+		wakeActor = "followup-wave"
 	}
 	prompt := buildPrompt(unread)
 	now := time.Now().UTC()
@@ -263,6 +266,10 @@ func (s *Store) WakeIdleRunWithMailFilter(
 	return len(unread), nil
 }
 
+// ErrTeamNotQuiescent signals a transient precondition mismatch (active teammate, open task,
+// wakeable peer mail, concurrent wake, or fresh human mail) during quiescence wake.
+var ErrTeamNotQuiescent = errors.New("team not quiescent")
+
 func (s *Store) WakeLeadQuiesced(
 	ctx context.Context,
 	rootRunID string,
@@ -281,7 +288,7 @@ func (s *Store) WakeLeadQuiesced(
 		return Run{}, err
 	}
 	if r.Status != RunIdle {
-		return Run{}, fmt.Errorf("lead %s is %s, not idle", rootRunID, r.Status)
+		return Run{}, fmt.Errorf("%w: lead %s is %s, not idle", ErrTeamNotQuiescent, rootRunID, r.Status)
 	}
 
 	peerRows, err := tx.QueryContext(ctx, `
@@ -304,9 +311,10 @@ func (s *Store) WakeLeadQuiesced(
 		}
 		if pr.Status == RunPending || pr.Status == RunClaimed || pr.Status == RunRunning || pr.Status == RunWaitingApproval || pr.Status == RunVerifying {
 			peerRows.Close()
-			return Run{}, fmt.Errorf("team %s has active teammate %s (%s)", rootRunID, pr.ID, pr.Status)
+			return Run{}, fmt.Errorf("%w: team %s has active teammate %s (%s)", ErrTeamNotQuiescent, rootRunID, pr.ID, pr.Status)
 		}
-		if !pr.Status.IsTerminal() && (maxTurns <= 0 || len(pr.Turns) < maxTurns) {
+		limit := effectiveSwarmPeerLimit(pr, maxTurns)
+		if !pr.Status.IsTerminal() && (limit <= 0 || len(pr.Turns) < limit) {
 			idlePeerIDs = append(idlePeerIDs, pr.ID)
 		}
 	}
@@ -317,7 +325,7 @@ func (s *Store) WakeLeadQuiesced(
 		return Run{}, err
 	}
 	if unfinishedTasks > 0 {
-		return Run{}, fmt.Errorf("team %s still has %d unfinished tasks", rootRunID, unfinishedTasks)
+		return Run{}, fmt.Errorf("%w: team %s still has %d unfinished tasks", ErrTeamNotQuiescent, rootRunID, unfinishedTasks)
 	}
 
 	for _, pid := range idlePeerIDs {
@@ -326,7 +334,7 @@ func (s *Store) WakeLeadQuiesced(
 			return Run{}, uerr
 		}
 		if hasWakeTrigger(pUnread) {
-			return Run{}, fmt.Errorf("teammate %s has wakeable unread mail", pid)
+			return Run{}, fmt.Errorf("%w: teammate %s has wakeable unread mail", ErrTeamNotQuiescent, pid)
 		}
 	}
 
@@ -336,6 +344,9 @@ func (s *Store) WakeLeadQuiesced(
 	}
 	wakeActor := "team-quiesced"
 	if resetActor := waveResetSender(unread); resetActor != "" {
+		if r.Mode == RunModeSwarm {
+			return Run{}, fmt.Errorf("%w: swarm %s has pending human/schedule mail", ErrTeamNotQuiescent, rootRunID)
+		}
 		wakeActor = resetActor
 	}
 	prompt := buildPrompt(unread)
@@ -357,7 +368,7 @@ func (s *Store) WakeLeadQuiesced(
 		return Run{}, err
 	}
 	if aff, _ := res.RowsAffected(); aff == 0 {
-		return Run{}, fmt.Errorf("lead %s woke concurrently", rootRunID)
+		return Run{}, fmt.Errorf("%w: lead %s woke concurrently", ErrTeamNotQuiescent, rootRunID)
 	}
 	for i := range unread {
 		updated := append(append([]string(nil), unread[i].DeliveredTo...), rootRunID)
@@ -400,12 +411,15 @@ func (s *Store) HasUndeliveredWakeableMailWithCaps(ctx context.Context, rootRunI
 		if p.Status.IsTerminal() {
 			continue
 		}
-		limit := peerMaxTurns
+		limit := effectiveSwarmPeerLimit(p, peerMaxTurns)
 		if p.ID == rootRunID {
 			limit = rootMaxTurns
 		}
 		if limit > 0 && p.Status == RunIdle && len(p.Turns) >= limit {
-			continue
+			// Still consider idle swarm workers if an unread followup wave broadcast awaits them.
+			if !(p.Depth > 0 && p.Mode == RunModeSwarm) {
+				continue
+			}
 		}
 		activeIDs = append(activeIDs, p.ID)
 	}
@@ -713,7 +727,7 @@ func (s *Store) RetryFailedTeamRuns(ctx context.Context, targetRunID, actor, pro
 			}
 			retried = append(retried, woken)
 		}
-		if root.Mode == RunModeTeam && (root.Status == RunDone || root.Status == RunFailed) {
+		if (root.Mode == RunModeTeam || root.Mode == RunModeSwarm) && (root.Status == RunDone || root.Status == RunFailed) {
 			_, _ = s.db.ExecContext(ctx, `
 				UPDATE runs SET status='idle', claimed_by='', last_error='', finished_at='', updated_at=?
 				WHERE id=? AND status IN ('done','failed')`, nowStr, rootID)

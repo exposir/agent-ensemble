@@ -64,6 +64,10 @@ func runMain(args []string) {
 		cmdSpawn(ctx, st, cmd, rest)
 	case "swarm":
 		cmdSwarm(ctx, st, rest)
+	case "swarm-launch":
+		cmdSwarmLaunch(ctx, st, rest)
+	case "swarm-post":
+		cmdSwarmPost(ctx, st, rest)
 	case "team":
 		cmdTeamCommand(ctx, st, rest)
 	case "peers", "peer":
@@ -155,7 +159,9 @@ Workspace & Host:
 Live Runtime Levers (usable by both humans and live agents in shell):
   chief|ask [--project P] "<message>"         Route message to the workspace's single standing Chief Coordinator (auto-creates/wakes/queues)
   team|goal|spawn [--project P] "<goal>"      Queue an autonomous run (root defaults to flat peer-to-peer team; spawn is async by default)
-  swarm --project P --workers N "<mission>"   Start a 0-Lead leaderless peer swarm (Anthropic 16-Claude self-claiming pool)
+  swarm --project P [--workers N] "<mission>" Start a leaderless swarm (0 = auto Swarm Gateway decides N; 2..16 = direct launch)
+  swarm-post [--task "..."] "<follow-up>"     [Settled Swarm Gateway] Post high-priority follow-up to blackboard & wake all warm workers
+  swarm-launch --workers N [--task "..."]  One-shot gateway command: spawn N equal peer workers for the current swarm root
   spawn --each "a,b,c" "...{{item}}..."       Homogeneous shard fan-out (expands {{item}} into N distinct parallel runs)
   peers [--root RUN] [--json]                 List live team roster (lead + persistent teammates & statuses)
   task add|list|claim|done|fail [flags]       Shared team task list with --blocked-by dependencies & atomic self-claiming
@@ -174,7 +180,7 @@ Live Runtime Levers (usable by both humans and live agents in shell):
   gc [--project P] [--force]                  [Human-only] Garbage-collect clean/merged terminal worktrees
   meter [--project P] [--run R] [--json]      Print objective one-line resource meter
   post [--kind K] [--tag T] "<body...>"       Publish hypothesis/critique/rebuttal/note to shared blackboard
-  board [--root RUN] [--grep Q] [--tail N]    Pull posts from shared blackboard or team debate room
+  board [--run RUN] [--limit N] [--root RUN] Pull posts from shared blackboard or current team debate room
   approve --title "..." [--exec CMD] [--wait] Request human approval (host executes --exec out-of-band on approval)
   inbox [--all]                               List pending human approvals
   decide <apr_id> --approve|--reject [flags]  Resolve approval (executes --exec on host if approved)

@@ -7,9 +7,11 @@ members:
   board_approvals.go: 共享黑板消息、审批 CAS 网关（ClaimApproval/FinalizeApproval）、定时调度存储及单 SQL 标量聚合（GetMeter / Stats）
   runs.go: 会话与多轮状态机 CRUD、概览摘要裁剪 CompactRunForOverview、Session ID 落库、Terminal GC 查询与并发抢占 ClaimNextRun
   security_archive_test.go: 归档时间戳与每日预算隔离、GC 归档候选、重试整族解档、审批并发 CAS 与家族详情单测套件
-  session_dispatch.go: 会话组长、无组长平级蜂群（CreateSwarm）、Chief 与巡航规则单事务原子派发层
+  session_dispatch.go: 会话组长、无组长蜂群网关（CreateSwarm/LaunchSwarmWorkers/PostSwarmBlackboard）、Chief 与巡航规则单事务原子派发层
   store.go: SQLite WAL 单写连接池与并发无锁只读连接池初始化、Schema 迁移、Project 存储及 STATE.md 滑动窗口归档
   store_test.go: 存储层并发抢占、任务依赖解锁、信箱原子唤醒、静默收敛与 UTF-8 裁剪单测套件
+  swarm_gateway.go: Swarm Gateway 人源邮件专用唤醒器，仅消费 human/schedule 邮件且保留工蜂未读邮件
+  swarm_gateway_test.go: Swarm 自动与显式建群、一次性 launch 防重入、只读追问与黑板续波回归单测套件
   team.go: 共享任务池（team_tasks）依赖 DAG 增删查、失效依赖传播与无饥饿原子认领
   team_mail.go: 递归团队成员树查询、未读信箱投递、双上限邮件判定、空闲队友热唤醒、失败分片补跑与静默收口
   types.go: 全仓共享领域数据结构、默认模型常量与状态机枚举定义

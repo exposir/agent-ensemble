@@ -1,6 +1,6 @@
 // [INPUT]: 依赖标准库 regexp 与 strings，实现 Delegate Mode 纯 Go shell 词法与命令白名单校验
 // [OUTPUT]: 提供 validateDelegateBash、ensemble approve 参数校验器与 ensemble 管道提取器参数校验器
-// [POS]: internal/guard 的 Delegate Mode Bash 解析层，仅放行纯 ensemble 编排命令并拒绝 approve --exec/--dir 与无文件参数的安全 stdout 提取管道
+// [POS]: internal/guard 的 Delegate Mode Bash 解析层，仅放行纯 ensemble 编排命令并拒绝 approve --exec/--dir 与无文件参数的安全 stdout 提取管道；Swarm Gateway 白名单在同包 swarm_bash.go
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -21,6 +21,16 @@ type delegateHeredoc struct {
 }
 
 func validateDelegateBash(command string, depth int) bool {
+	return validateBashWithPolicy(command, depth, validateDelegateBash, validateDelegateShellTokens, true)
+}
+
+func validateBashWithPolicy(
+	command string,
+	depth int,
+	validateSubst func(string, int) bool,
+	validateTokens func([]delegateShellToken) bool,
+	allowHeredoc bool,
+) bool {
 	if depth > 8 {
 		return false
 	}
@@ -49,12 +59,15 @@ func validateDelegateBash(command string, depth int) bool {
 			}
 			i++
 		}
-		tokens, heredocs, ok := tokenizeDelegateShellLine(line, depth)
+		tokens, heredocs, ok := tokenizeDelegateShellLine(line, depth, validateSubst)
 		if !ok {
 			return false
 		}
+		if !allowHeredoc && len(heredocs) > 0 {
+			return false
+		}
 		pending = append(pending, heredocs...)
-		if !validateDelegateShellTokens(tokens) {
+		if !validateTokens(tokens) {
 			return false
 		}
 	}
@@ -110,7 +123,7 @@ func hasDelegateLineContinuation(line string) bool {
 	return count%2 == 1
 }
 
-func tokenizeDelegateShellLine(line string, depth int) ([]delegateShellToken, []delegateHeredoc, bool) {
+func tokenizeDelegateShellLine(line string, depth int, validateSubst func(string, int) bool) ([]delegateShellToken, []delegateHeredoc, bool) {
 	var tokens []delegateShellToken
 	var heredocs []delegateHeredoc
 	n := len(line)
@@ -229,7 +242,7 @@ func tokenizeDelegateShellLine(line string, depth int) ([]delegateShellToken, []
 							return nil, nil, false
 						}
 						inner, next, ok := extractDelegateCommandSub(line, i+2)
-						if !ok || !validateDelegateBash(inner, depth+1) {
+						if !ok || !validateSubst(inner, depth+1) {
 							return nil, nil, false
 						}
 						hasSubst = true
@@ -251,7 +264,7 @@ func tokenizeDelegateShellLine(line string, depth int) ([]delegateShellToken, []
 						return nil, nil, false
 					}
 					inner, next, ok := extractDelegateCommandSub(line, i+2)
-					if !ok || !validateDelegateBash(inner, depth+1) {
+					if !ok || !validateSubst(inner, depth+1) {
 						return nil, nil, false
 					}
 					hasSubst = true
@@ -400,6 +413,10 @@ func delegateAssignmentAllowed(tok delegateShellToken) bool {
 }
 
 func validateDelegateShellTokens(tokens []delegateShellToken) bool {
+	return validateShellTokensWith(tokens, validateDelegateSegment)
+}
+
+func validateShellTokensWith(tokens []delegateShellToken, validateSegment func([]delegateShellToken, int) bool) bool {
 	if len(tokens) == 0 {
 		return true
 	}
@@ -424,7 +441,7 @@ func validateDelegateShellTokens(tokens []delegateShellToken) bool {
 			if !trailingSemicolon && !blankLine {
 				return false
 			}
-		} else if !validateDelegateSegment(seg, pipeStage) {
+		} else if !validateSegment(seg, pipeStage) {
 			return false
 		}
 		if idx < len(ops) {
@@ -438,25 +455,29 @@ func validateDelegateShellTokens(tokens []delegateShellToken) bool {
 	return true
 }
 
+func validatePipeFilterSegment(seg []delegateShellToken) bool {
+	if seg[0].hasSubst {
+		return false
+	}
+	switch seg[0].value {
+	case "awk":
+		return validateDelegateAwkArgs(seg[1:])
+	case "cut":
+		return validateDelegateCutArgs(seg[1:])
+	case "head":
+		return validateDelegateHeadTailArgs(seg[1:], false)
+	case "tail":
+		return validateDelegateHeadTailArgs(seg[1:], true)
+	case "tr":
+		return validateDelegateTrArgs(seg[1:])
+	default:
+		return false
+	}
+}
+
 func validateDelegateSegment(seg []delegateShellToken, pipeStage int) bool {
 	if pipeStage > 0 {
-		if seg[0].hasSubst {
-			return false
-		}
-		switch seg[0].value {
-		case "awk":
-			return validateDelegateAwkArgs(seg[1:])
-		case "cut":
-			return validateDelegateCutArgs(seg[1:])
-		case "head":
-			return validateDelegateHeadTailArgs(seg[1:], false)
-		case "tail":
-			return validateDelegateHeadTailArgs(seg[1:], true)
-		case "tr":
-			return validateDelegateTrArgs(seg[1:])
-		default:
-			return false
-		}
+		return validatePipeFilterSegment(seg)
 	}
 	i := 0
 	assignCount := 0

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖浏览器 fetch API 与 ../types 全量后端响应契约类型
-// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、fetchRunFamily 归档家族、archiveRun、uploadAttachment、dispatchToChief、createRun、steerRun、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）与 ApiError
+// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、fetchRunFamily 归档家族、archiveRun、uploadAttachment、dispatchToChief、createRun、steerRun（含 Swarm Gateway/黑板投递路由）、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）、ApiError 与 SteerDeliver
 // [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误状态码提取、写请求 CSRF 头注入与 Slim 概览请求头注入
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
@@ -30,6 +30,8 @@ export class ApiError extends Error {
     this.status = status;
   }
 }
+
+export type SteerDeliver = "gateway" | "blackboard";
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -156,11 +158,11 @@ export const api = {
       },
     ),
 
-  steerRun: (id: string, message: string) =>
+  steerRun: (id: string, message: string, deliver?: SteerDeliver) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}/steer`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify(deliver ? { message, deliver } : { message }),
     }),
 
   cancelRun: (id: string) =>

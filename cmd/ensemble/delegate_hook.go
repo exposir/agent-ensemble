@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 internal/guard 的 DelegateHookInput/EvaluateDelegateHook 与标准库 encoding/json、io、os
-// [OUTPUT]: 提供 runDelegateHook 承接 `_delegate-hook` 内部子命令，读取 stdin 的 PreToolUse JSON 并输出 allow/deny 裁决
-// [POS]: cmd/ensemble 的 Claude PreToolUse hook 极速入口，不打开 SQLite 数据库，毫秒级返回 Delegate Mode 裁决
+// [INPUT]: 依赖 internal/guard 的 DelegateHookInput/EvaluateDelegateHook/EvaluateSwarmGatewayHook 与标准库 encoding/json、io、os
+// [OUTPUT]: 提供 runDelegateHook 承接 `_delegate-hook` 内部子命令，读取 stdin 的 PreToolUse JSON 并按 ENSEMBLE_SWARM_GATEWAY_MODE 输出 allow/deny 裁决
+// [POS]: cmd/ensemble 的 Claude PreToolUse hook 极速入口，不打开 SQLite 数据库，毫秒级返回 Delegate Mode / Swarm Gateway 裁决
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
 
@@ -36,6 +36,12 @@ func runDelegateHook(homeDir string) {
 	}
 	if strings.TrimSpace(homeDir) == "" {
 		homeDir = strings.TrimSpace(os.Getenv("ENSEMBLE_HOME"))
+	}
+	role := strings.TrimSpace(os.Getenv("ENSEMBLE_HOOK_ROLE"))
+	phase := strings.TrimSpace(os.Getenv("ENSEMBLE_SWARM_GATEWAY_MODE"))
+	if role == "swarm-gateway" || phase != "" {
+		writeDelegateHookDecision(guard.EvaluateSwarmGatewayHook(input, homeDir, phase))
+		return
 	}
 	writeDelegateHookDecision(guard.EvaluateDelegateHook(input, homeDir))
 }

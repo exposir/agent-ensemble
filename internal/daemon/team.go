@@ -1,11 +1,12 @@
-// [INPUT]: 依赖同包 Daemon、internal/store 事务级信箱/任务池方法、pkg/peercore/orchestrator 唤醒策略与标准库 context、strings
-// [OUTPUT]: 提供常驻队友空闲态转换、未读信箱热唤醒、共享任务解锁派发、全队静默合成、蜂群遗留任务显式失败与 CloseTeam 方法
-// [POS]: internal/daemon 的平级团队状态机协调层，驱动多智能体异步交锋、失败工蜂复活与自然静默收敛
+// [INPUT]: 依赖同包 Daemon、internal/store 事务级信箱/任务池方法、pkg/peercore/orchestrator 唤醒策略与标准库 context、fmt、strings、time
+// [OUTPUT]: 提供常驻队友空闲态转换、未读信箱热唤醒、共享任务解锁派发、全队静默合成、蜂群静默唤醒与 CloseTeam 方法
+// [POS]: internal/daemon 的平级团队状态机协调层，驱动多智能体异步交锋与自然静默收敛；Swarm Gateway 收口细节在同包 swarm_gateway.go
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -40,7 +41,24 @@ func (d *Daemon) maxTurnsForRun(r store.Run) int {
 			return priorWaves + d.maxTeamTurns()
 		}
 	}
+	if r.Depth > 0 && r.Mode == store.RunModeSwarm {
+		// Wave-scoped ceiling for warm swarm workers: each post-convergence `followup-wave`
+		// gets a fresh turn budget so follow-up waves never stall on Wave-1 turn counts.
+		priorWaves := len(r.Turns) - turnsSinceLastFollowupWave(r)
+		if priorWaves > 0 {
+			return priorWaves + d.maxTeamTurns()
+		}
+	}
 	return d.maxTeamTurns()
+}
+
+func turnsSinceLastFollowupWave(r store.Run) int {
+	for i := len(r.Turns) - 1; i >= 0; i-- {
+		if r.Turns[i].CreatedBy == "followup-wave" {
+			return len(r.Turns) - i
+		}
+	}
+	return len(r.Turns)
 }
 
 func truncateRunes(s string, maxRunes int) string {
@@ -219,6 +237,10 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 
 	// Case 1: Root run (Depth == 0)
 	if run.Depth == 0 {
+		if run.Mode == store.RunModeSwarm {
+			d.finishSwarmGatewayTurn(ctx, proj, run, latest, lease, resp)
+			return
+		}
 		if run.Mode != store.RunModeTeam && run.Mode != store.RunModeChief {
 			d.markDone(ctx, proj.ID, run.ID, lease, resp)
 			return
@@ -271,7 +293,7 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 	// Case 2: Teammate / Swarm peer worker (Depth > 0)
 	rootID := d.store.ResolveRootRunID(ctx, run.ID)
 	root, rerr := d.store.GetRun(ctx, rootID)
-	if rerr != nil || (root.Mode != store.RunModeTeam && root.Mode != store.RunModeChief && root.Mode != store.RunModeSwarm) || root.Status.IsTerminal() || len(latest.Turns) >= d.maxTeamTurns() {
+	if rerr != nil || (root.Mode != store.RunModeTeam && root.Mode != store.RunModeChief && root.Mode != store.RunModeSwarm) || root.Status.IsTerminal() || len(latest.Turns) >= d.maxTurnsForRun(latest) {
 		d.markDone(ctx, proj.ID, run.ID, lease, resp)
 		return
 	}
@@ -281,6 +303,7 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 
 // cleanupFailedRun releases stranded tasks held by a failed/cancelled run and, if the run
 // was a team root, closes any idle sibling peers so they do not become permanent zombies.
+// Swarm roots are deliberately excluded: a Gateway failure must NEVER kill running workers.
 func (d *Daemon) cleanupFailedRun(ctx context.Context, run store.Run) {
 	_, _ = d.store.ReleaseOwnerTasks(ctx, run.ID)
 	if run.Depth == 0 && run.Mode == store.RunModeTeam {
@@ -413,12 +436,23 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 		//     while teammates/tasks are still active (or when a fresh human/schedule follow-up opens
 		//     a new wave); non-urgent findings buffer into ONE post-quiescence synthesis turn (Pass 3).
 		for _, p := range peers {
-			if p.Depth == 0 && p.Mode == store.RunModeSwarm {
-				// Virtual 0-Lead swarm anchor never runs an LLM turn.
-				continue
-			}
 			peerCap := d.maxTurnsForRun(p)
 			if p.Status != store.RunIdle {
+				continue
+			}
+			if p.Depth == 0 && p.Mode == store.RunModeSwarm {
+				// Swarm Gateway consumes ONLY human/schedule-origin mail; worker broadcasts,
+				// questions and blockers must never wake the Boundary Proxy.
+				if !hasWaveReset {
+					continue
+				}
+				delivered, werr := d.store.WakeSwarmGatewayWithHumanMail(ctx, root.ID, peerCap, 95, func(mail []store.Post) string {
+					return formatSwarmGatewayHumanPrompt(root.ID, mail, rosterText, peerNames, tasks)
+				})
+				if werr == nil && delivered > 0 {
+					woken[p.ID] = true
+					d.publishRunEvent(ctx, "run.updated", root.ProjectID, p.ID, fmt.Sprintf("Human mail woke Swarm Gateway %s (%d unread)", peerDisplayName(p), delivered))
+				}
 				continue
 			}
 			if len(p.Turns) >= peerCap && !(p.Depth == 0 && hasWaveReset) {
@@ -475,7 +509,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				}
 				if woken[p.ID] || p.Status == store.RunPending || p.Status == store.RunClaimed || p.Status == store.RunRunning || p.Status == store.RunVerifying {
 					inFlightTeammates = append(inFlightTeammates, p)
-				} else if p.Status == store.RunIdle && len(p.Turns) < maxTurns {
+				} else if p.Status == store.RunIdle && len(p.Turns) < d.maxTurnsForRun(p) {
 					idleTeammates = append(idleTeammates, p)
 				}
 			}
@@ -542,9 +576,8 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			continue
 		}
 
-		// Leaderless Peer Swarm (Anthropic 16-Claude pattern): zero Lead LLM turns.
-		// Once all peer workers settle and either all tasks are complete or no eligible idle worker remains,
-		// synthesize a zero-token host scoreboard directly from completed team_tasks & peer metrics and close!
+		// Leaderless Peer Swarm: equal workers self-organize; the depth-0 Swarm Gateway is
+		// woken ONCE on natural quiescence for a structured synthesis (or host summary fallback).
 		if freshRoot.Mode == store.RunModeSwarm {
 			if d.store.HasUndeliveredWakeableMailWithCaps(ctx, root.ID, 0, maxTurns, true) {
 				continue
@@ -556,7 +589,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			freshPeers, _ := d.store.ListTeamPeers(ctx, root.ID)
 			hasEligibleWorker := false
 			for _, p := range freshPeers {
-				if p.Depth > 0 && p.Status == store.RunIdle && len(p.Turns) < maxTurns {
+				if p.Depth > 0 && p.Status == store.RunIdle && len(p.Turns) < d.maxTurnsForRun(p) {
 					hasEligibleWorker = true
 					break
 				}
@@ -567,7 +600,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			if openNow > 0 {
 				revived := false
 				for _, p := range freshPeers {
-					if p.Depth == 0 || len(p.Turns) >= maxTurns || (p.Status != store.RunFailed && p.Status != store.RunCancelled) {
+					if p.Depth == 0 || len(p.Turns) >= d.maxTurnsForRun(p) || (p.Status != store.RunFailed && p.Status != store.RunCancelled) {
 						continue
 					}
 					prompt := fmt.Sprintf("Leaderless swarm still has %d open task(s). Claim the remaining tasks via `ensemble task list` / `ensemble task claim`, finish them, and mark them done.", openNow)
@@ -587,14 +620,43 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				d.publishRunEvent(ctx, "run.failed", root.ProjectID, root.ID, errMsg)
 				continue
 			}
-			freshTasks, _ := d.store.ListTeamTasks(ctx, root.ID)
-			summary := formatSwarmHostSummary(freshPeers, freshTasks)
-			if closed, err := d.store.FinalizeRootIfNoUnreadMail(ctx, root.ID, freshRoot.WorktreePath, freshRoot.BranchName, summary, 0, true, true); err == nil && closed {
-				d.cleanupTeamEmptyWorktree(ctx, freshRoot)
-				for _, p := range freshPeers {
-					d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Leaderless swarm %s converged (0 Lead tokens)", root.ID))
-				}
+			// A fresh human/schedule follow-up arrived concurrently; let Pass 1 wake the Gateway with it.
+			if d.store.HasUnreadHumanOrScheduleMail(ctx, root.ID) {
+				continue
 			}
+			// The Gateway already completed its single synthesis turn (race-safe close path).
+			if lastTurnActor(freshRoot) == "team-quiesced" && !hasTeammateActivityAfterLeadTurn(freshPeers, freshRoot) {
+				if closed, didClose, cerr := d.store.CloseTeamIfNoUnreadMail(ctx, root.ID, true); cerr == nil && didClose && closed > 0 {
+					d.cleanupTeamEmptyWorktree(ctx, freshRoot)
+					for _, p := range freshPeers {
+						d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, fmt.Sprintf("Leaderless swarm %s converged", root.ID))
+					}
+				}
+				continue
+			}
+			// Turn-cap safety net: never deadlock if the Gateway consumed all its turns.
+			rootCap := d.maxTurnsForRun(freshRoot)
+			if len(freshRoot.Turns) >= rootCap {
+				d.finalizeSwarmFallback(ctx, root.ProjectID, root.ID, "gateway turn cap reached")
+				continue
+			}
+			// Single quiescence synthesis wake with full roster, task outcomes, board log & worker outputs.
+			freshTasks, _ := d.store.ListTeamTasks(ctx, root.ID)
+			recentPosts, _ := d.store.ListTeamPosts(ctx, root.ID)
+			_, werr := d.store.WakeLeadQuiesced(ctx, root.ID, maxTurns, 90, func(unread []store.Post) string {
+				return buildSwarmQuiescencePrompt(freshRoot, freshPeers, freshTasks, recentPosts, unread)
+			})
+			if werr != nil {
+				if errors.Is(werr, store.ErrTeamNotQuiescent) {
+					// Transient race (worker woke, task added, or fresh human mail arrived): retry next tick.
+					continue
+				}
+				if cur, gerr := d.store.GetRun(ctx, root.ID); gerr == nil && cur.Status == store.RunIdle {
+					d.finalizeSwarmFallback(ctx, root.ProjectID, root.ID, "gateway wake failed: "+werr.Error())
+				}
+				continue
+			}
+			d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Swarm quiesced; woke gateway "+root.ID+" for single-pass synthesis")
 			continue
 		}
 
@@ -717,65 +779,4 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Team quiesced; woke lead "+root.ID+" for single-pass synthesis")
 		}
 	}
-}
-
-func formatSwarmHostSummary(peers []store.Run, tasks []store.TeamTask) string {
-	var (
-		b            strings.Builder
-		doneTasks    int
-		failedTasks  int
-		openTasks    int
-		totalCostUSD float64
-		workerCount  int
-	)
-	peerNames := make(map[string]string, len(peers))
-	for _, p := range peers {
-		peerNames[p.ID] = peerDisplayName(p)
-		if p.Depth > 0 {
-			workerCount++
-			totalCostUSD += p.CostUSD
-		}
-	}
-	for _, t := range tasks {
-		switch t.Status {
-		case store.TaskDone:
-			doneTasks++
-		case store.TaskFailed:
-			failedTasks++
-		default:
-			openTasks++
-		}
-	}
-	fmt.Fprintf(&b, "## 无组长蜂群自动汇总（0 Lead Token）\n\n")
-	fmt.Fprintf(&b, "- **平级工蜂**：%d 名（合计开销 `$%.4f`）\n", workerCount, totalCostUSD)
-	fmt.Fprintf(&b, "- **共享任务板**：完成 `%d` · 失败 `%d` · 剩余 `%d`\n", doneTasks, failedTasks, openTasks)
-	if len(tasks) > 0 {
-		b.WriteString("\n### 任务产出清单\n")
-		for _, t := range tasks {
-			owner := peerNames[t.OwnerRunID]
-			if owner == "" {
-				owner = t.OwnerRunID
-			}
-			if owner != "" {
-				owner = " · " + owner
-			}
-			res := strings.TrimSpace(t.Result)
-			if res != "" {
-				res = " — " + truncateRunes(strings.ReplaceAll(res, "\n", " "), 220)
-			}
-			fmt.Fprintf(&b, "- [%s] **%s**%s%s\n", t.Status, t.Title, owner, res)
-		}
-	}
-	b.WriteString("\n### 工蜂摘要\n")
-	for _, p := range peers {
-		if p.Depth == 0 {
-			continue
-		}
-		outHead := truncateRunes(strings.ReplaceAll(strings.TrimSpace(p.Output), "\n", " "), 180)
-		if outHead == "" && p.LastError != "" {
-			outHead = "error: " + truncateRunes(p.LastError, 140)
-		}
-		fmt.Fprintf(&b, "- `%s` [%s, %d轮, $%.4f]: %s\n", peerDisplayName(p), p.Status, len(p.Turns), p.CostUSD, outHead)
-	}
-	return strings.TrimSpace(b.String())
 }
