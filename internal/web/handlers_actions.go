@@ -144,7 +144,8 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 				repoRoot = proj.Path
 			}
 			statOnly := r.URL.Query().Get("stat") == "1"
-			rep, err := sandbox.InspectDiff(ctx, repoRoot, run.WorktreePath, run.BranchName, statOnly)
+			wtPath, branchName := s.store.ResolveRunWorktree(ctx, run)
+			rep, err := sandbox.InspectDiff(ctx, repoRoot, wtPath, branchName, statOnly)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -370,13 +371,14 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			}
 			msg = fmt.Sprintf("feat(%s): %s (%s)", proj.Name, strings.TrimSpace(title), run.ID)
 		}
-		res, err := sandbox.LandWorktree(ctx, s.store.HomeDir(), proj.Path, run.WorktreePath, run.BranchName, msg, cleanup)
+		wtPath, branchName := s.store.ResolveRunWorktree(ctx, run)
+		res, err := sandbox.LandWorktree(ctx, s.store.HomeDir(), proj.Path, wtPath, branchName, msg, cleanup)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		if res.Cleaned {
-			_ = s.store.ClearWorktreeByPath(ctx, run.WorktreePath)
+			_ = s.store.ClearWorktreeByPath(ctx, wtPath)
 			_ = s.store.ClearRunWorktree(ctx, run.ID)
 		}
 		shortSHA := res.CommitSHA
@@ -411,11 +413,12 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		if proj, err := s.store.GetProject(ctx, run.ProjectID); err == nil {
 			repoRoot = proj.Path
 		}
-		if err := sandbox.CleanWorktree(ctx, s.store.HomeDir(), repoRoot, run.WorktreePath, run.BranchName, req.Force); err != nil {
+		wtPath, branchName := s.store.ResolveRunWorktree(ctx, run)
+		if err := sandbox.CleanWorktree(ctx, s.store.HomeDir(), repoRoot, wtPath, branchName, req.Force); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		_ = s.store.ClearWorktreeByPath(ctx, run.WorktreePath)
+		_ = s.store.ClearWorktreeByPath(ctx, wtPath)
 		_ = s.store.ClearRunWorktree(ctx, run.ID)
 		s.publish("run.updated", run.ProjectID, run.ID, "Cleaned worktree for "+run.ID)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "cleaned"})

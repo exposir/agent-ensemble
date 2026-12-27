@@ -316,7 +316,8 @@ func cmdDiff(ctx context.Context, st *store.Store, args []string) {
 	if proj, err := st.GetProject(ctx, r.ProjectID); err == nil {
 		repoRoot = proj.Path
 	}
-	rep, err := sandbox.InspectDiff(ctx, repoRoot, r.WorktreePath, r.BranchName, *statOnly)
+	wtPath, branchName := st.ResolveRunWorktree(ctx, r)
+	rep, err := sandbox.InspectDiff(ctx, repoRoot, wtPath, branchName, *statOnly)
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -377,11 +378,13 @@ func cmdLand(ctx context.Context, st *store.Store, args []string) {
 		}
 		commitMsg = fmt.Sprintf("feat(%s): %s (%s)", proj.Name, strings.TrimSpace(title), r.ID)
 	}
-	res, err := sandbox.LandWorktree(ctx, st.HomeDir(), proj.Path, r.WorktreePath, r.BranchName, commitMsg, !*keep)
+	wtPath, branchName := st.ResolveRunWorktree(ctx, r)
+	res, err := sandbox.LandWorktree(ctx, st.HomeDir(), proj.Path, wtPath, branchName, commitMsg, !*keep)
 	if err != nil {
 		fatal("%v", err)
 	}
 	if res.Cleaned {
+		_ = st.ClearWorktreeByPath(ctx, wtPath)
 		_ = st.ClearRunWorktree(ctx, r.ID)
 	}
 	if res.AlreadyUpToDate {
@@ -410,9 +413,11 @@ func cmdClean(ctx context.Context, st *store.Store, args []string) {
 	if proj, err := st.GetProject(ctx, r.ProjectID); err == nil {
 		repoRoot = proj.Path
 	}
-	if err := sandbox.CleanWorktree(ctx, st.HomeDir(), repoRoot, r.WorktreePath, r.BranchName, *force); err != nil {
+	wtPath, branchName := st.ResolveRunWorktree(ctx, r)
+	if err := sandbox.CleanWorktree(ctx, st.HomeDir(), repoRoot, wtPath, branchName, *force); err != nil {
 		fatal("%v", err)
 	}
+	_ = st.ClearWorktreeByPath(ctx, wtPath)
 	_ = st.ClearRunWorktree(ctx, r.ID)
 	fmt.Printf("Cleaned worktree for %s\n", r.ID)
 }

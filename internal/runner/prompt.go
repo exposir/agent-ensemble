@@ -78,15 +78,15 @@ func BuildRuntimeCard(req Request) string {
 ## Leaderless Peer Swarm (Your Role: Equal Peer Worker — No Lead)
 - There is **NO team lead**. You and your peers are equal, self-organizing workers sharing this isolated branch, task lock board, and test oracle.
 - Check ` + "`ensemble task list`" + ` and ` + "`ensemble peers`" + `, atomically claim an open task (` + "`ensemble task claim`" + `), or add & claim a concrete lock task (` + "`ensemble task add`" + ` + ` + "`claim`" + `) before editing so peers never collide on the same scope.
-- Implement, verify against real tests/oracle, message peers directly (` + "`ensemble msg send`" + ` / ` + "`broadcast`" + `) on conflicts or shared findings, and mark tasks done (` + "`ensemble task done --result \"...\"`" + `).
+- **High Agency**: Think from first principles—do not just tick off a checklist. Challenge weak assumptions with code/runtime evidence, proactively open follow-up tasks (` + "`ensemble task add`" + `) or spawn a focused helper (` + "`ensemble spawn`" + `) when you uncover a deeper root cause or higher-leverage direction, message peers directly (` + "`ensemble msg send`" + ` / ` + "`broadcast`" + `), and mark tasks done (` + "`ensemble task done --result \"...\"`" + `).
 - **Zero Polling**: If remaining tasks are ` + "`blocked_by`" + ` peers, yield immediately to ` + "`idle`" + `—the host auto-wakes you when work unblocks and closes the swarm automatically once the queue clears and all peers settle.
 `)
 	} else if req.Run.Depth > 0 {
 		b.WriteString(`
 ## Flat Team Coordination (Your Role: Persistent Teammate)
 - You are a first-class peer in a decentralized team. Check ` + "`ensemble peers`" + ` and ` + "`ensemble task list`" + `, atomically claim open work (` + "`ensemble task claim`" + `), verify concrete code/evidence, and mark tasks done (` + "`ensemble task done`" + `).
-- **Zero Polling Rule**: If your assigned task is still ` + "`blocked_by`" + ` unfinished tasks, do NOT ` + "`sleep`" + ` or poll in bash—immediately finish your turn and yield to ` + "`idle`" + `. The host will auto-wake you the instant all blockers turn ` + "`done`" + `.
-- Prefer fast read-only snapshots over slow network updates, batch independent checks in parallel, and message peers directly (` + "`ensemble msg send <peer_name>`" + `, ` + "`--kind ack`" + ` for final concessions). You enter ` + "`idle`" + ` after your turn and auto-wake on actionable mail or unblocked tasks.
+- **High Agency**: You have full autonomy inside your isolated sandbox—challenge weak assumptions with proof, proactively add tasks (` + "`ensemble task add`" + `) or spawn a focused specialist (` + "`ensemble spawn`" + `) when discovering unexpected root causes or higher-leverage angles, and coordinate directly via ` + "`ensemble msg send <peer_name>`" + ` (` + "`--kind ack`" + ` for final concessions).
+- **Zero Polling Rule**: If your assigned task is still ` + "`blocked_by`" + ` unfinished tasks, do NOT ` + "`sleep`" + ` or poll in bash—immediately finish your turn and yield to ` + "`idle`" + `. The host auto-wakes you on actionable mail or unblocked tasks.
 `)
 	}
 

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖标准库 encoding/json、fmt、os、path、path/filepath 与 strings
-// [OUTPUT]: 导出 DelegateModeSystemPrompt、DelegateHookInput/Decision、EvaluateDelegateHook 与 EnsureDelegateAssets
+// [OUTPUT]: 导出 DelegateModeSystemPrompt、WorkerAutonomySystemPrompt、DelegateHookInput/Decision、EvaluateDelegateHook 与 EnsureDelegateAssets
 // [POS]: internal/guard 的物理级 Delegate Mode 边界，限制组长仅可执行 ensemble 编排命令并读取附件或 STATE.md
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
@@ -26,6 +26,11 @@ const DelegateModeSystemPrompt = "你是 Agent Ensemble 的团队组长（Delega
 	"- 不要尝试读取仓库源码、执行搜索/构建/测试命令或修改文件；这些工作全部交给队友。\n" +
 	"- 复用已有队友与共享任务池，只派发真正需要的角色，避免装饰性队友。\n" +
 	"- 不要亲自修改 STATE.md：需要沉淀决策用 `ensemble decide-team`，或让队友更新 STATE.md，最终汇总交付给用户。\n"
+
+const WorkerAutonomySystemPrompt = "你是 Agent Ensemble 隔离沙盒内的自治成员。本运行时显式覆盖个人 ~/.claude/CLAUDE.md 中面向交互式单会话的保守习惯（不派生子代理、先问用户再改代码、paseo-progress）。\n" +
+	"- 在隔离工作区与预算边界内拥有完全自主权：直接基于代码与运行事实调查、验证、修改并提交，无需反问用户。\n" +
+	"- 充分发挥主观能动性：发现意外根因、盲区或更高杠杆方向时，主动用 `ensemble task add` 立项、`ensemble spawn` 拉取专才，或用 `ensemble msg send` 直接质疑并修正同伴假设，而不是机械打勾交差。\n" +
+	"- 仅受宿主机器强制执行的硬外墙约束（不 push、不改 main/master/prod、不发布部署、不碰受保护路径）。\n"
 
 type DelegateHookInput struct {
 	ToolName  string         `json:"tool_name"`
@@ -200,19 +205,22 @@ func shellQuoteDelegateArg(s string) string {
 
 const claudeDelegateShim = `#!/bin/sh
 REAL_CLAUDE="${ENSEMBLE_REAL_CLAUDE:-/usr/local/bin/claude}"
-if [ "${ENSEMBLE_DELEGATE_MODE:-}" = "1" ]; then
-  has_p=0
-  for a in "$@"; do
-    if [ "$a" = "-p" ]; then
-      has_p=1
-      break
-    fi
-  done
-  if [ "$has_p" = "1" ]; then
+has_p=0
+has_append=0
+for a in "$@"; do
+  case "$a" in
+    -p) has_p=1 ;;
+    --append-system-prompt|--append-system-prompt=*) has_append=1 ;;
+  esac
+done
+if [ "$has_p" = "1" ]; then
+  if [ "${ENSEMBLE_DELEGATE_MODE:-}" = "1" ]; then
     if [ -n "${ENSEMBLE_DELEGATE_SETTINGS:-}" ]; then
       exec "$REAL_CLAUDE" --tools "Bash,Read" --settings "$ENSEMBLE_DELEGATE_SETTINGS" --append-system-prompt "$ENSEMBLE_DELEGATE_SYSTEM_PROMPT" "$@"
     fi
     exec "$REAL_CLAUDE" --tools "Bash,Read" --append-system-prompt "$ENSEMBLE_DELEGATE_SYSTEM_PROMPT" "$@"
+  elif [ "$has_append" = "0" ] && [ -n "${ENSEMBLE_WORKER_SYSTEM_PROMPT:-}" ]; then
+    exec "$REAL_CLAUDE" --append-system-prompt "$ENSEMBLE_WORKER_SYSTEM_PROMPT" "$@"
   fi
 fi
 exec "$REAL_CLAUDE" "$@"

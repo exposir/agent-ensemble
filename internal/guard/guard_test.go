@@ -23,6 +23,15 @@ func TestPolicyGuardsAndEnvStripping(t *testing.T) {
 		t.Fatal("depth 3 should exceed max_depth=2")
 	}
 
+	// Default depth ceiling (when MaxDepth <= 0) allows autonomous nesting up to depth 3.
+	defaultPolicy := Policy{}
+	if err := defaultPolicy.CheckDepth(3); err != nil {
+		t.Fatalf("default policy should allow depth 3 for autonomous specialization: %v", err)
+	}
+	if err := defaultPolicy.CheckDepth(4); err == nil {
+		t.Fatal("default policy should still cap depth 4")
+	}
+
 	if err := p.CheckBudget(9.99); err != nil {
 		t.Fatalf("budget 9.99 should be allowed: %v", err)
 	}

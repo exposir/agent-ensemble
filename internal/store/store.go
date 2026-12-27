@@ -139,8 +139,8 @@ CREATE TABLE IF NOT EXISTS projects (
 	default_model TEXT NOT NULL DEFAULT 'group/deepseek1214',
 	sandbox_mode TEXT NOT NULL DEFAULT 'worktree',
 	max_parallel INTEGER NOT NULL DEFAULT 4,
-	max_depth INTEGER NOT NULL DEFAULT 2,
-	max_budget_usd REAL NOT NULL DEFAULT 20.0,
+	max_depth INTEGER NOT NULL DEFAULT 3,
+	max_budget_usd REAL NOT NULL DEFAULT 0.0,
 	budget_used_usd REAL NOT NULL DEFAULT 0.0,
 	protected_paths_json TEXT NOT NULL DEFAULT '[]',
 	created_at TEXT NOT NULL,
@@ -530,7 +530,7 @@ func (s *Store) UpsertProject(ctx context.Context, p Project) (Project, error) {
 		p.MaxParallel = 4
 	}
 	if p.MaxDepth <= 0 {
-		p.MaxDepth = 2
+		p.MaxDepth = 3
 	}
 	if p.MaxBudgetUSD < 0 {
 		p.MaxBudgetUSD = 0

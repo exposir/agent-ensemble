@@ -223,6 +223,13 @@ func delegateClaudeArgs(req Request) []string {
 	return args
 }
 
+func claudeRoleArgs(req Request) []string {
+	if IsDelegateLead(req.Run) {
+		return delegateClaudeArgs(req)
+	}
+	return []string{"--append-system-prompt", guard.WorkerAutonomySystemPrompt}
+}
+
 func workerEnv(req Request) []string {
 	rootID := strings.TrimSpace(req.RootRunID)
 	if rootID == "" {
@@ -242,6 +249,8 @@ func workerEnv(req Request) []string {
 		extra["ENSEMBLE_DELEGATE_MODE"] = "1"
 		extra["ENSEMBLE_DELEGATE_SETTINGS"] = delegateSettingsFor(req)
 		extra["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"] = guard.DelegateModeSystemPrompt
+	} else {
+		extra["ENSEMBLE_WORKER_SYSTEM_PROMPT"] = guard.WorkerAutonomySystemPrompt
 	}
 	// Avoid macOS headless launchd TCC kernel hang on ~/OrbStack Network Volume mounts
 	// by letting claude-magpie.sh use its local docker.sock key reader when unset.
@@ -646,7 +655,7 @@ func ParseClaudeJSON(raw string) (text string, costUSD float64, inTok, outTok in
 
 func (r *ClaudeRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	args := delegateClaudeArgs(req)
+	args := claudeRoleArgs(req)
 	args = append(args, "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto")
 	isSteer := len(req.Run.Turns) > 1
 	args = append(args, claudeResumeArgs(req.Run.ClaudeSessionID, isSteer)...)

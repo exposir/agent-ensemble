@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	defaultMaxTeamTurns  = 10
+	defaultMaxTeamTurns  = 32
 	defaultMaxChiefTurns = 200
 )
 

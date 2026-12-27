@@ -84,8 +84,8 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		WorkDir: "/tmp/wt/run_1",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_2", Depth: 1, MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
-	if !strings.Contains(peerCard, "Persistent Teammate") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "Zero Polling Rule") {
-		t.Fatalf("teammate card missing flat peer & zero-polling guidance:\n%s", peerCard)
+	if !strings.Contains(peerCard, "Persistent Teammate") || !strings.Contains(peerCard, "High Agency") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "Zero Polling Rule") {
+		t.Fatalf("teammate card missing flat peer, high-agency & zero-polling guidance:\n%s", peerCard)
 	}
 
 	chiefCard := BuildRuntimeCard(Request{
@@ -117,7 +117,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if len(swarmWorkerCard) > 4400 {
 		t.Fatalf("swarm worker runtime card should stay lean, got %d chars", len(swarmWorkerCard))
 	}
-	for _, want := range []string{"Leaderless Peer Swarm", "NO team lead", "ensemble task claim", "Zero Polling"} {
+	for _, want := range []string{"Leaderless Peer Swarm", "NO team lead", "High Agency", "ensemble task claim", "Zero Polling"} {
 		if !strings.Contains(swarmWorkerCard, want) {
 			t.Fatalf("swarm worker card missing %q:\n%s", want, swarmWorkerCard)
 		}
@@ -317,6 +317,9 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	if _, exists := childEnv["ENSEMBLE_DELEGATE_SETTINGS"]; exists {
 		t.Fatalf("teammate must not receive delegate settings, got %q", childEnv["ENSEMBLE_DELEGATE_SETTINGS"])
 	}
+	if !strings.Contains(childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "paseo-progress") || !strings.Contains(childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "主观能动性") {
+		t.Fatalf("teammate missing worker autonomy system prompt: %q", childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"])
+	}
 
 	swarmReq := Request{
 		HomeDir: home,
@@ -327,6 +330,9 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	swarmEnv := toMap(workerEnv(swarmReq))
 	if _, exists := swarmEnv["ENSEMBLE_DELEGATE_MODE"]; exists {
 		t.Fatalf("swarm must not receive delegate mode, got %q", swarmEnv["ENSEMBLE_DELEGATE_MODE"])
+	}
+	if !strings.Contains(swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "主观能动性") {
+		t.Fatalf("swarm missing worker autonomy system prompt: %q", swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"])
 	}
 
 	leadFlags := delegateClaudeArgs(leadReq)
@@ -342,6 +348,12 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	}
 	if got := delegateClaudeArgs(swarmReq); len(got) != 0 {
 		t.Fatalf("swarm delegateClaudeArgs must be empty, got %#v", got)
+	}
+	if got := claudeRoleArgs(childReq); len(got) != 2 || got[0] != "--append-system-prompt" || !strings.Contains(got[1], "主观能动性") {
+		t.Fatalf("teammate claudeRoleArgs = %#v, want --append-system-prompt worker autonomy", got)
+	}
+	if got := claudeRoleArgs(leadReq); strings.Join(got, "|") != strings.Join(leadFlags, "|") {
+		t.Fatalf("lead claudeRoleArgs = %#v, want %#v", got, leadFlags)
 	}
 }
 

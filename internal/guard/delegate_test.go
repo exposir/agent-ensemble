@@ -314,6 +314,24 @@ func TestClaudeDelegateShimInjectsOnlyForLeadPrintMode(t *testing.T) {
 		t.Fatalf("mode-unset shim args = %#v, want original args", plain)
 	}
 
+	workerEnv := []string{
+		"ENSEMBLE_WORKER_SYSTEM_PROMPT=worker autonomy prompt",
+	}
+	workerGot := runShim(workerEnv, "-p", "--output-format", "json", "hello")
+	workerWant := []string{
+		"--append-system-prompt", "worker autonomy prompt",
+		"-p", "--output-format", "json", "hello",
+	}
+	if strings.Join(workerGot, "\x00") != strings.Join(workerWant, "\x00") {
+		t.Fatalf("worker autonomy shim args = %#v, want %#v", workerGot, workerWant)
+	}
+
+	// Never double-inject when caller already provided --append-system-prompt.
+	alreadyAppended := runShim(workerEnv, "--append-system-prompt", "explicit", "-p", "hello")
+	if strings.Join(alreadyAppended, "\x00") != strings.Join([]string{"--append-system-prompt", "explicit", "-p", "hello"}, "\x00") {
+		t.Fatalf("shim must not double-inject --append-system-prompt, got %#v", alreadyAppended)
+	}
+
 	noPrint := runShim(delegateEnv, "--version")
 	if strings.Join(noPrint, "\x00") != "--version" {
 		t.Fatalf("shim without -p args = %#v, want [--version]", noPrint)
@@ -332,6 +350,7 @@ func TestBuildWorkerEnvResolvesClaudeAndStripsInheritedDelegateVars(t *testing.T
 		"ENSEMBLE_DELEGATE_MODE=1",
 		"ENSEMBLE_DELEGATE_SETTINGS=/leaked.json",
 		"ENSEMBLE_DELEGATE_SYSTEM_PROMPT=leaked prompt",
+		"ENSEMBLE_WORKER_SYSTEM_PROMPT=leaked worker prompt",
 	)
 	env := BuildWorkerEnv(base, home, t.TempDir(), map[string]string{
 		"ENSEMBLE_RUN_ID": "run_child",
@@ -340,7 +359,7 @@ func TestBuildWorkerEnvResolvesClaudeAndStripsInheritedDelegateVars(t *testing.T
 	if m["ENSEMBLE_REAL_CLAUDE"] != fakeClaude {
 		t.Fatalf("ENSEMBLE_REAL_CLAUDE = %q, want %q", m["ENSEMBLE_REAL_CLAUDE"], fakeClaude)
 	}
-	for _, k := range []string{"ENSEMBLE_DELEGATE_MODE", "ENSEMBLE_DELEGATE_SETTINGS", "ENSEMBLE_DELEGATE_SYSTEM_PROMPT"} {
+	for _, k := range []string{"ENSEMBLE_DELEGATE_MODE", "ENSEMBLE_DELEGATE_SETTINGS", "ENSEMBLE_DELEGATE_SYSTEM_PROMPT", "ENSEMBLE_WORKER_SYSTEM_PROMPT"} {
 		if _, exists := m[k]; exists {
 			t.Fatalf("inherited %s must be stripped from worker env, got %q", k, m[k])
 		}

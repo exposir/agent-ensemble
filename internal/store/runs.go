@@ -505,6 +505,33 @@ func (s *Store) ClearWorktreeByPath(ctx context.Context, workDir string) error {
 	return err
 }
 
+// ResolveRunWorktree returns the effective (worktreePath, branchName) for a run.
+// For virtual 0-Lead swarm anchors (or team roots without a direct worktree path),
+// it resolves the shared team worktree (`ensemble/<root_id>`) from peer runs.
+func (s *Store) ResolveRunWorktree(ctx context.Context, r Run) (string, string) {
+	if strings.TrimSpace(r.WorktreePath) != "" || r.Depth != 0 {
+		return r.WorktreePath, r.BranchName
+	}
+	peers, err := s.ListTeamPeers(ctx, r.ID)
+	if err != nil {
+		return r.WorktreePath, r.BranchName
+	}
+	expectedBranch := "ensemble/" + r.ID
+	var fallbackWD, fallbackBr string
+	for _, p := range peers {
+		if p.ID == r.ID || strings.TrimSpace(p.WorktreePath) == "" {
+			continue
+		}
+		if p.BranchName == expectedBranch {
+			return p.WorktreePath, p.BranchName
+		}
+		if fallbackWD == "" {
+			fallbackWD, fallbackBr = p.WorktreePath, p.BranchName
+		}
+	}
+	return fallbackWD, fallbackBr
+}
+
 func (s *Store) SetRunPriority(ctx context.Context, id string, priority int) (Run, error) {
 	if priority < 0 {
 		priority = 0

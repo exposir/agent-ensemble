@@ -70,6 +70,7 @@ var StrippedEnvKeys = []string{
 	"ENSEMBLE_DELEGATE_MODE",
 	"ENSEMBLE_DELEGATE_SETTINGS",
 	"ENSEMBLE_DELEGATE_SYSTEM_PROMPT",
+	"ENSEMBLE_WORKER_SYSTEM_PROMPT",
 }
 
 // ProtectedBranchNames cannot be checked out, force-updated, or deleted by autonomous workers.
@@ -87,7 +88,7 @@ type Policy struct {
 func (p Policy) CheckDepth(nextDepth int) error {
 	limit := p.MaxDepth
 	if limit <= 0 {
-		limit = 2
+		limit = 3
 	}
 	if nextDepth > limit {
 		return fmt.Errorf("depth limit exceeded: requested depth %d > max_depth %d", nextDepth, limit)

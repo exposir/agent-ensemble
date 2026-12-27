@@ -202,7 +202,7 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 		model := fs.String("model", store.DefaultModel, "default model (default: group/deepseek1214)")
 		sb := fs.String("sandbox", "worktree", "sandbox mode (worktree|readonly|orbstack|none)")
 		maxPar := fs.Int("max-parallel", 4, "max concurrent runs")
-		maxDepth := fs.Int("max-depth", 2, "max recursive spawn depth")
+		maxDepth := fs.Int("max-depth", 3, "max recursive spawn depth")
 		maxBudget := fs.Float64("max-budget", 0, "per-session USD budget ceiling (0 = unlimited)")
 		prot := fs.String("protect", "", "comma-separated protected paths")
 		_ = fs.Parse(args[1:])
@@ -265,7 +265,7 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 				DefaultModel: *model,
 				SandboxMode:  store.SandboxMode(*sb),
 				MaxParallel:  4,
-				MaxDepth:     2,
+				MaxDepth:     3,
 				MaxBudgetUSD: *maxBudget,
 			}); err == nil {
 				added++

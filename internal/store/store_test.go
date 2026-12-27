@@ -491,7 +491,20 @@ func TestP2P3TransactionalQuiescenceBroadcastPopAndWorktreePathClear(t *testing.
 		t.Fatalf("expected WakeLeadQuiesced to succeed and consume Lead unread mail, got %+v err=%v", wokenLead, err)
 	}
 
-	// 5. ClearWorktreeByPath clears all siblings sharing `/tmp/wt/shared_team` while leaving `/tmp/wt/isolated_other` intact.
+	// 5. ResolveRunWorktree resolves shared swarm worktree for a virtual 0-Lead root without its own worktree path.
+	swarmRoot, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Depth: 0, Mode: RunModeSwarm, Label: "swarm", Goal: "fix bugs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	swarmIso, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: swarmRoot.ID, Depth: 1, Mode: RunModeSwarm, Label: "iso", Goal: "side"})
+	swarmPeer, _ := st.CreateRun(ctx, Run{ProjectID: proj.ID, ParentRunID: swarmRoot.ID, Depth: 1, Mode: RunModeSwarm, Label: "peer-1", Goal: "main"})
+	_ = st.UpdateRunMetrics(ctx, swarmIso.ID, RunDone, "/tmp/wt/iso_branch", "ensemble/"+swarmIso.ID, "ok", "", 0, 0, 0, 5)
+	_ = st.UpdateRunMetrics(ctx, swarmPeer.ID, RunDone, "/tmp/wt/"+swarmRoot.ID, "ensemble/"+swarmRoot.ID, "ok", "", 0, 0, 0, 5)
+	if gotWD, gotBr := st.ResolveRunWorktree(ctx, swarmRoot); gotWD != "/tmp/wt/"+swarmRoot.ID || gotBr != "ensemble/"+swarmRoot.ID {
+		t.Fatalf("ResolveRunWorktree(swarmRoot) = (%q, %q), want shared team worktree", gotWD, gotBr)
+	}
+
+	// 5b. ClearWorktreeByPath clears all siblings sharing `/tmp/wt/shared_team` while leaving `/tmp/wt/isolated_other` intact.
 	if err := st.ClearWorktreeByPath(ctx, "/tmp/wt/shared_team"); err != nil {
 		t.Fatal(err)
 	}

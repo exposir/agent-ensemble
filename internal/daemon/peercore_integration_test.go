@@ -202,4 +202,7 @@ func TestDaemonRealTeamRateLimitRetryAndUrgentLeadInterrupt(t *testing.T) {
 	if r.leadAnswers.Load() < 1 {
 		t.Fatalf("expected Lead interrupted early on urgent question while w2 active, answers=%d", r.leadAnswers.Load())
 	}
+	if d.maxTeamTurns() < 30 {
+		t.Fatalf("expected default autonomous team turn headroom >= 30, got %d", d.maxTeamTurns())
+	}
 }
