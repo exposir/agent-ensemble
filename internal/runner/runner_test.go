@@ -1,11 +1,14 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -542,5 +545,87 @@ func TestChiefRollingContextCompaction(t *testing.T) {
 	}
 	if strings.Contains(card, "Turn #1 (") {
 		t.Fatalf("expected compacted card to retain only last 3 completed turns, but included Turn #1:\n%s", card)
+	}
+}
+
+func TestBindProcessGroupGracefulSIGTERMReapsSeparateSessionGrandchildAndEscalates(t *testing.T) {
+	// 1. Graceful SIGTERM path: parent simulates `peer-bin` spawning a grandchild in a NEW session
+	// (setsid) and cleaning it up in its SIGTERM handler. Instant SIGKILL would orphan the grandchild.
+	tmp := t.TempDir()
+	childPIDFile := filepath.Join(tmp, "grandchild.pid")
+	readyFile := filepath.Join(tmp, "ready")
+
+	script := `
+python3 -c 'import os,sys,time; os.setsid(); open(sys.argv[1],"w").write(str(os.getpid())); time.sleep(60)' "$1" &
+trap 'if [ -f "$1" ]; then kill -KILL $(cat "$1") 2>/dev/null || true; fi; exit 0' TERM
+while [ ! -s "$1" ]; do sleep 0.02; done
+touch "$2"
+while :; do sleep 0.1; done
+`
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", script, "sh", childPIDFile, readyFile)
+	bindProcessGroupWithGrace(cmd, 1500*time.Millisecond)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	rawPID, err := os.ReadFile(childPIDFile)
+	if err != nil {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("grandchild pid file never appeared: %v", err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || childPID <= 0 {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("invalid grandchild pid %q", string(rawPID))
+	}
+	t.Cleanup(func() { _ = syscall.Kill(childPID, syscall.SIGKILL) })
+
+	// Cancel context: bindProcessGroup must deliver SIGTERM so the supervisor reaps its setsid grandchild.
+	cancel()
+	_ = cmd.Wait()
+
+	dead := false
+	for i := 0; i < 20; i++ {
+		if err := syscall.Kill(childPID, 0); errors.Is(err, syscall.ESRCH) {
+			dead = true
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("separate-session grandchild pid=%d survived parent cancel (orphaned!)", childPID)
+	}
+
+	// 2. Escalation path: a stubborn process ignoring SIGTERM must be SIGKILLed after grace.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	stubbornReady := filepath.Join(tmp, "stubborn.ready")
+	cmd2 := exec.CommandContext(ctx2, "sh", "-c", `trap '' TERM; touch "$1"; while :; do sleep 0.1; done`, "sh", stubbornReady)
+	bindProcessGroupWithGrace(cmd2, 200*time.Millisecond)
+	if err := cmd2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 50; i++ {
+		if _, err := os.Stat(stubbornReady); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t0 := time.Now()
+	cancel2()
+	_ = cmd2.Wait()
+	if elapsed := time.Since(t0); elapsed > 2*time.Second {
+		t.Fatalf("stubborn SIGTERM-ignoring process took too long to escalate to SIGKILL: %s", elapsed)
 	}
 }

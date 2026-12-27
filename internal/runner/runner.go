@@ -262,18 +262,38 @@ func workerEnv(req Request) []string {
 	return guard.BuildWorkerEnv(os.Environ(), req.HomeDir, req.Project.Path, extra)
 }
 
-// bindProcessGroup puts the worker in its own Unix process group and kills the entire
-// tree (-pgid) on context cancellation so grandchild processes never orphan or hold pipes open.
+const defaultCancelGrace = 3500 * time.Millisecond
+
+// bindProcessGroup puts the worker in its own Unix process group and terminates it cleanly on
+// context cancellation: SIGTERM first (giving nested supervisors like `peer-bin` time to reap
+// their own setsid child sessions such as `claude`), escalating to SIGKILL after grace if needed.
 func bindProcessGroup(cmd *exec.Cmd) {
+	bindProcessGroupWithGrace(cmd, defaultCancelGrace)
+}
+
+func bindProcessGroupWithGrace(cmd *exec.Cmd, grace time.Duration) {
+	if grace <= 0 {
+		grace = defaultCancelGrace
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			return cmd.Process.Kill()
+		if cmd.Process == nil || cmd.Process.Pid <= 0 {
+			return nil
 		}
-		return nil
+		pid := cmd.Process.Pid
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		deadline := time.Now().Add(grace)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(-pid, 0); errors.Is(err, syscall.ESRCH) {
+				return nil
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		return cmd.Process.Kill()
 	}
-	cmd.WaitDelay = 500 * time.Millisecond
+	cmd.WaitDelay = grace + 500*time.Millisecond
 }
 
 // ---------------- Live Run Logs & Peer Stream Tail ----------------
