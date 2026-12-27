@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils、../ApprovalCard 与 ../ui 基础组件
-// [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件
+// [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件（含 Swarm Gateway / Team Lead 角色与沙盒标签）
 // [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、任务依赖、审批审计与信箱报文，纵向详情区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type { FormEvent } from "react";
@@ -13,8 +13,12 @@ import {
   Zap,
 } from "lucide-react";
 
-import type { TopologyEdge, TopologyNode } from "../../lib/topology-layout";
-import { runRootGoal, statusTone } from "../../lib/utils";
+import {
+  type TopologyEdge,
+  type TopologyNode,
+  topologySandboxLabel,
+} from "../../lib/topology-layout";
+import { isSwarmGatewayRun, runRootGoal, statusTone } from "../../lib/utils";
 import type { Post } from "../../types";
 import { ApprovalCard } from "../ApprovalCard";
 import { MarkdownView } from "../ui/MarkdownView";
@@ -81,7 +85,9 @@ export function TopologyInspectorDrawer({
                     : inspectedNode?.kind === "turn"
                       ? `TURN #${inspectedNode.turn?.seq || 1}`
                       : inspectedNode?.kind === "lead"
-                        ? "TEAM LEAD"
+                        ? isSwarmGatewayRun(inspectedNode.run)
+                          ? "SWARM GATEWAY"
+                          : "TEAM LEAD"
                         : "TEAMMATE"}
             </Badge>
             <span className="truncate font-mono text-[10.5px] text-[var(--subtle-foreground)]">
@@ -100,6 +106,16 @@ export function TopologyInspectorDrawer({
                   : inspectedNode?.run?.label ||
                     runRootGoal(inspectedNode?.run).split("\n")[0]}
           </div>
+          {inspectedNode?.run &&
+            (inspectedNode.kind === "lead" ||
+              inspectedNode.kind === "peer" ||
+              inspectedNode.kind === "turn") && (
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-[var(--subtle-foreground)]">
+                <span data-testid="topology-inspector-sandbox">
+                  sandbox: {topologySandboxLabel(inspectedNode.run)}
+                </span>
+              </div>
+            )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {inspectedNode?.run && (

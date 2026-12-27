@@ -909,3 +909,140 @@ describe("Topology visibility filter (hide completed)", () => {
     }
   });
 });
+
+describe("Swarm Gateway topology labeling", () => {
+  const mkRun = (id: string, overrides: Partial<Run> = {}): Run => ({
+    id,
+    project_id: "p1",
+    depth: 1,
+    label: id,
+    goal: id,
+    status: "running",
+    priority: 50,
+    cost_usd: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    duration_ms: 0,
+    created_by: "human",
+    created_at: "2026-12-24T13:00:00Z",
+    updated_at: "2026-12-24T13:00:00Z",
+    ...overrides,
+  });
+
+  it("uses SWARM GATEWAY / readonly / T1 评估派发 for swarm depth-0 roots without marking them shared worktree", () => {
+    const swarmRoot = mkRun("s_root", {
+      depth: 0,
+      mode: "swarm",
+      sandbox_mode: "worktree",
+      turns: [
+        {
+          seq: 1,
+          prompt: "- Audit router",
+          created_by: "human",
+          created_at: "2026-12-24T13:00:00Z",
+        },
+      ],
+    });
+    const swarmWorker = mkRun("s_worker", {
+      parent_run_id: "s_root",
+      depth: 1,
+      mode: "swarm",
+      sandbox_mode: "worktree",
+    });
+    const readonlyWorker = {
+      ...swarmWorker,
+      id: "s_worker_ro",
+      sandbox_mode: "readonly" as const,
+    };
+
+    const dag = buildTopologyGraph([swarmRoot, swarmWorker], [baseProj], [], [], {
+      visualMode: "dag",
+      scope: "focused",
+      focusedRootId: "s_root",
+    });
+    expect(dag.nodes.find((n) => n.id === "s_root")?.turnChips?.[0]?.label).toBe(
+      "T1 评估派发",
+    );
+    expect(dag.sandboxZones).toHaveLength(1);
+    expect(dag.sandboxZones[0].label).toContain("只读入口");
+    expect(dag.sandboxZones[0].label).not.toContain("团队共享隔离工作树");
+    expect(dag.sandboxZones[0].label).not.toContain("共享主干");
+
+    const sw = buildTopologyGraph([swarmRoot, swarmWorker], [baseProj], [], [], {
+      visualMode: "swimlane",
+      scope: "focused",
+      focusedRootId: "s_root",
+    });
+    const gatewayLane = sw.swimlanes.find((l) => l.run?.id === "s_root")!;
+    expect(gatewayLane.roleLabel).toBe("SWARM GATEWAY");
+    expect(gatewayLane.sandboxLabel).toBe("readonly");
+    expect(
+      sw.swimlanes.find((l) => l.run?.id === "s_worker")?.sandboxLabel,
+    ).toBe("worktree");
+    expect(sw.nodes.find((n) => n.id === "turn:s_root:1")?.turnChips?.[0]?.label).toBe(
+      "T1 评估派发",
+    );
+
+    const readonlyDag = buildTopologyGraph(
+      [swarmRoot, readonlyWorker],
+      [baseProj],
+      [],
+      [],
+      { visualMode: "dag", scope: "focused", focusedRootId: "s_root" },
+    );
+    expect(readonlyDag.sandboxZones[0].kind).toBe("readonly");
+    expect(readonlyDag.sandboxZones[0].label).toContain("只读入口");
+  });
+
+  it("keeps TEAM LEAD / shared-wt / T1 拆解 intact for team roots", () => {
+    const teamRoot = mkRun("t_root", {
+      depth: 0,
+      mode: "team",
+      turns: [
+        {
+          seq: 1,
+          prompt: "Cross-verify news",
+          created_by: "human",
+          created_at: "2026-12-24T13:00:00Z",
+        },
+      ],
+    });
+    const teamPeer = mkRun("t_peer", {
+      parent_run_id: "t_root",
+      depth: 1,
+      mode: "team",
+    });
+
+    expect(buildTurnChips(teamRoot)[0].label).toBe("T1 拆解");
+    const dag = buildTopologyGraph([teamRoot, teamPeer], [baseProj], [], [], {
+      visualMode: "dag",
+      scope: "focused",
+      focusedRootId: "t_root",
+    });
+    expect(dag.sandboxZones[0].label).toContain("团队共享隔离工作树");
+
+    const sw = buildTopologyGraph([teamRoot, teamPeer], [baseProj], [], [], {
+      visualMode: "swimlane",
+      scope: "focused",
+      focusedRootId: "t_root",
+    });
+    const leadLane = sw.swimlanes.find((l) => l.run?.id === "t_root")!;
+    expect(leadLane.roleLabel).toBe("TEAM LEAD");
+    expect(leadLane.sandboxLabel).toBe("shared-wt");
+    expect(sw.nodes.find((n) => n.id === "turn:t_root:1")?.turnChips?.[0]?.label).toBe(
+      "T1 拆解",
+    );
+
+    // Legacy chief roots remain on the same TEAM LEAD contract.
+    const chiefRoot = { ...teamRoot, id: "c_root", mode: "chief" as const };
+    const chiefSw = buildTopologyGraph([chiefRoot, teamPeer], [baseProj], [], [], {
+      visualMode: "swimlane",
+      scope: "focused",
+      focusedRootId: "c_root",
+    });
+    const chiefLane = chiefSw.swimlanes.find((l) => l.run?.id === "c_root")!;
+    expect(chiefLane.roleLabel).toBe("TEAM LEAD");
+    expect(chiefLane.sandboxLabel).toBe("shared-wt");
+    expect(buildTurnChips(chiefRoot)[0].label).toBe("T1 拆解");
+  });
+});

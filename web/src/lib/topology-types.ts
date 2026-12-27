@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 ../types 领域实体类型与 ./utils 状态/时间格式化工具
-// [OUTPUT]: 导出拓扑画布全部数据结构（含 hiddenMemberCount 与隐藏计数）、布局常量、buildTurnChips、buildTeamFamilies、computeTaskRanks 与 resolveTaskAgentId
+// [OUTPUT]: 导出拓扑画布全部数据结构（含 hiddenMemberCount 与隐藏计数）、布局常量、buildTurnChips、topologyRoleLabel、topologySandboxLabel、buildTeamFamilies、computeTaskRanks 与 resolveTaskAgentId
 // [POS]: web/src/lib 拓扑引擎的类型与家族树聚合底座，供 topology-dag.ts、topology-visibility.ts 与 topology-layout.ts 共享
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
@@ -11,7 +11,12 @@ import type {
   RunTurn,
   TeamTask,
 } from "../types";
-import { isTerminalStatus, runRootGoal } from "./utils";
+import {
+  isSwarmGatewayRun,
+  isTerminalStatus,
+  runRootGoal,
+  runSandboxLabel,
+} from "./utils";
 
 export type TopologyScope = "focused" | "active" | "all";
 export type TopologyVisualMode = "dag" | "swimlane";
@@ -250,10 +255,15 @@ export function buildTurnChips(run: Run): TurnChip[] {
     const seq = t.seq || idx + 1;
     const actor = (t.created_by || "").toLowerCase();
     if (idx === 0) {
+      const initLabel = isSwarmGatewayRun(run)
+        ? "评估派发"
+        : run.depth === 0
+          ? "拆解"
+          : "执行";
       return {
         seq,
         trigger: "init",
-        label: run.depth === 0 ? `T${seq} 拆解` : `T${seq} 执行`,
+        label: `T${seq} ${initLabel}`,
       };
     }
     if (actor === "mailbox" || actor.startsWith("peer:")) {
@@ -267,6 +277,15 @@ export function buildTurnChips(run: Run): TurnChip[] {
     }
     return { seq, trigger: "human", label: `T${seq} ⚡追问` };
   });
+}
+
+export function topologyRoleLabel(run: Run): string {
+  if (isSwarmGatewayRun(run)) return "SWARM GATEWAY";
+  return run.depth === 0 ? "TEAM LEAD" : `PEER · d${run.depth}`;
+}
+
+export function topologySandboxLabel(run: Run): string {
+  return runSandboxLabel(run, "shared-wt");
 }
 
 export function edgeToneForRun(run: Run): { tone: EdgeTone; animated: boolean } {

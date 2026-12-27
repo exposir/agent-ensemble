@@ -11,8 +11,11 @@ members:
   e2e_test.go: CLI 端到端全链路集成与多智能体协作回归测试套件
   main.go: CLI 二进制主入口、全局参数分发器及工作区注册与任务派生子命令（含 --each 同构扇出）
   operator_guard.go: 人类操作者身份校验层，结合环境变量、托管 worktree、daemon.pid 与祖先进程链识别代理沙盒上下文
+  sandbox_guard.go: 沙盒内工蜂 CLI 越权硬拦截器（跨团队作用域、team close/retry-failed、runs cancel 严格后代与 steer 反伪造 human）
+  sandbox_guard_cli_test.go: 沙盒 CLI 越权硬拦截矩阵、合法自治路径与 daemon HTTP close/cancel 优先通路回归单测套件
   security_cli_test.go: 人类操作者边界、祖先链拦截、后置 flag、团队等待、归档 GC 与 daemon HTTP 优先通路单测套件
   spawn_shards.go: 同构分片模板 {{item}} 展开器、标签规范化与重复提示词阻断校验器
   swarm_gateway_cli_test.go: Swarm 自动模式、swarm-launch 权限校验、board 只读流与 hook 分阶段裁决单测套件
   team_cli.go: 平级团队与无组长蜂群运行时杠杆子命令（swarm 自动模式、swarm-launch 一次性派发、peers、task 依赖池自认领、msg 点对点信箱、team retry-failed 与 close）
+  team_notify.go: 轮内未读信箱随路提示与共享任务板活跃任务去重提示旁路输出器
 protocol: 变更时更新此头部，然后检查 AGENTS.md

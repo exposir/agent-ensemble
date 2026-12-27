@@ -31,81 +31,6 @@ func resolveActiveRootID(ctx context.Context, st *store.Store, explicit string) 
 	return ""
 }
 
-// notifyUnreadPeerMailTo surfaces unread peer mailbox messages onto w (typically stderr)
-// when a live worker calls coordination levers mid-turn, without mutating stdout or popping
-// unread state (so Pass 1 idle hot-wake still fires if the worker exits without reading).
-func notifyUnreadPeerMailTo(ctx context.Context, st *store.Store, rootID string, w io.Writer) {
-	runID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
-	if runID == "" || rootID == "" || w == nil {
-		return
-	}
-	msgs, err := st.PeekUndeliveredMail(ctx, rootID, runID)
-	if err != nil || len(msgs) == 0 {
-		return
-	}
-	fmt.Fprintf(w, "[ensemble mailbox] %d unread peer message(s) — run `ensemble msg inbox` to acknowledge:\n", len(msgs))
-	limit := len(msgs)
-	if limit > 5 {
-		limit = 5
-	}
-	for _, m := range msgs[:limit] {
-		scope := "direct"
-		if m.ToRun == "*" {
-			scope = "broadcast"
-		}
-		fmt.Fprintf(w, "  #%d [%s %s] from=%s: %s\n", m.Seq, m.Kind, scope, m.FromRun, trimLine(m.Body, 140))
-	}
-	if len(msgs) > limit {
-		fmt.Fprintf(w, "  ... (+%d more)\n", len(msgs)-limit)
-	}
-}
-
-func notifyUnreadPeerMail(ctx context.Context, st *store.Store, rootID string) {
-	notifyUnreadPeerMailTo(ctx, st, rootID, os.Stderr)
-}
-
-// notifyExistingBoardTasksTo alerts a live worker adding a new task when peers already
-// hold active open/in_progress tasks on the shared board, reducing cold-start duplicate overlap.
-func notifyExistingBoardTasksTo(ctx context.Context, st *store.Store, rootID, excludeTaskID string, w io.Writer) {
-	runID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
-	if runID == "" || rootID == "" || w == nil {
-		return
-	}
-	tasks, err := st.ListTeamTasks(ctx, rootID)
-	if err != nil || len(tasks) == 0 {
-		return
-	}
-	var active []store.TeamTask
-	for _, t := range tasks {
-		if t.ID == excludeTaskID || (t.Status != store.TaskOpen && t.Status != store.TaskInProgress) {
-			continue
-		}
-		active = append(active, t)
-	}
-	if len(active) == 0 {
-		return
-	}
-	fmt.Fprintf(w, "[ensemble board] %d other active task(s) already on board:\n", len(active))
-	limit := len(active)
-	if limit > 5 {
-		limit = 5
-	}
-	for _, t := range active[:limit] {
-		owner := t.OwnerRunID
-		if owner == "" {
-			owner = "-"
-		}
-		fmt.Fprintf(w, "  %s [%s] owner=%s: %s\n", t.ID, t.Status, owner, trimLine(t.Title, 96))
-	}
-	if len(active) > limit {
-		fmt.Fprintf(w, "  ... (+%d more)\n", len(active)-limit)
-	}
-}
-
-func notifyExistingBoardTasks(ctx context.Context, st *store.Store, rootID, excludeTaskID string) {
-	notifyExistingBoardTasksTo(ctx, st, rootID, excludeTaskID, os.Stderr)
-}
-
 func cmdPeers(ctx context.Context, st *store.Store, args []string) {
 	fs := flag.NewFlagSet("peers", flag.ExitOnError)
 	rootFlag := fs.String("root", "", "root run ID (defaults to current team)")
@@ -177,6 +102,9 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		rootID := resolveActiveRootID(ctx, st, *rootFlag)
 		if rootID == "" {
 			fatal("task add requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		if err := validateSandboxRootScope(ctx, st, "task add", rootID); err != nil {
+			fatal("%v", err)
 		}
 		body := strings.TrimSpace(strings.Join(fs.Args(), " "))
 		tTitle := strings.TrimSpace(*title)
@@ -271,6 +199,9 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 
 		rootID := resolveActiveRootID(ctx, st, *rootFlag)
 		owner := strings.TrimSpace(*ownerFlag)
+		if callerID := sandboxCallerID(); callerID != "" {
+			owner = callerID
+		}
 		if owner == "" {
 			owner = "human"
 		}
@@ -285,6 +216,14 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		}
 		if rootID == "" {
 			fatal("task claim requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		if err := validateSandboxRootScope(ctx, st, "task claim", rootID); err != nil {
+			fatal("%v", err)
+		}
+		if taskID != "" {
+			if err := validateSandboxTaskScope(ctx, st, taskID); err != nil {
+				fatal("%v", err)
+			}
 		}
 		claimed, err := st.ClaimTeamTask(ctx, rootID, owner, taskID)
 		if err != nil {
@@ -316,6 +255,9 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		stVal := store.TaskDone
 		if sub == "fail" {
 			stVal = store.TaskFailed
+		}
+		if err := validateSandboxTaskScope(ctx, st, taskID); err != nil {
+			fatal("%v", err)
 		}
 		t, err := st.CompleteTeamTask(ctx, taskID, stVal, resText)
 		if err != nil {
@@ -369,6 +311,9 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		if rootID == "" {
 			fatal("msg send requires --root or ENSEMBLE_ROOT_RUN_ID")
 		}
+		if err := validateSandboxRootScope(ctx, st, "msg send", rootID); err != nil {
+			fatal("%v", err)
+		}
 		target, err := st.ResolveTeamPeer(ctx, rootID, targetRef)
 		if err != nil {
 			fatal("%v", err)
@@ -416,6 +361,9 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 		rootID := resolveActiveRootID(ctx, st, *rootFlag)
 		if rootID == "" {
 			fatal("msg broadcast requires --root or ENSEMBLE_ROOT_RUN_ID")
+		}
+		if err := validateSandboxRootScope(ctx, st, "msg broadcast", rootID); err != nil {
+			fatal("%v", err)
 		}
 		var projID string
 		if rr, err := st.GetRun(ctx, rootID); err == nil {
@@ -509,6 +457,9 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 		if rootID == "" {
 			fatal("usage: ensemble team close [--root <root_run_id>] [--summary \"...\"]")
 		}
+		if err := validateSandboxTeamClose(ctx, st, rootID); err != nil {
+			fatal("%v", err)
+		}
 
 		decText := strings.TrimSpace(*chosen)
 		if decText == "" {
@@ -547,11 +498,10 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 			}
 		}
 
-		n, err := st.CloseTeam(ctx, rootID, true)
+		n, err := closeTeamViaDaemonOrStore(ctx, st, rootID)
 		if err != nil {
 			fatal("%v", err)
 		}
-		daemon.NotifyDaemonSocket(st.HomeDir())
 		fmt.Printf("Closed team %s (%d peer(s) transitioned to done)\n", rootID, n)
 		return
 	}
@@ -573,6 +523,9 @@ func cmdTeamCommand(ctx context.Context, st *store.Store, args []string) {
 		rootID := resolveActiveRootID(ctx, st, targetID)
 		if rootID == "" {
 			fatal("usage: ensemble team retry-failed [--root <root_run_id>] [--prompt \"...\"]")
+		}
+		if err := validateSandboxTeamRetry(ctx, st, rootID); err != nil {
+			fatal("%v", err)
 		}
 		prompt := strings.TrimSpace(*promptFlag)
 		if prompt == "" && len(remArgs) > 0 {
@@ -628,6 +581,7 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 func cmdSwarm(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("swarm", st.HomeDir())
 	fs := flag.NewFlagSet("swarm", flag.ExitOnError)
 	projRef := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
 	workers := fs.Int("workers", 0, "number of equal leaderless peer workers (2..16; 0 = auto Swarm Gateway decides)")

@@ -5,6 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 
 import { App } from "./App";
+import {
+  isSystemWakeActor,
+  summarizeSystemWakePrompt,
+} from "./components/CenterWorkspace";
 import { useEnsembleStore } from "./store/use-ensemble-store";
 import { useToastStore } from "./store/use-toast-store";
 
@@ -2905,5 +2909,456 @@ describe("Agent Ensemble Nova UI", () => {
     expect(
       canvas.querySelector('[data-topo-node="turn:run_root1:1"]'),
     ).toBeTruthy();
+  });
+
+  it("collapses system wake prompts by default in CenterWorkspace, expands on demand, keeps human turns open, and shows readonly gateway header", async () => {
+    const now = new Date().toISOString();
+    const longQuiescePrompt = `### Swarm Quiescence Report\n\n${"Worker evidence line with detailed findings.\n".repeat(420)}`;
+    const base = makeOverviewFixture();
+    const swarmRun = {
+      id: "run_swarm_fold",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "蜂群折叠测试",
+      goal: "- Audit router",
+      status: "running" as const,
+      priority: 70,
+      sandbox_mode: "worktree" as const,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      turns: [
+        {
+          seq: 1,
+          prompt: "原始人类首轮任务：审计路由",
+          created_by: "human",
+          created_at: now,
+        },
+        {
+          seq: 2,
+          prompt: longQuiescePrompt,
+          created_by: "team-quiesced",
+          created_at: now,
+        },
+        {
+          seq: 3,
+          prompt: "Mailbox 唤醒上下文：请复核锁顺序",
+          created_by: "mailbox",
+          created_at: now,
+        },
+        {
+          seq: 4,
+          prompt: "Follow-up wave 补查上下文：验证边界",
+          created_by: "followup-wave",
+          created_at: now,
+        },
+        {
+          seq: 5,
+          prompt: "人类追问：直接给我结论",
+          created_by: "human",
+          created_at: now,
+        },
+        {
+          seq: 6,
+          prompt: "Peer 质询上下文：反驳证据",
+          created_by: "peer:worker-a",
+          created_at: now,
+        },
+        {
+          seq: 7,
+          prompt: "Schedule 巡航上下文：周期巡检",
+          created_by: "schedule:nightly",
+          created_at: now,
+        },
+      ],
+    };
+    const ov = { ...base, runs: [...base.runs, swarmRun] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/overview") {
+        return { ok: true, json: async () => ov };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Exact actor classification: human/first turn stays open; only explicit schedule is foldable on turn 1.
+    expect(isSystemWakeActor("human", true)).toBe(false);
+    expect(isSystemWakeActor("team-quiesced", true)).toBe(false);
+    expect(isSystemWakeActor("schedule:nightly", true)).toBe(true);
+    for (const actor of [
+      "team-quiesced",
+      "mailbox",
+      "task-board",
+      "followup-wave",
+      "peer:worker-a",
+      "schedule:nightly",
+    ]) {
+      expect(isSystemWakeActor(actor, false)).toBe(true);
+    }
+    expect(isSystemWakeActor("human", false)).toBe(false);
+    expect(summarizeSystemWakePrompt("team-quiesced", longQuiescePrompt)).toMatch(
+      /^系统自动注入收敛汇总上下文 · \d+(\.\d)? KB$/,
+    );
+
+    render(<App />);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().overview.runs).toHaveLength(ov.runs.length),
+    );
+    const findSidebarRunButton = (text: string) => {
+      const sidebar = document.querySelector("aside")!;
+      return [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes(text),
+      )!;
+    };
+    fireEvent.click(findSidebarRunButton("蜂群折叠测试"));
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_fold"),
+    );
+
+    // Human first turn and human follow-up stay fully expanded.
+    expect(
+      await screen.findByText("原始人类首轮任务：审计路由"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("人类追问：直接给我结论")).toBeInTheDocument();
+    expect(screen.getByText("Turn #1")).toBeInTheDocument();
+    expect(screen.getByText("Steer #5")).toBeInTheDocument();
+
+    // Swarm Gateway header shows readonly instead of worktree.
+    const firstMeta = screen.getByTestId("turn-meta-1");
+    expect(firstMeta).toHaveTextContent("readonly");
+    expect(firstMeta).not.toHaveTextContent("worktree");
+
+    // Turn labels for every system wake actor.
+    expect(screen.getByText("全队收敛汇总 #2")).toBeInTheDocument();
+    expect(screen.getByText("邮箱唤醒 #3")).toBeInTheDocument();
+    expect(screen.getByText("二次补查唤醒 #4")).toBeInTheDocument();
+    expect(screen.getByText("同伴质询 #6")).toBeInTheDocument();
+    expect(screen.getByText("定时巡航 #7")).toBeInTheDocument();
+
+    // System wake prompts stay collapsed; raw 16KB+ prompt is absent from the main stream.
+    expect(document.body.textContent).not.toContain("### Swarm Quiescence Report");
+    expect(
+      screen.queryByText("Mailbox 唤醒上下文：请复核锁顺序"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Follow-up wave 补查上下文：验证边界"),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("turn-prompt-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("turn-prompt-4")).not.toBeInTheDocument();
+    const toggle4 = screen.getByTestId("system-prompt-toggle-4");
+    expect(toggle4).toHaveTextContent("系统自动注入二次补查唤醒上下文");
+    expect(toggle4).toHaveTextContent("展开上下文");
+    expect(screen.queryByText("Follow-up wave 补查上下文：验证边界")).not.toBeInTheDocument();
+
+    const toggle2 = screen.getByTestId("system-prompt-toggle-2");
+    expect(toggle2).toHaveTextContent("系统自动注入收敛汇总上下文");
+    expect(toggle2).toHaveTextContent(/KB/);
+    expect(toggle2).toHaveTextContent("展开上下文");
+    expect(toggle2).toHaveAttribute("aria-expanded", "false");
+
+    // Clicking expands the full original prompt and flips the control copy.
+    fireEvent.click(toggle2);
+    const expandedPrompt = await screen.findByTestId("turn-prompt-2");
+    expect(expandedPrompt).toHaveTextContent("### Swarm Quiescence Report");
+    expect(expandedPrompt).toHaveTextContent("Worker evidence line with detailed findings.");
+    expect(toggle2).toHaveAttribute("aria-expanded", "true");
+    expect(toggle2).toHaveTextContent("收起");
+    expect(screen.queryByTestId("turn-prompt-3")).not.toBeInTheDocument();
+
+    // Independent per-turn expansion for mailbox wake, then collapse team-quiesced again.
+    fireEvent.click(screen.getByTestId("system-prompt-toggle-3"));
+    expect(await screen.findByTestId("turn-prompt-3")).toHaveTextContent(
+      "Mailbox 唤醒上下文：请复核锁顺序",
+    );
+    fireEvent.click(toggle4);
+    expect(await screen.findByTestId("turn-prompt-4")).toHaveTextContent(
+      "Follow-up wave 补查上下文：验证边界",
+    );
+    expect(toggle4).toHaveTextContent("收起");
+    fireEvent.click(toggle2);
+    expect(screen.queryByTestId("turn-prompt-2")).not.toBeInTheDocument();
+    expect(toggle2).toHaveTextContent("展开上下文");
+    expect(screen.getByTestId("turn-prompt-3")).toBeInTheDocument();
+  });
+
+  it("unifies ComposerBar swarm deliver labels to 问入口/补查 after settlement while keeping 只读问入口 while running", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const mkSwarm = (id: string, label: string, status: "done" | "running") => ({
+      id,
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label,
+      goal: "- Audit router",
+      status,
+      priority: 70,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+    });
+    const ov = {
+      ...base,
+      runs: [
+        ...base.runs,
+        mkSwarm("run_swarm_done", "已收口蜂群", "done"),
+        mkSwarm("run_swarm_live", "运行中蜂群", "running"),
+      ],
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/overview") {
+        return { ok: true, json: async () => ov };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().overview.runs).toHaveLength(ov.runs.length),
+    );
+    const findSidebarRunButton = (text: string) => {
+      const sidebar = document.querySelector("aside")!;
+      return [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes(text),
+      )!;
+    };
+
+    // Settled swarm: banner + both segmented buttons agree on 问入口/补查.
+    fireEvent.click(findSidebarRunButton("已收口蜂群"));
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_done"),
+    );
+    const settledBanner = screen.getByTestId("composer-lead-banner");
+    expect(settledBanner).toHaveTextContent("问入口/补查");
+    expect(settledBanner).toHaveTextContent(
+      "向蜂群入口代理追问细节，或直接要求补查遗漏（自动投递黑板唤醒全队）",
+    );
+    let gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
+    let blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
+    expect(gatewayBtn).toHaveTextContent("问入口/补查");
+    expect(gatewayBtn).not.toHaveTextContent("只读问入口");
+    expect(blackboardBtn).toHaveTextContent("投递黑板");
+    expect(
+      screen.getByPlaceholderText(/向蜂群入口代理追问细节/),
+    ).toBeInTheDocument();
+
+    fireEvent.click(blackboardBtn);
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("投递黑板");
+    expect(gatewayBtn).toHaveTextContent("问入口/补查");
+    expect(blackboardBtn).toHaveTextContent("投递黑板");
+
+    // Running swarm keeps the original read-only gateway labels on both sides.
+    fireEvent.click(findSidebarRunButton("运行中蜂群"));
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_live"),
+    );
+    gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
+    blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
+    const liveBanner = screen.getByTestId("composer-lead-banner");
+    expect(liveBanner).toHaveTextContent("只读问入口");
+    expect(liveBanner).toHaveTextContent(
+      "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
+    );
+    expect(gatewayBtn).toHaveTextContent("只读问入口");
+    expect(gatewayBtn).not.toHaveTextContent("问入口/补查");
+    expect(blackboardBtn).toHaveTextContent("投递黑板");
+  });
+
+  it("renders SWARM GATEWAY, readonly sandbox and T1 评估派发 in swarm topology and inspector while team stays TEAM LEAD", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const swarmRun = {
+      id: "run_swarm_topo",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "蜂群拓扑入口",
+      goal: "- Audit router",
+      status: "running" as const,
+      priority: 70,
+      sandbox_mode: "worktree" as const,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      turns: [
+        {
+          seq: 1,
+          prompt: "- Audit router",
+          created_by: "human",
+          created_at: now,
+        },
+      ],
+    };
+    const worker = {
+      id: "run_swarm_worker1",
+      project_id: "proj_1",
+      parent_run_id: "run_swarm_topo",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "工蜂-alpha",
+      goal: "Audit router",
+      status: "running" as const,
+      priority: 60,
+      sandbox_mode: "worktree" as const,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "run_swarm_topo",
+      created_at: now,
+      updated_at: now,
+    };
+    const ov = { ...base, runs: [...base.runs, swarmRun, worker] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === "/api/overview") {
+        return { ok: true, json: async () => ov };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().overview.runs).toHaveLength(ov.runs.length),
+    );
+    const findSidebarRunButton = (text: string) => {
+      const sidebar = document.querySelector("aside")!;
+      return [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes(text),
+      )!;
+    };
+    fireEvent.click(findSidebarRunButton("蜂群拓扑入口"));
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_topo"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+
+    expect(within(canvas).getByText("SWARM GATEWAY")).toBeInTheDocument();
+    expect(within(canvas).getByText("readonly")).toBeInTheDocument();
+    expect(within(canvas).getByText("T1 评估派发")).toBeInTheDocument();
+    expect(within(canvas).queryByText("TEAM LEAD")).not.toBeInTheDocument();
+    expect(within(canvas).queryByText("T1 拆解")).not.toBeInTheDocument();
+    const zoneLabel = canvas.querySelector(".topo-sandbox-label");
+    expect(zoneLabel?.textContent).toContain("只读入口");
+    expect(zoneLabel?.textContent).not.toContain("团队共享隔离工作树");
+
+    const leadCard = canvas.querySelector(
+      '[data-topo-node="run_swarm_topo"]',
+    ) as HTMLElement;
+    expect(leadCard).toBeTruthy();
+    fireEvent.pointerDown(leadCard, { button: 0, pointerId: 11, clientX: 200, clientY: 160 });
+    fireEvent.pointerUp(canvas, { pointerId: 11, clientX: 200, clientY: 160 });
+    fireEvent.click(leadCard);
+    const drawer = await screen.findByTestId("topology-inspector-drawer");
+    expect(within(drawer).getByText("SWARM GATEWAY")).toBeInTheDocument();
+    expect(within(drawer).queryByText("TEAM LEAD")).not.toBeInTheDocument();
+    expect(
+      within(drawer).getByTestId("topology-inspector-sandbox"),
+    ).toHaveTextContent("sandbox: readonly");
+
+    fireEvent.click(screen.getByRole("button", { name: /时序泳道/ }));
+    expect(within(canvas).getByText("SWARM GATEWAY")).toBeInTheDocument();
+    expect(within(canvas).getByText("sandbox: readonly")).toBeInTheDocument();
+    expect(within(canvas).queryByText("TEAM LEAD")).not.toBeInTheDocument();
+
+    // Team sessions keep TEAM LEAD / shared-wt / T1 拆解 untouched.
+    fireEvent.click(findSidebarRunButton("sqlite-pool-debate"));
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_root1"),
+    );
+    expect(within(canvas).getByText("TEAM LEAD")).toBeInTheDocument();
+    expect(
+      within(canvas).getAllByText("sandbox: shared-wt").length,
+    ).toBeGreaterThan(0);
+    expect(within(canvas).getByText("T1 拆解")).toBeInTheDocument();
+  });
+
+  it("collapses task-board, peer:* and schedule:* system wake turns by default with localized labels and expands on demand", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const multiWakeRun = {
+      id: "run_sys_labels",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "team" as const,
+      label: "多源系统唤醒",
+      goal: "Multi wake mission",
+      status: "done" as const,
+      priority: 70,
+      cost_usd: 0.1,
+      input_tokens: 100,
+      output_tokens: 50,
+      duration_ms: 1000,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      turns: [
+        { seq: 1, prompt: "Initial human prompt visible", output: "Turn 1 reply", created_by: "human", created_at: now },
+        { seq: 2, prompt: "Task board wake raw context: claim T9", output: "Claimed T9", created_by: "task-board", created_at: now },
+        { seq: 3, prompt: "Peer challenge raw context from peer-1", output: "Rebuttal ok", created_by: "peer:peer-1", created_at: now },
+        { seq: 4, prompt: "Scheduled autopilot raw trigger payload", output: "Cron ok", created_by: "schedule:sch_9", created_at: now },
+      ],
+    };
+    const ov = { ...base, runs: [...base.runs, multiWakeRun] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        return { ok: true, json: async () => ov };
+      }
+      if (url.startsWith("/api/runs/run_sys_labels")) {
+        return {
+          ok: true,
+          json: async () =>
+            url.includes("family=1")
+              ? { run: multiWakeRun, family_runs: [multiWakeRun], tasks: [], posts: [] }
+              : multiWakeRun,
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    useEnsembleStore.setState({ viewMode: "workspace" });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().overview.runs).toHaveLength(ov.runs.length),
+    );
+    const sidebar = document.querySelector("aside")!;
+    const btn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("多源系统唤醒"),
+    )!;
+    fireEvent.click(btn);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_sys_labels"),
+    );
+    await screen.findByText("Initial human prompt visible");
+
+    expect(screen.getByText("任务解锁唤醒 #2")).toBeInTheDocument();
+    expect(screen.getByText("同伴质询 #3")).toBeInTheDocument();
+    expect(screen.getByText("定时巡航 #4")).toBeInTheDocument();
+    expect(screen.queryByTestId("turn-prompt-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("turn-prompt-3")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("turn-prompt-4")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("system-prompt-toggle-3"));
+    expect(screen.getByTestId("turn-prompt-3")).toHaveTextContent(
+      "Peer challenge raw context from peer-1",
+    );
+    expect(screen.queryByTestId("turn-prompt-2")).not.toBeInTheDocument();
   });
 });

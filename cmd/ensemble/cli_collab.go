@@ -39,6 +39,9 @@ func cmdPost(ctx context.Context, st *store.Store, args []string) {
 	if *body == "" && fs.NArg() > 0 {
 		*body = strings.Join(fs.Args(), " ")
 	}
+	if err := validateSandboxRootScope(ctx, st, "post", *rootID); err != nil {
+		fatal("%v", err)
+	}
 	var pid string
 	if *projName != "" {
 		if p, err := st.GetProject(ctx, *projName); err == nil {
@@ -247,6 +250,7 @@ func cmdConfig(ctx context.Context, st *store.Store, args []string) {
 			return
 		}
 		mode := store.ApprovalMode(strings.ToLower(strings.TrimSpace(args[1])))
+		requireHumanOperator("config approval-mode", st.HomeDir())
 		if err := st.SetApprovalMode(ctx, mode); err != nil {
 			fatal("%v", err)
 		}
@@ -371,6 +375,7 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 	}
 	switch args[0] {
 	case "add":
+		requireHumanOperator("schedule add", st.HomeDir())
 		fs := flag.NewFlagSet("schedule add", flag.ExitOnError)
 		projName := fs.String("project", "", "project name or ID")
 		name := fs.String("name", "", "schedule name")
@@ -434,6 +439,7 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 				sc.ID, sc.Enabled, sc.TriggerMode, sc.TargetMode, sc.IntervalSec, sc.DailyBudgetUSD, sc.NextRunAt.Format(time.RFC3339), sc.Name)
 		}
 	case "enable", "disable":
+		requireHumanOperator("schedule "+args[0], st.HomeDir())
 		if len(args) < 2 {
 			fatal("usage: ensemble schedule %s <schedule_id>", args[0])
 		}
@@ -442,6 +448,7 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 		}
 		fmt.Printf("Schedule %s %sd\n", args[1], args[0])
 	case "delete", "rm":
+		requireHumanOperator("schedule delete", st.HomeDir())
 		if len(args) < 2 {
 			fatal("usage: ensemble schedule delete <schedule_id>")
 		}
@@ -450,6 +457,7 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 		}
 		fmt.Printf("Deleted schedule %s\n", args[1])
 	case "run":
+		requireHumanOperator("schedule run", st.HomeDir())
 		if len(args) < 2 {
 			fatal("usage: ensemble schedule run <schedule_id>")
 		}

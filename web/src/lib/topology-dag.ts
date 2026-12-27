@@ -3,7 +3,7 @@
 // [POS]: web/src/lib 的空间拓扑 DAG 布局器，保留隐藏已完成后的收敛门语义，由 topology-layout.ts 在 visualMode === "dag" 时调用
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type { Run, TeamTask } from "../types";
-import { isTerminalStatus } from "./utils";
+import { isSwarmGatewayRun, isTerminalStatus, runSandboxLabel } from "./utils";
 import {
   buildTurnChips,
   CLUSTER_PAD_BOTTOM,
@@ -209,8 +209,9 @@ export function layoutDagCluster(fam: TeamFamily): RawCluster {
     const agentNodes = nodes.filter(
       (n) => n.kind === "lead" || n.kind === "peer",
     );
+    const gatewayRoot = isSwarmGatewayRun(root);
     const readonlyCount = agentNodes.filter(
-      (n) => n.run?.sandbox_mode === "readonly",
+      (n) => runSandboxLabel(n.run, "shared-wt") === "readonly",
     ).length;
     const isolatedCount = agentNodes.filter(
       (n) =>
@@ -228,8 +229,13 @@ export function layoutDagCluster(fam: TeamFamily): RawCluster {
       maxAY = Math.max(maxAY, an.y + an.height);
     }
     const branchTag = root.branch_name || `ensemble/${root.id}`;
-    const zoneLabel =
-      isolatedCount > 0
+    const zoneLabel = gatewayRoot
+      ? isolatedCount > 0
+        ? `沙盒拓扑: 只读入口 + ${isolatedCount} 独立子沙盒`
+        : readonlyCount > 0
+          ? `沙盒拓扑: 只读入口 (${readonlyCount} 只读节点)`
+          : "沙盒拓扑: 只读入口代理"
+      : isolatedCount > 0
         ? `沙盒拓扑: 共享主干 ${branchTag} + ${isolatedCount} 独立子沙盒`
         : readonlyCount > 0
           ? `沙盒拓扑: ${branchTag} (${readonlyCount} 只读核验节点)`
@@ -240,7 +246,7 @@ export function layoutDagCluster(fam: TeamFamily): RawCluster {
       kind:
         isolatedCount > 0
           ? "isolated"
-          : readonlyCount === descendants.length
+          : readonlyCount === agentNodes.length
             ? "readonly"
             : "shared_worktree",
       label: zoneLabel,

@@ -201,6 +201,7 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 	}
 	switch args[0] {
 	case "add":
+		requireHumanOperator("project add", st.HomeDir())
 		fs := flag.NewFlagSet("project add", flag.ExitOnError)
 		name := fs.String("name", "", "project name")
 		path := fs.String("path", ".", "workspace directory")
@@ -239,6 +240,7 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 		fmt.Printf("Registered %s (%s) -> %s [agent=%s, model=%s, sandbox=%s, parallel=%d, depth=%d, budget=$%.2f]\n",
 			p.Name, p.ID, p.Path, p.DefaultAgent, p.DefaultModel, p.SandboxMode, p.MaxParallel, p.MaxDepth, p.MaxBudgetUSD)
 	case "sync":
+		requireHumanOperator("project sync", st.HomeDir())
 		fs := flag.NewFlagSet("project sync", flag.ExitOnError)
 		root := fs.String("root", ".", "parent directory containing git repositories")
 		agent := fs.String("agent", store.DefaultAgent, "default peer agent CLI for newly discovered repos")

@@ -273,6 +273,12 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 			return
 		}
 
+		// Post-close human follow-up on a team whose teammates are already terminal: close directly
+		// instead of waiting for another team-quiesced synthesis turn.
+		if d.finalizeTeamFollowupIfSettled(ctx, proj.ID, run, latest, lease, resp, peers, openCnt, inProgCnt, hasMail) {
+			return
+		}
+
 		// Turn cap safety ceiling (per autonomous wave since last human/schedule input);
 		// never drop an unread human/schedule follow-up that opens a fresh wave.
 		if turnsSinceLastHuman(latest) >= d.maxTeamTurns() && !hasWaveReset {
@@ -447,7 +453,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					continue
 				}
 				delivered, werr := d.store.WakeSwarmGatewayWithHumanMail(ctx, root.ID, peerCap, 95, func(mail []store.Post) string {
-					return formatSwarmGatewayHumanPrompt(root.ID, mail, rosterText, peerNames, tasks)
+					return formatSwarmGatewayHumanPrompt(root.ID, mail, rosterText, peerNames, tasks, peers)
 				})
 				if werr == nil && delivered > 0 {
 					woken[p.ID] = true
@@ -587,6 +593,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				continue
 			}
 			freshPeers, _ := d.store.ListTeamPeers(ctx, root.ID)
+			workerCount, _ := swarmWorkerStats(freshPeers)
 			hasEligibleWorker := false
 			for _, p := range freshPeers {
 				if p.Depth > 0 && p.Status == store.RunIdle && len(p.Turns) < d.maxTurnsForRun(p) {
@@ -595,6 +602,10 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				}
 			}
 			if openNow > 0 && hasEligibleWorker {
+				continue
+			}
+			if openNow > 0 && workerCount == 0 {
+				// Workerless auto swarm (direct gateway answer): never misjudge as failure in Pass 3.
 				continue
 			}
 			if openNow > 0 {
@@ -638,6 +649,11 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 			rootCap := d.maxTurnsForRun(freshRoot)
 			if len(freshRoot.Turns) >= rootCap {
 				d.finalizeSwarmFallback(ctx, root.ProjectID, root.ID, "gateway turn cap reached")
+				continue
+			}
+			// Post-close human follow-up with all workers already terminal: close directly
+			// instead of waking the Gateway for a late duplicate team-quiesced synthesis.
+			if d.closeSettledSwarmFollowupIfNeeded(ctx, freshRoot, freshPeers) {
 				continue
 			}
 			// Single quiescence synthesis wake with full roster, task outcomes, board log & worker outputs.

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
-// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群只读问入口/黑板投递切换与多模态附件上传输入栏组件
+// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群只读问入口/收口补查/黑板投递切换（统一 getSwarmDeliverCopy 文案）与多模态附件上传输入栏组件
 // [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长，蜂群会话默认只读询问入口代理且切换会话自动回落，主输入框收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -72,6 +72,12 @@ const SWARM_SETTLED_GATEWAY_COPY = {
   toast: "已发送给蜂群入口代理（可直答或自动发起补查）",
 };
 
+export function getSwarmDeliverCopy(mode: SteerDeliver, isSettled: boolean) {
+  return mode === "gateway" && isSettled
+    ? SWARM_SETTLED_GATEWAY_COPY
+    : SWARM_DELIVER_COPY[mode];
+}
+
 export function ComposerBar({
   curRun,
   curProj,
@@ -139,10 +145,7 @@ export function ComposerBar({
         targetLeadRun.status === "failed" ||
         targetLeadRun.status === "cancelled"),
   );
-  const swarmCopy =
-    swarmDeliver === "gateway" && isSwarmSettled
-      ? SWARM_SETTLED_GATEWAY_COPY
-      : SWARM_DELIVER_COPY[swarmDeliver];
+  const swarmCopy = getSwarmDeliverCopy(swarmDeliver, isSwarmSettled);
   const isSwarmBlackboard = isSwarmSession && swarmDeliver === "blackboard";
   const BannerIcon = isSwarmSession ? (isSwarmBlackboard ? Megaphone : Eye) : Users;
   const bannerIconClass = isSwarmSession ? (isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--green)]") : "text-[var(--blue)]";
@@ -473,24 +476,27 @@ export function ComposerBar({
             <div className="flex shrink-0 items-center gap-1">
               {isSwarmSession && (
                 <div role="group" aria-label="蜂群发送目标" className="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[10.5px]">
-                  {SWARM_DELIVER_MODES.map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      data-testid={`composer-swarm-deliver-${mode}`}
-                      aria-pressed={swarmDeliver === mode}
-                      onClick={() => setSwarmDeliver(mode)}
-                      className={cn(
-                        "inline-flex cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
-                        swarmDeliver === mode
-                          ? SWARM_DELIVER_COPY[mode].activeClass
-                          : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
-                      )}
-                    >
-                      {mode === "blackboard" ? <Megaphone className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                      {SWARM_DELIVER_COPY[mode].label}
-                    </button>
-                  ))}
+                  {SWARM_DELIVER_MODES.map((mode) => {
+                    const copy = getSwarmDeliverCopy(mode, isSwarmSettled);
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        data-testid={`composer-swarm-deliver-${mode}`}
+                        aria-pressed={swarmDeliver === mode}
+                        onClick={() => setSwarmDeliver(mode)}
+                        className={cn(
+                          "inline-flex cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
+                          swarmDeliver === mode
+                            ? copy.activeClass
+                            : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
+                        )}
+                      >
+                        {mode === "blackboard" ? <Megaphone className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                        {copy.label}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
               {isChildView && !isIntervenePeer && (

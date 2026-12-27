@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 clsx、tailwind-merge 与 ../types 中的 Run / RunFamilyDetail / RunStatus 类型
-// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns、mergeRunScope 等纯函数
+// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、isSwarmGatewayRun、runSandboxLabel、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns、mergeRunScope 等纯函数
 // [POS]: web/src/lib 的无副作用通用工具库，供全部视图组件与拓扑布局引擎共享
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { clsx, type ClassValue } from "clsx";
@@ -9,6 +9,21 @@ import type { Run, RunFamilyDetail, RunStatus } from "../types";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
+}
+
+export function isSwarmGatewayRun(
+  run: Pick<Run, "mode" | "depth"> | null | undefined,
+): boolean {
+  return Boolean(run && run.mode === "swarm" && run.depth === 0);
+}
+
+export function runSandboxLabel(
+  run: Pick<Run, "mode" | "depth" | "sandbox_mode"> | null | undefined,
+  fallback = "worktree",
+): string {
+  if (!run) return fallback;
+  if (isSwarmGatewayRun(run)) return "readonly";
+  return run.sandbox_mode || fallback;
 }
 
 export function isTerminalStatus(status: RunStatus): boolean {

@@ -43,11 +43,22 @@ func cmdSteer(ctx context.Context, st *store.Store, args []string) {
 	if msg == "" {
 		fatal("steer message is required")
 	}
+	callerID := sandboxCallerID()
 	var (
 		r      store.Run
 		queued bool
 	)
-	if handled, out, q, derr := tryDaemonSteer(ctx, st, id, msg); handled {
+	if callerID != "" {
+		if err := validateSandboxSteer(ctx, st, id); err != nil {
+			fatal("%v", err)
+		}
+		out, err := st.SteerRunByActor(ctx, id, "peer:"+callerID, msg)
+		if err != nil {
+			fatal("%v", err)
+		}
+		r = out
+		daemon.NotifyDaemonSocket(st.HomeDir())
+	} else if handled, out, q, derr := tryDaemonSteer(ctx, st, id, msg); handled {
 		if derr != nil {
 			fatal("%v", derr)
 		}
@@ -252,11 +263,21 @@ func cmdRuns(ctx context.Context, st *store.Store, args []string) {
 		if len(rest) < 1 {
 			fatal("usage: ensemble runs cancel <run_id>")
 		}
-		if err := st.UpdateRunStatus(ctx, rest[0], store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
+		targetID := rest[0]
+		if err := validateSandboxRunsCancel(ctx, st, targetID); err != nil {
 			fatal("%v", err)
 		}
-		daemon.NotifyDaemonSocket(st.HomeDir())
-		fmt.Printf("Cancelled %s\n", rest[0])
+		if handled, derr := tryDaemonCancelRun(ctx, st, targetID); handled {
+			if derr != nil {
+				fatal("%v", derr)
+			}
+		} else {
+			if err := st.UpdateRunStatus(ctx, targetID, store.RunCancelled, "", "", "", "cancelled by human", 0, 0); err != nil {
+				fatal("%v", err)
+			}
+			daemon.NotifyDaemonSocket(st.HomeDir())
+		}
+		fmt.Printf("Cancelled %s\n", targetID)
 	default:
 		fatal("unknown runs subcommand: %s", sub)
 	}

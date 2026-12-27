@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store、标准库 bytes、encoding/json、flag、fmt、io、net/http、net/url、os、path/filepath、strconv、strings、syscall、time
-// [OUTPUT]: 提供 parseFlagsAnywhere 通用后置 flag 重排器，以及经本地 daemon HTTP API 执行 archive/steer 的优先通路
+// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 bytes、encoding/json、flag、fmt、io、net/http、net/url、os、path/filepath、strconv、strings、syscall、time
+// [OUTPUT]: 提供 parseFlagsAnywhere 通用后置 flag 重排器，以及经本地 daemon HTTP API 执行 archive/steer/close/cancel 的优先通路
 // [POS]: cmd/ensemble 的远程控制客户端层，使 CLI 变更复用 daemon 校验与 SSE 广播并在 daemon 未起时回退直写
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/exposir/agent-ensemble/internal/daemon"
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
@@ -145,4 +146,45 @@ func tryDaemonSteer(ctx context.Context, st *store.Store, id, message string) (b
 		return true, store.Run{}, false, fmt.Errorf("decode daemon steer response: %w", err)
 	}
 	return true, out, hdr.Get("X-Ensemble-Queued") == "1", nil
+}
+
+func tryDaemonCancelRun(ctx context.Context, st *store.Store, id string) (bool, error) {
+	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(id)+"/cancel", map[string]any{})
+	if err != nil {
+		return false, nil
+	}
+	if status != http.StatusOK {
+		return true, daemonHTTPError(status, raw)
+	}
+	return true, nil
+}
+
+func tryDaemonCloseTeam(ctx context.Context, st *store.Store, rootID string) (bool, int, error) {
+	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(rootID)+"/close", map[string]any{})
+	if err != nil {
+		return false, 0, nil
+	}
+	if status != http.StatusOK {
+		return true, 0, daemonHTTPError(status, raw)
+	}
+	var out struct {
+		Closed int `json:"closed"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	return true, out.Closed, nil
+}
+
+// closeTeamViaDaemonOrStore prefers the local daemon HTTP close route so in-flight child
+// subprocesses are killed by daemon.CloseTeam, falling back to direct SQLite close only when
+// the daemon is not running.
+func closeTeamViaDaemonOrStore(ctx context.Context, st *store.Store, rootID string) (int, error) {
+	if handled, n, err := tryDaemonCloseTeam(ctx, st, rootID); handled {
+		return n, err
+	}
+	n, err := st.CloseTeam(ctx, rootID, true)
+	if err != nil {
+		return 0, err
+	}
+	daemon.NotifyDaemonSocket(st.HomeDir())
+	return n, nil
 }

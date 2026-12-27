@@ -12,6 +12,8 @@ members:
   pidfile.go: 守护进程 daemon.pid 原子落盘与按 PID 认领的退出清理器
   rate_limit.go: 委托 pkg/peercore/ratelimit 的 AIMD 自适应并发流控器、突发派生错峰点火器与 429 指数退避冷却适配层
   rate_limit_test.go: 突发错峰点火、429 热会话退避续跑、容量自适应恢复与局部失败分片重聚单测套件
+  settle_guard.go: 终态工蜂/队友判定与团队/蜂群追问收口防重入守卫（手工 close 或旧收口路径后直接回到 done）
+  settle_guard_test.go: 终态工蜂追问直接收口、Pass 3 兜底、团队手工 close 追问、0 工蜂直答兼容与外部终态取消回归单测套件
   swarm_gateway.go: Swarm Gateway 轮次收口、中段失败隔离、宿主汇总兜底与静默合成提示词构造器
   swarm_gateway_test.go: Swarm Gateway 自动与显式编排、只读追问、失败隔离、收口兜底与轮次上限回归单测套件
   team.go: 常驻 Actor 空闲态转换、未读信箱热唤醒、共享任务解锁派发与全队静默合成器

@@ -34,17 +34,7 @@ func (d *Daemon) finishSwarmGatewayTurn(ctx context.Context, proj store.Project,
 	hasHumanMail := d.store.HasUnreadHumanOrScheduleMail(ctx, run.ID)
 	activeTeammates := d.hasActiveTeammates(ctx, run.ID)
 
-	workerCount := 0
-	allWorkersTerminal := true
-	for _, p := range peers {
-		if p.Depth == 0 {
-			continue
-		}
-		workerCount++
-		if !p.Status.IsTerminal() {
-			allWorkersTerminal = false
-		}
-	}
+	workerCount, _ := swarmWorkerStats(peers)
 	if workerCount == 0 {
 		if openCnt == 0 && inProgCnt == 0 && !hasHumanMail {
 			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, false, true)
@@ -61,8 +51,10 @@ func (d *Daemon) finishSwarmGatewayTurn(ctx context.Context, proj store.Project,
 			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, true)
 			return
 		}
-		if allWorkersTerminal && hasCompletedTurnByActor(latest, "team-quiesced") && !hasTeammateActivityAfterLeadTurn(peers, latest) {
-			// Post-done follow-up answer: finish root again; never reopen finished workers.
+		if isSwarmFollowupCloseCandidate(latest, peers) {
+			// Follow-up answered after all workers already reached terminal state (including
+			// manual close / host fallback paths that never ran team-quiesced): close directly
+			// instead of returning to idle and triggering a late duplicate synthesis turn.
 			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, true)
 			return
 		}
@@ -148,10 +140,16 @@ func (d *Daemon) finalizeSwarmFallback(ctx context.Context, projectID, rootID, n
 	return true, nil
 }
 
-func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText string, peerNames map[string]string, tasks []store.TeamTask) string {
+func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText string, peerNames map[string]string, tasks []store.TeamTask, peers []store.Run) string {
 	var b strings.Builder
 	b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
-	b.WriteString("Do NOT launch workers, message peers, or modify tasks/board. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+	workerCount, allTerminal := swarmWorkerStats(peers)
+	if workerCount > 0 && allTerminal {
+		b.WriteString("All workers are settled/terminal. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+		b.WriteString("Answer the human directly from verified state. If the human explicitly asks for a follow-up check or deeper investigation (补查), you may call `ensemble swarm-post [--task \"...\"] \"...\"` once to post high-priority follow-up work to the blackboard and wake warm workers.\n")
+	} else {
+		b.WriteString("Do NOT launch workers, message peers, or modify tasks/board. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+	}
 	if rosterText != "" {
 		b.WriteString("\n### Team Roster\n")
 		b.WriteString(rosterText)

@@ -278,7 +278,7 @@ func (d *Daemon) syncExternalCancels(ctx context.Context) {
 	d.mu.Unlock()
 
 	for id, fn := range entries {
-		if r, err := d.store.GetRun(ctx, id); err == nil && r.Status == store.RunCancelled {
+		if r, err := d.store.GetRun(ctx, id); err == nil && r.Status.IsTerminal() {
 			fn()
 		}
 	}

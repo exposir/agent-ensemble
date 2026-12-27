@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../lib/utils、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
-// [OUTPUT]: 导出 CenterWorkspace 主对话、内联附件渲染与多轮协作工作台容器组件（支持归档家族完整只读视图）
-// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线、附件缩略图与差异落地，主滚动区收口横向溢流
+// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor 系统自动唤醒判定、summarizeSystemWakePrompt 摘要、内联附件渲染与多轮协作工作台容器组件（系统唤醒上下文默认折叠，归档家族完整只读视图）
+// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线（人类轮次默认展开、系统唤醒紧凑折叠可展开）、附件缩略图与差异落地，主滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -11,6 +11,7 @@ import { extractAttachmentsFromPrompt } from "../lib/attachments";
 import {
   collectTeamRuns,
   isManagedWorktree,
+  isSwarmGatewayRun,
   isTerminalStatus,
   mergeRunScope,
   resolveRootRun,
@@ -34,6 +35,47 @@ import {
 } from "./WorkspaceSubcards";
 import { WorktreeDiffCard } from "./WorktreeDiffCard";
 
+const SYSTEM_WAKE_ACTORS = new Set([
+  "team-quiesced",
+  "mailbox",
+  "task-board",
+  "followup-wave",
+]);
+
+export function isSystemWakeActor(
+  createdBy: string | undefined,
+  isFirst: boolean,
+): boolean {
+  const actor = (createdBy || "").trim().toLowerCase();
+  const isSystem =
+    SYSTEM_WAKE_ACTORS.has(actor) ||
+    actor.startsWith("peer:") ||
+    actor.startsWith("schedule:");
+  if (!isSystem) return false;
+  if (!isFirst) return true;
+  return actor.startsWith("schedule:");
+}
+
+function formatPromptSize(raw: string): string {
+  const bytes = new Blob([raw]).size;
+  return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+}
+
+export function summarizeSystemWakePrompt(
+  createdBy: string | undefined,
+  raw: string,
+): string {
+  const actor = (createdBy || "").trim().toLowerCase();
+  let kind = "唤醒上下文";
+  if (actor === "team-quiesced") kind = "收敛汇总上下文";
+  else if (actor === "mailbox") kind = "信箱唤醒上下文";
+  else if (actor === "task-board") kind = "任务解锁唤醒上下文";
+  else if (actor === "followup-wave") kind = "二次补查唤醒上下文";
+  else if (actor.startsWith("peer:")) kind = "同伴质询上下文";
+  else if (actor.startsWith("schedule:")) kind = "定时巡航上下文";
+  return `系统自动注入${kind} · ${formatPromptSize(raw)}`;
+}
+
 export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
   const selectedRunId = useEnsembleStore((s) => s.selectedRunId);
@@ -46,6 +88,9 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
 
   const [draftSeed, setDraftSeed] = useState("");
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const [expandedSystemPrompts, setExpandedSystemPrompts] = useState<
+    Record<string, boolean>
+  >({});
 
   const [mailTarget, setMailTarget] = useState<Run | null>(null);
   const [mailBody, setMailBody] = useState("");
@@ -310,16 +355,25 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     }
   };
 
+  const toggleSystemPrompt = useCallback((key: string) => {
+    setExpandedSystemPrompts((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
   const renderTurnLabel = (
     createdBy: string | undefined,
     seq: number,
     isFirst: boolean,
   ) => {
-    if (isFirst) return `Turn #${seq || 1}`;
-    if (createdBy === "mailbox") return `邮箱唤醒 #${seq}`;
-    if (createdBy === "task-board") return `任务解锁唤醒 #${seq}`;
-    if (createdBy === "team-quiesced") return `全队收敛汇总 #${seq}`;
-    return `Steer #${seq}`;
+    const n = seq || 1;
+    const actor = (createdBy || "").trim().toLowerCase();
+    if (actor === "mailbox") return `邮箱唤醒 #${n}`;
+    if (actor === "task-board") return `任务解锁唤醒 #${n}`;
+    if (actor === "team-quiesced") return `全队收敛汇总 #${n}`;
+    if (actor === "followup-wave") return `二次补查唤醒 #${n}`;
+    if (actor.startsWith("peer:")) return `同伴质询 #${n}`;
+    if (actor.startsWith("schedule:")) return `定时巡航 #${n}`;
+    if (isFirst) return `Turn #${n}`;
+    return `Steer #${n}`;
   };
 
   return (
@@ -372,31 +426,40 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
               {turns.map((t, idx) => {
                 const isFirst = idx === 0;
                 const isLast = idx === turns.length - 1;
+                const seq = t.seq || idx + 1;
+                const actor = (t.created_by || "").trim().toLowerCase();
+                const systemWake = isSystemWakeActor(t.created_by, isFirst);
+                const promptKey = `${curRun.id}:${seq}`;
+                const promptExpanded =
+                  !systemWake || Boolean(expandedSystemPrompts[promptKey]);
+                const badgeTone =
+                  isFirst && !systemWake
+                    ? "neutral"
+                    : actor === "mailbox" || actor.startsWith("peer:")
+                      ? "purple"
+                      : actor === "team-quiesced" || actor === "followup-wave"
+                        ? "green"
+                        : actor === "task-board"
+                          ? "blue"
+                          : actor.startsWith("schedule:")
+                            ? "amber"
+                            : "blue";
                 const turnToks =
                   (t.input_tokens || 0) + (t.output_tokens || 0);
                 const parsedPrompt = extractAttachmentsFromPrompt(t.prompt || "");
+                const sandboxBadge = isSwarmGatewayRun(curRun)
+                  ? "readonly"
+                  : curRun.sandbox_mode || "worktree";
 
                 return (
                   <React.Fragment key={t.seq || idx}>
                     <div className="ml-auto w-full max-w-[86%] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-4 py-3">
-                      <div className="mb-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[var(--subtle-foreground)]">
-                        <Badge
-                          tone={
-                            isFirst
-                              ? "neutral"
-                              : t.created_by === "mailbox"
-                                ? "purple"
-                                : t.created_by === "team-quiesced"
-                                  ? "green"
-                                  : "blue"
-                          }
-                          mono
-                        >
-                          {renderTurnLabel(
-                            t.created_by,
-                            t.seq || idx + 1,
-                            isFirst,
-                          )}
+                      <div
+                        data-testid={`turn-meta-${seq}`}
+                        className="mb-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[var(--subtle-foreground)]"
+                      >
+                        <Badge tone={badgeTone} mono>
+                          {renderTurnLabel(t.created_by, seq, isFirst)}
                         </Badge>
                         <span>{t.created_by || curRun.created_by}</span>
                         <span>·</span>
@@ -407,14 +470,41 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                           {curRun.model || "group/deepseek1214"}
                         </span>
                         <span>·</span>
-                        <span>{curRun.sandbox_mode || "worktree"}</span>
+                        <span>{sandboxBadge}</span>
                       </div>
-                      {parsedPrompt.cleanText && (
-                        <div className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[var(--foreground)]">
-                          {parsedPrompt.cleanText}
-                        </div>
+                      {systemWake && (
+                        <button
+                          type="button"
+                          data-testid={`system-prompt-toggle-${seq}`}
+                          aria-expanded={promptExpanded}
+                          onClick={() => toggleSystemPrompt(promptKey)}
+                          className="flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-left transition-colors hover:border-[var(--border-strong)]"
+                        >
+                          <Badge tone={badgeTone} mono>
+                            {t.created_by || "system"}
+                          </Badge>
+                          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--muted-foreground)]">
+                            {summarizeSystemWakePrompt(
+                              t.created_by,
+                              t.prompt || "",
+                            )}
+                          </span>
+                          <span className="shrink-0 text-[11px] font-medium text-[var(--blue)]">
+                            {promptExpanded ? "收起" : "展开上下文"}
+                          </span>
+                        </button>
                       )}
-                      {parsedPrompt.attachments.length > 0 && (
+                      {(!systemWake || promptExpanded) &&
+                        parsedPrompt.cleanText && (
+                          <div
+                            data-testid={`turn-prompt-${seq}`}
+                            className={`${systemWake ? "mt-2 " : ""}whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-[var(--foreground)]`}
+                          >
+                            {parsedPrompt.cleanText}
+                          </div>
+                        )}
+                      {(!systemWake || promptExpanded) &&
+                        parsedPrompt.attachments.length > 0 && (
                         <div
                           data-testid="turn-attachments"
                           className="mt-2 flex flex-wrap items-start gap-2"

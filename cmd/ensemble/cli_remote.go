@@ -203,6 +203,7 @@ func buildArchivedPSTeams(ctx context.Context, st *store.Store, projFilter strin
 }
 
 func cmdArchive(ctx context.Context, st *store.Store, args []string) {
+	requireHumanOperator("archive", st.HomeDir())
 	fs := flag.NewFlagSet("archive", flag.ExitOnError)
 	unarchive := fs.Bool("unarchive", false, "restore an archived session back to the active list")
 	pos := parseFlagsAnywhere(fs, args)

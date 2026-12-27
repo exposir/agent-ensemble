@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils 与 ../ui/primitives
-// [OUTPUT]: 导出 TopologyNodeCard 组件及 extractLiveHeadline / cleanSnippet 文本提取工具
-// [POS]: web/src/components/topology 的多态画布卡片渲染器（支持 Lead、Peer、Task DAG、静默收敛门与泳道轮次块）
+// [OUTPUT]: 导出 TopologyNodeCard 组件及 extractLiveHeadline / cleanSnippet 文本提取工具（含 Swarm Gateway 只读角色徽标与评估派发标签）
+// [POS]: web/src/components/topology 的多态画布卡片渲染器（支持 Swarm Gateway / Team Lead、Peer、Task DAG、静默收敛门与泳道轮次块）
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
   MouseEvent as ReactMouseEvent,
@@ -22,6 +22,7 @@ import {
   fmtDur,
   fmtTok,
   isActivelyRunningStatus,
+  isSwarmGatewayRun,
   isTerminalStatus,
   liveElapsedMs,
   relTime,
@@ -396,7 +397,12 @@ export function TopologyNodeCard({
           <Badge tone={tone} mono>
             {statusLabel(run.status)}
           </Badge>
-          {isLead && peerCount > 0 ? (
+          {isLead && (
+            <Badge tone={isSwarmGatewayRun(run) ? "green" : "neutral"} mono>
+              {isSwarmGatewayRun(run) ? "SWARM GATEWAY" : "TEAM LEAD"}
+            </Badge>
+          )}
+          {isLead && peerCount > 0 && (
             <Badge
               tone={node.rollup.runningAgents > 0 ? "green" : "neutral"}
               mono
@@ -404,11 +410,17 @@ export function TopologyNodeCard({
               <GitBranch className="h-2.5 w-2.5" />
               {donePeers}/{peerCount}
             </Badge>
-          ) : !isLead ? (
+          )}
+          {isLead && isSwarmGatewayRun(run) && (
+            <span className="font-mono text-[9.5px] text-[var(--subtle-foreground)]">
+              readonly
+            </span>
+          )}
+          {!isLead && (
             <span className="font-mono text-[9.5px] text-[var(--subtle-foreground)]">
               {run.sandbox_mode === "readonly" ? "只读" : `d${node.depth}`}
             </span>
-          ) : null}
+          )}
         </div>
         <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-[var(--subtle-foreground)]">
           <Bot className="h-3 w-3" />
