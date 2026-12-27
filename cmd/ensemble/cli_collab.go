@@ -74,6 +74,9 @@ func cmdPost(ctx context.Context, st *store.Store, args []string) {
 		fatal("%v", err)
 	}
 	fmt.Printf("#%d\n", p.Seq)
+	if *rootID != "" {
+		notifyUnreadPeerMail(ctx, st, *rootID)
+	}
 }
 
 func cmdBoard(ctx context.Context, st *store.Store, args []string) {

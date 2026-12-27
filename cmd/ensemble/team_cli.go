@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 flag、encoding/json、os
-// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、cmdSwarm 含 --turn、resolveActiveRootID）
+// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 flag、encoding/json、io、os
+// [OUTPUT]: 提供团队协作 CLI 子命令（cmdTeamCommand 含 close/retry-failed、cmdPeers、cmdTask、cmdMsg、cmdSwarm 含 --turn、resolveActiveRootID、轮内未读信箱与活跃任务随路提示）
 // [POS]: cmd/ensemble 的平级多智能体运行时杠杆，供沙盒内 Agent 与人类执行任务池自认领、点对点发信、失败分片补跑与团队收口
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -28,6 +29,81 @@ func resolveActiveRootID(ctx context.Context, st *store.Store, explicit string) 
 		return st.ResolveRootRunID(ctx, s)
 	}
 	return ""
+}
+
+// notifyUnreadPeerMailTo surfaces unread peer mailbox messages onto w (typically stderr)
+// when a live worker calls coordination levers mid-turn, without mutating stdout or popping
+// unread state (so Pass 1 idle hot-wake still fires if the worker exits without reading).
+func notifyUnreadPeerMailTo(ctx context.Context, st *store.Store, rootID string, w io.Writer) {
+	runID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	if runID == "" || rootID == "" || w == nil {
+		return
+	}
+	msgs, err := st.PeekUndeliveredMail(ctx, rootID, runID)
+	if err != nil || len(msgs) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "[ensemble mailbox] %d unread peer message(s) — run `ensemble msg inbox` to acknowledge:\n", len(msgs))
+	limit := len(msgs)
+	if limit > 5 {
+		limit = 5
+	}
+	for _, m := range msgs[:limit] {
+		scope := "direct"
+		if m.ToRun == "*" {
+			scope = "broadcast"
+		}
+		fmt.Fprintf(w, "  #%d [%s %s] from=%s: %s\n", m.Seq, m.Kind, scope, m.FromRun, trimLine(m.Body, 140))
+	}
+	if len(msgs) > limit {
+		fmt.Fprintf(w, "  ... (+%d more)\n", len(msgs)-limit)
+	}
+}
+
+func notifyUnreadPeerMail(ctx context.Context, st *store.Store, rootID string) {
+	notifyUnreadPeerMailTo(ctx, st, rootID, os.Stderr)
+}
+
+// notifyExistingBoardTasksTo alerts a live worker adding a new task when peers already
+// hold active open/in_progress tasks on the shared board, reducing cold-start duplicate overlap.
+func notifyExistingBoardTasksTo(ctx context.Context, st *store.Store, rootID, excludeTaskID string, w io.Writer) {
+	runID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	if runID == "" || rootID == "" || w == nil {
+		return
+	}
+	tasks, err := st.ListTeamTasks(ctx, rootID)
+	if err != nil || len(tasks) == 0 {
+		return
+	}
+	var active []store.TeamTask
+	for _, t := range tasks {
+		if t.ID == excludeTaskID || (t.Status != store.TaskOpen && t.Status != store.TaskInProgress) {
+			continue
+		}
+		active = append(active, t)
+	}
+	if len(active) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "[ensemble board] %d other active task(s) already on board:\n", len(active))
+	limit := len(active)
+	if limit > 5 {
+		limit = 5
+	}
+	for _, t := range active[:limit] {
+		owner := t.OwnerRunID
+		if owner == "" {
+			owner = "-"
+		}
+		fmt.Fprintf(w, "  %s [%s] owner=%s: %s\n", t.ID, t.Status, owner, trimLine(t.Title, 96))
+	}
+	if len(active) > limit {
+		fmt.Fprintf(w, "  ... (+%d more)\n", len(active)-limit)
+	}
+}
+
+func notifyExistingBoardTasks(ctx context.Context, st *store.Store, rootID, excludeTaskID string) {
+	notifyExistingBoardTasksTo(ctx, st, rootID, excludeTaskID, os.Stderr)
 }
 
 func cmdPeers(ctx context.Context, st *store.Store, args []string) {
@@ -76,6 +152,7 @@ func cmdPeers(ctx context.Context, st *store.Store, args []string) {
 		fmt.Printf("%-22s %-13s role=%-4s status=%-10s turns=%-2d branch=%s%s\n",
 			name, p.ID, role, p.Status, len(p.Turns), p.BranchName, curTask)
 	}
+	notifyUnreadPeerMail(ctx, st, rootID)
 }
 
 func cmdTask(ctx context.Context, st *store.Store, args []string) {
@@ -141,6 +218,8 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 			fmt.Println(t.ID)
 		} else {
 			fmt.Printf("%s\t[%s]\t%s\n", t.ID, t.Status, t.Title)
+			notifyExistingBoardTasks(ctx, st, rootID, t.ID)
+			notifyUnreadPeerMail(ctx, st, rootID)
 		}
 
 	case "list", "ls":
@@ -161,6 +240,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		}
 		if len(tasks) == 0 {
 			fmt.Println("No tasks on shared board.")
+			notifyUnreadPeerMail(ctx, st, rootID)
 			return
 		}
 		for _, t := range tasks {
@@ -181,6 +261,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 				fmt.Printf("   result: %s\n", trimLine(t.Result, 180))
 			}
 		}
+		notifyUnreadPeerMail(ctx, st, rootID)
 
 	case "claim":
 		fs := flag.NewFlagSet("task claim", flag.ExitOnError)
@@ -211,12 +292,14 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 		}
 		if claimed == nil {
 			fmt.Println("No unblocked open tasks available.")
+			notifyUnreadPeerMail(ctx, st, rootID)
 			return
 		}
 		fmt.Printf("Claimed %s: %s\n", claimed.ID, claimed.Title)
 		if claimed.Body != "" && claimed.Body != claimed.Title {
 			fmt.Println(claimed.Body)
 		}
+		notifyUnreadPeerMail(ctx, st, rootID)
 
 	case "done", "fail":
 		if len(rest) < 1 {
@@ -249,6 +332,7 @@ func cmdTask(ctx context.Context, st *store.Store, args []string) {
 				fmt.Printf("Unblocked open tasks: %s\n", strings.Join(ids, ", "))
 			}
 		}
+		notifyUnreadPeerMail(ctx, st, t.RootRunID)
 
 	default:
 		fatal("unknown task subcommand: %s (expected add|list|claim|done|fail)", sub)
@@ -316,6 +400,7 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 			targetName = fmt.Sprintf("%s(%s)", target.Label, target.ID)
 		}
 		fmt.Printf("Sent #%d to %s (auto-delivered when peer is idle)\n", p.Seq, targetName)
+		notifyUnreadPeerMail(ctx, st, rootID)
 
 	case "broadcast":
 		fs := flag.NewFlagSet("msg broadcast", flag.ExitOnError)
@@ -359,6 +444,7 @@ func cmdMsg(ctx context.Context, st *store.Store, args []string) {
 			daemon.NotifyDaemonSocket(st.HomeDir())
 		}
 		fmt.Printf("Broadcast #%d to team %s\n", p.Seq, rootID)
+		notifyUnreadPeerMail(ctx, st, rootID)
 
 	case "inbox":
 		fs := flag.NewFlagSet("msg inbox", flag.ExitOnError)

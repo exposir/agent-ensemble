@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -253,5 +254,85 @@ func TestRemoteCLIArchiveAndPSArchivedPool(t *testing.T) {
 	archived, _ = buildArchivedPSTeams(ctx, st, "archive-ps", 10)
 	if len(archived) != 1 || archived[0].Root.ID != otherDone.ID {
 		t.Fatalf("CLI archive must populate archived pool, got %+v", archived)
+	}
+}
+
+func TestMidTurnPiggybackUnreadMailAndExistingBoardTasks(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "piggyback", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, peers, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID: proj.ID, Goal: "test mid-turn piggyback", Workers: 2, SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1, p2 := peers[0], peers[1]
+
+	// Peer-1 creates a task and sends a critique to peer-2 while peer-2 is still running turn 1.
+	t1, err := st.CreateTeamTask(ctx, store.TeamTask{
+		RootRunID: root.ID, ProjectID: proj.ID, Title: "Implement bus.go core", CreatedBy: p1.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PostMessage(ctx, store.Post{
+		ProjectID: proj.ID, RootRunID: root.ID, Channel: "team:" + root.ID,
+		FromRun: p1.ID, ToRun: p2.ID, Kind: "critique",
+		Body: "Use drop-oldest instead of drop-newest for slow subscribers",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t2, err := st.CreateTeamTask(ctx, store.TeamTask{
+		RootRunID: root.ID, ProjectID: proj.ID, Title: "Duplicate bus.go task", CreatedBy: p2.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Human operator (no ENSEMBLE_RUN_ID) gets zero noisy banners.
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	var buf bytes.Buffer
+	notifyUnreadPeerMailTo(ctx, st, root.ID, &buf)
+	notifyExistingBoardTasksTo(ctx, st, root.ID, t2.ID, &buf)
+	if buf.Len() != 0 {
+		t.Fatalf("human invocation must not emit worker piggyback notices, got:\n%s", buf.String())
+	}
+
+	// 2. Live worker peer-2 sees both peer-1's unread critique and existing active task t1 (excluding its own t2).
+	t.Setenv("ENSEMBLE_RUN_ID", p2.ID)
+	notifyUnreadPeerMailTo(ctx, st, root.ID, &buf)
+	notifyExistingBoardTasksTo(ctx, st, root.ID, t2.ID, &buf)
+	out := buf.String()
+	for _, want := range []string{"[ensemble mailbox] 1 unread peer message(s)", "drop-oldest", "[ensemble board] 1 other active task(s)", t1.ID, "Implement bus.go core"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected piggyback output to contain %q, got:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, t2.ID) {
+		t.Fatalf("existing board task hint must exclude just-created task %s:\n%s", t2.ID, out)
+	}
+
+	// 3. Piggyback notification is peek-only: unread mail stays pending until `msg inbox` pops it.
+	stillUnread, err := st.PeekUndeliveredMail(ctx, root.ID, p2.ID)
+	if err != nil || len(stillUnread) != 1 {
+		t.Fatalf("piggyback must not consume unread mail, got %d err=%v", len(stillUnread), err)
+	}
+	popped, err := st.PopUndeliveredMail(ctx, root.ID, p2.ID)
+	if err != nil || len(popped) != 1 {
+		t.Fatalf("PopUndeliveredMail failed: got %d err=%v", len(popped), err)
+	}
+	buf.Reset()
+	notifyUnreadPeerMailTo(ctx, st, root.ID, &buf)
+	if buf.Len() != 0 {
+		t.Fatalf("after ack/pop, piggyback must be silent, got:\n%s", buf.String())
 	}
 }

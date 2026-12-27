@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -204,5 +205,211 @@ func TestDaemonRealTeamRateLimitRetryAndUrgentLeadInterrupt(t *testing.T) {
 	}
 	if d.maxTeamTurns() < 30 {
 		t.Fatalf("expected default autonomous team turn headroom >= 30, got %d", d.maxTeamTurns())
+	}
+}
+
+type swarmAutonomyRunner struct {
+	st            *store.Store
+	projID        string
+	rootID        string
+	depth2ID      string
+	depth3ID      string
+	peer1Turns    atomic.Int32
+	peer2Turns    atomic.Int32
+	depth2Ran     atomic.Int32
+	depth3Ran     atomic.Int32
+	sideQuestPost atomic.Int32
+}
+
+func (r *swarmAutonomyRunner) Name() string { return "swarm-autonomy-mock" }
+
+func (r *swarmAutonomyRunner) Run(ctx context.Context, req runner.Request) (runner.Response, error) {
+	switch req.Run.Label {
+	case "peer-1":
+		turn := r.peer1Turns.Add(1)
+		if turn == 1 {
+			// Turn 1: Go off on a completely unscripted creative side-quest first, post it on the blackboard,
+			// and dynamically spawn a depth-2 helper to collaborate on it.
+			_, _ = r.st.PostMessage(ctx, store.Post{
+				ProjectID: r.projID,
+				RootRunID: r.rootID,
+				Channel:   "swarm-lab",
+				FromRun:   req.Run.ID,
+				ToRun:     "*",
+				Kind:      "note",
+				Tag:       "side-quest",
+				Body:      "Detour: composing a sonnet & tiny toy language model before circling back to code",
+			})
+			r.sideQuestPost.Add(1)
+			child, err := r.st.CreateRun(ctx, store.Run{
+				ProjectID:   r.projID,
+				ParentRunID: req.Run.ID,
+				Depth:       req.Run.Depth + 1,
+				Mode:        store.RunModeSwarm,
+				Label:       "side-poet",
+				Goal:        "Explore creative side-quest and spawn verifier",
+				SandboxMode: store.SandboxNone,
+				CreatedBy:   req.Run.ID,
+			})
+			if err != nil {
+				return runner.Response{}, err
+			}
+			r.depth2ID = child.ID
+			return runner.Response{Output: "peer-1 explored side-quest and spawned depth-2 helper"}, nil
+		}
+		// Turn 2 (woken by peer-2 / task-board): return to main engineering objective and complete task.
+		if t, err := r.st.ClaimTeamTask(ctx, r.rootID, req.Run.ID, ""); err == nil && t != nil {
+			_, _ = r.st.CompleteTeamTask(ctx, t.ID, store.TaskDone, "main code objective finished after detour")
+		}
+		return runner.Response{Output: "peer-1 returned from detour and finished main task"}, nil
+
+	case "peer-2":
+		turn := r.peer2Turns.Add(1)
+		if turn == 1 {
+			// Turn 1: Seed the actual engineering task on the shared board and ping peer-1.
+			_, _ = r.st.CreateTeamTask(ctx, store.TeamTask{
+				RootRunID: r.rootID,
+				ProjectID: r.projID,
+				Title:     "Complete main ring-buffer code & tests",
+				CreatedBy: req.Run.ID,
+			})
+			_, _ = r.st.PostMessage(ctx, store.Post{
+				ProjectID: r.projID,
+				RootRunID: r.rootID,
+				Channel:   "swarm-lab",
+				FromRun:   req.Run.ID,
+				ToRun:     "*",
+				Kind:      "message",
+				Body:      "Whenever you finish your side-quest, main engineering task is open on the board.",
+			})
+			return runner.Response{Output: "peer-2 posted engineering task"}, nil
+		}
+		return runner.Response{Output: "peer-2 settled"}, nil
+
+	case "side-poet":
+		if r.depth2Ran.Add(1) == 1 {
+			// Depth-2 helper dynamically spawns a Depth-3 helper (allowed under default MaxDepth=3!).
+			child3, err := r.st.CreateRun(ctx, store.Run{
+				ProjectID:   r.projID,
+				ParentRunID: req.Run.ID,
+				Depth:       req.Run.Depth + 1,
+				Mode:        store.RunModeSwarm,
+				Label:       "depth3-verifier",
+				Goal:        "Verify side-quest artifact and main code",
+				SandboxMode: store.SandboxNone,
+				CreatedBy:   req.Run.ID,
+			})
+			if err != nil {
+				return runner.Response{}, err
+			}
+			r.depth3ID = child3.ID
+			_, _ = r.st.PostMessage(ctx, store.Post{
+				ProjectID: r.projID,
+				RootRunID: r.rootID,
+				Channel:   "swarm-lab",
+				FromRun:   req.Run.ID,
+				ToRun:     "*",
+				Kind:      "ack",
+				Body:      "side-poet wrote creative artifact and handed off to depth3-verifier",
+			})
+		}
+		return runner.Response{Output: "side-poet done"}, nil
+
+	case "depth3-verifier":
+		r.depth3Ran.Add(1)
+		return runner.Response{Output: "depth3-verifier confirmed all artifacts"}, nil
+	}
+	return runner.Response{Output: "ok"}, nil
+}
+
+func TestLeaderlessSwarmFreeDetourDynamicDepth3AndBlackboardAudit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Default project (unlimited budget=0, default max_depth=3).
+	proj, err := st.UpsertProject(ctx, store.Project{
+		Name:        "swarm-lab",
+		Path:        t.TempDir(),
+		SandboxMode: store.SandboxNone,
+		MaxParallel: 6,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proj.MaxDepth != 3 || proj.MaxBudgetUSD != 0 {
+		t.Fatalf("unexpected default autonomy bounds: depth=%d budget=%.2f", proj.MaxDepth, proj.MaxBudgetUSD)
+	}
+
+	root, err := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		Depth:       0,
+		Mode:        store.RunModeSwarm,
+		Label:       "swarm-root",
+		Goal:        "Open-ended high-agency exploration + code delivery",
+		Status:      store.RunIdle,
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSwarm, Label: "peer-1", Goal: "explore & build", SandboxMode: store.SandboxNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSwarm, Label: "peer-2", Goal: "explore & build", SandboxMode: store.SandboxNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &swarmAutonomyRunner{st: st, projID: proj.ID, rootID: root.ID}
+	d := New(st, r, Config{
+		PollInterval:  20 * time.Millisecond,
+		MaxGlobal:     6,
+		LaunchSpacing: -1,
+	}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(ctx) }()
+	d.Notify()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ := st.GetRun(ctx, root.ID)
+		if got.Status == store.RunDone || got.Status == store.RunFailed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	finalRoot, _ := st.GetRun(ctx, root.ID)
+	if finalRoot.Status != store.RunDone {
+		t.Fatalf("expected swarm root RunDone, got %s (err=%s)", finalRoot.Status, finalRoot.LastError)
+	}
+	if r.depth2Ran.Load() < 1 || r.depth3Ran.Load() < 1 {
+		t.Fatalf("expected dynamic depth-2 and depth-3 helpers to execute, got d2=%d d3=%d", r.depth2Ran.Load(), r.depth3Ran.Load())
+	}
+	if r.peer1Turns.Load() < 2 {
+		t.Fatalf("expected peer-1 woken for multi-wave return from detour, turns=%d", r.peer1Turns.Load())
+	}
+	posts, err := st.ListTeamPosts(ctx, root.ID)
+	if err != nil || len(posts) < 3 {
+		t.Fatalf("expected full blackboard trail (>=3 posts including side-quest), got %d err=%v", len(posts), err)
+	}
+	foundDetour := false
+	for _, p := range posts {
+		if strings.Contains(p.Body, "sonnet") {
+			foundDetour = true
+		}
+	}
+	if !foundDetour {
+		t.Fatalf("blackboard missing recorded side-quest post: %+v", posts)
+	}
+	tasks, _ := st.ListTeamTasks(ctx, root.ID)
+	if len(tasks) != 1 || tasks[0].Status != store.TaskDone {
+		t.Fatalf("expected main engineering task done after detour, got %+v", tasks)
 	}
 }
