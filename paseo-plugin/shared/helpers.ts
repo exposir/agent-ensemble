@@ -1,4 +1,4 @@
-import type { OverviewData, Project, Run, RunTurn, TeamTask } from "./contracts";
+import type { OverviewData, Post, Project, Run, RunTurn, TeamTask } from "./contracts";
 
 export function isActiveStatus(status: string): boolean {
   return (
@@ -12,6 +12,70 @@ export function isActiveStatus(status: string): boolean {
 
 export function isTerminalStatus(status: string): boolean {
   return status === "done" || status === "failed" || status === "cancelled";
+}
+
+/**
+ * Resolves the effective display status of a run family.
+ * In Swarm mode, the gateway root stays `idle` while workers execute a blackboard wave;
+ * surfacing `running` whenever any family member is active prevents the UI from looking idle.
+ */
+export function resolveFamilyStatus(
+  root: Run | null | undefined,
+  allRuns: Run[],
+): { effectiveStatus: string; activeMembers: Run[]; familyActive: boolean } {
+  const activeMembers = allRuns.filter((r) => isActiveStatus(r.status));
+  const familyActive = activeMembers.length > 0;
+  if (!root) {
+    return { effectiveStatus: familyActive ? "running" : "idle", activeMembers, familyActive };
+  }
+  if (isActiveStatus(root.status)) {
+    return { effectiveStatus: root.status, activeMembers, familyActive: true };
+  }
+  if (familyActive) {
+    return { effectiveStatus: "running", activeMembers, familyActive: true };
+  }
+  return { effectiveStatus: root.status, activeMembers, familyActive: false };
+}
+
+/**
+ * Orders tasks so active wave work (`in_progress`, `open`/`pending`, `failed`)
+ * always floats above historical `done` tasks, preserving higher priority first.
+ */
+export function sortTasksForProgress(tasks: TeamTask[]): TeamTask[] {
+  const rank = (status: string): number => {
+    switch (status) {
+      case "in_progress":
+        return 0;
+      case "open":
+      case "pending":
+      case "claimed":
+        return 1;
+      case "failed":
+        return 2;
+      default:
+        return 3;
+    }
+  };
+  return [...tasks].sort((a, b) => {
+    const ra = rank(a.status);
+    const rb = rank(b.status);
+    if (ra !== rb) return ra - rb;
+    const pa = a.priority ?? 50;
+    const pb = b.priority ?? 50;
+    if (pa !== pb) return pb - pa;
+    return (b.updated_at || "").localeCompare(a.updated_at || "");
+  });
+}
+
+/** Returns the newest N non-empty blackboard posts (newest first) for live progress previews. */
+export function extractLatestWavePosts(posts: Post[], limit = 3): Post[] {
+  if (limit <= 0 || posts.length === 0) return [];
+  const out: Post[] = [];
+  for (let i = posts.length - 1; i >= 0 && out.length < limit; i--) {
+    const p = posts[i];
+    if ((p.body || "").trim()) out.push(p);
+  }
+  return out;
 }
 
 export function normalizePath(p: string | undefined | null): string {

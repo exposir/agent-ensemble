@@ -11,6 +11,7 @@ import {
   formatUsd,
   groupRunFamilies,
   isActiveStatus,
+  resolveFamilyStatus,
   runDisplayAgent,
   runDisplayModel,
   sortProjectsByActivity,
@@ -749,17 +750,25 @@ function RunList({
           </Text>
         </View>
       ) : (
-        groups.map((group) => (
-          <FamilyCard
-            key={group.root.id}
-            theme={theme}
-            compact={compact}
-            group={group}
-            selected={group.root.id === selectedRunId}
-            headline={group.activeCount > 0 ? liveHeadlines[group.root.id] ?? "" : ""}
-            onPress={() => onSelectRun(group.root.id)}
-          />
-        ))
+        groups.map((group) => {
+          const familyHeadline =
+            group.activeCount > 0
+              ? liveHeadlines[group.root.id] ||
+                group.children.map((c) => liveHeadlines[c.id]).find((h) => Boolean(h)) ||
+                ""
+              : "";
+          return (
+            <FamilyCard
+              key={group.root.id}
+              theme={theme}
+              compact={compact}
+              group={group}
+              selected={group.root.id === selectedRunId}
+              headline={familyHeadline}
+              onPress={() => onSelectRun(group.root.id)}
+            />
+          );
+        })
       )}
     </ScrollView>
   );
@@ -776,6 +785,7 @@ interface FamilyCardProps {
 
 function FamilyCard({ theme, compact, group, selected, headline, onPress }: FamilyCardProps) {
   const root = group.root;
+  const { effectiveStatus, familyActive } = resolveFamilyStatus(root, [root, ...group.children]);
   const conclusion = stripMarkdownToPlain(extractRunConclusion(root));
   const relTime = formatRelativeTime(root.updated_at || root.created_at);
   return (
@@ -788,7 +798,7 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         padding: 10,
         borderRadius: 10,
         borderWidth: 1,
-        borderColor: selected ? theme.colors.accent : theme.colors.border,
+        borderColor: selected ? theme.colors.accent : familyActive ? theme.colors.accent : theme.colors.border,
         backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
         gap: 6,
       }}
@@ -808,11 +818,15 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         {relTime ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>{relTime}</Text>
         ) : null}
-        <StatusBadge theme={theme} status={root.status} />
+        <StatusBadge theme={theme} status={effectiveStatus} />
       </View>
       {headline ? (
         <Text numberOfLines={2} style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), lineHeight: 17 }}>
           {headline}
+        </Text>
+      ) : familyActive && !isActiveStatus(root.status) ? (
+        <Text numberOfLines={2} style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), lineHeight: 17 }}>
+          {`${group.activeCount} 名工蜂正在并行执行黑板波次，点击查看实时进展…`}
         </Text>
       ) : conclusion ? (
         <Text
@@ -830,7 +844,9 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         <MetaChip theme={theme} icon="Hexagon" label={modeLabel(root.mode)} />
         <MetaChip theme={theme} icon="Bot" label={`${runDisplayAgent(root)} / ${runDisplayModel(root)}`} />
         {group.children.length > 0 ? <MetaChip theme={theme} label={`${group.children.length} 成员`} /> : null}
-        {group.activeCount > 0 ? <MetaChip theme={theme} label={`${group.activeCount} 运行中`} /> : null}
+        {group.activeCount > 0 ? (
+          <MetaChip theme={theme} label={`${group.activeCount} 运行中`} color={theme.colors.accent} />
+        ) : null}
         <MetaChip theme={theme} label={formatUsd(group.totalCostUsd)} />
         <MetaChip theme={theme} label={`${formatTokensCompact(group.totalTokens)} tok`} />
       </View>

@@ -15,6 +15,7 @@ const contracts = (await import(contractsUrl)) as typeof import("../shared/contr
 
 const {
   extractCleanTurnPrompt,
+  extractLatestWavePosts,
   extractRunConclusion,
   formatDurationShort,
   formatRelativeTime,
@@ -29,9 +30,11 @@ const {
   matchProjectByDirectory,
   normalizePath,
   resetIncompatibleModel,
+  resolveFamilyStatus,
   runDisplayAgent,
   runDisplayModel,
   sortProjectsByActivity,
+  sortTasksForProgress,
   summarizeMemberProgress,
   summarizeProjectActivity,
   summarizeTaskProgress,
@@ -874,4 +877,51 @@ test("shared validateLoopbackBaseUrl keeps client Settings and server SSRF guard
   assert.equal(contracts.validateLoopbackBaseUrl("http://127.0.0.1:7337/api").ok, false);
   assert.equal(contracts.validateLoopbackBaseUrl("http://user:pass@127.0.0.1:7337").ok, false);
   assert.equal(contracts.validateLoopbackBaseUrl("ftp://127.0.0.1:7337").ok, false);
+});
+
+test("resolveFamilyStatus, sortTasksForProgress, and extractLatestWavePosts surface active blackboard wave", () => {
+  const idleGateway = makeRun({ id: "root", mode: "swarm", depth: 0, status: "idle" });
+  const peer1 = makeRun({ id: "p1", parent_run_id: "root", depth: 1, status: "running", label: "peer-1" });
+  const peer2 = makeRun({ id: "p2", parent_run_id: "root", depth: 1, status: "done", label: "peer-2" });
+
+  const wave = resolveFamilyStatus(idleGateway, [idleGateway, peer1, peer2]);
+  assert.equal(wave.effectiveStatus, "running");
+  assert.equal(wave.familyActive, true);
+  assert.deepEqual(
+    wave.activeMembers.map((r) => r.id),
+    ["p1"],
+  );
+
+  const settled = resolveFamilyStatus(makeRun({ id: "root", status: "done" }), [
+    makeRun({ id: "root", status: "done" }),
+    peer2,
+  ]);
+  assert.equal(settled.effectiveStatus, "done");
+  assert.equal(settled.familyActive, false);
+
+  const sorted = sortTasksForProgress([
+    { id: "t-done", root_run_id: "r", project_id: "p", title: "old done", status: "done", priority: 90, created_by: "", updated_at: "2026-12-28T01:00:00Z" },
+    { id: "t-open", root_run_id: "r", project_id: "p", title: "open", status: "open", priority: 50, created_by: "", updated_at: "2026-12-28T02:00:00Z" },
+    { id: "t-prog-lo", root_run_id: "r", project_id: "p", title: "prog lo", status: "in_progress", priority: 60, created_by: "", updated_at: "2026-12-28T02:00:00Z" },
+    { id: "t-prog-hi", root_run_id: "r", project_id: "p", title: "prog hi", status: "in_progress", priority: 90, created_by: "", updated_at: "2026-12-28T02:00:00Z" },
+    { id: "t-fail", root_run_id: "r", project_id: "p", title: "fail", status: "failed", priority: 50, created_by: "", updated_at: "2026-12-28T02:00:00Z" },
+  ]);
+  assert.deepEqual(
+    sorted.map((t) => t.id),
+    ["t-prog-hi", "t-prog-lo", "t-open", "t-fail", "t-done"],
+  );
+
+  const recent = extractLatestWavePosts(
+    [
+      { seq: 1, channel: "", from_run: "p1", body: "old", created_at: "" },
+      { seq: 2, channel: "", from_run: "p2", body: "  ", created_at: "" },
+      { seq: 3, channel: "", from_run: "p3", body: "mid", created_at: "" },
+      { seq: 4, channel: "", from_run: "p4", body: "newest", created_at: "" },
+    ],
+    2,
+  );
+  assert.deepEqual(
+    recent.map((p) => p.seq),
+    [4, 3],
+  );
 });

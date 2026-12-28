@@ -5,6 +5,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { Post, Run, TeamTask } from "../shared/contracts";
 import {
   extractCleanTurnPrompt,
+  extractLatestWavePosts,
   extractRunConclusion,
   formatDurationShort,
   formatRelativeTime,
@@ -15,8 +16,10 @@ import {
   isActiveStatus,
   isSwarmDeliverSettled,
   isTerminalStatus,
+  resolveFamilyStatus,
   runDisplayAgent,
   runDisplayModel,
+  sortTasksForProgress,
   summarizeMemberProgress,
   summarizeTaskProgress,
 } from "../shared/helpers";
@@ -98,6 +101,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const [expandedTurns, setExpandedTurns] = useState<Record<string, boolean>>({});
   const [expandedPosts, setExpandedPosts] = useState<Record<string, boolean>>({});
   const [showFullConclusion, setShowFullConclusion] = useState(false);
+  const [showPrevConclusion, setShowPrevConclusion] = useState(false);
+  const [showAllDoneTasks, setShowAllDoneTasks] = useState(false);
   const [confirmAction, setConfirmAction] = useState<"cancel" | "close" | null>(null);
   const [deliver, setDeliver] = useState<"gateway" | "blackboard">("gateway");
   const [steerText, setSteerText] = useState("");
@@ -108,6 +113,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     setExpandedTurns({});
     setExpandedPosts({});
     setShowFullConclusion(false);
+    setShowPrevConclusion(false);
+    setShowAllDoneTasks(false);
     setConfirmAction(null);
     setDeliver("gateway");
     setSteerText("");
@@ -156,6 +163,10 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const anyFailed = allRuns.some((r) => r.status === "failed");
   const isSwarm = root?.mode === "swarm";
   const swarmSettled = root ? isSwarmDeliverSettled(root, children) : false;
+  const { effectiveStatus, activeMembers, familyActive } = useMemo(
+    () => resolveFamilyStatus(root, allRuns),
+    [root, allRuns],
+  );
 
   const totals = useMemo(() => {
     let costUsd = 0;
@@ -169,6 +180,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
 
   const tasks: TeamTask[] = detail?.tasks ?? [];
   const posts: Post[] = detail?.posts ?? [];
+  const sortedTasks = useMemo(() => sortTasksForProgress(tasks), [tasks]);
+  const latestWavePosts = useMemo(() => extractLatestWavePosts(posts, 3), [posts]);
   const taskProg = useMemo(() => summarizeTaskProgress(tasks), [tasks]);
   const memberProg = useMemo(() => summarizeMemberProgress(allRuns), [allRuns]);
   const conclusionText = useMemo(() => extractRunConclusion(anchorRun), [anchorRun]);
@@ -190,7 +203,13 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     void steerMutate(input)
       .then(() => {
         setSteerText("");
+        if (input.deliver === "blackboard") {
+          setSelectedMemberId(null);
+          setSection("summary");
+          setShowPrevConclusion(false);
+        }
         void refresh();
+        setTimeout(() => void refresh(), 700);
       })
       .catch(() => {});
   }, [steerText, anchorRun, isSwarm, root, deliver, steerMutate, refresh]);
@@ -261,6 +280,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const conclusionLong = previewChunk.truncated;
   const visibleConclusion = conclusionLong && !showFullConclusion ? previewChunk.text : conclusionText;
   const isChildSelected = anchorRun.id !== root.id;
+  const workersRunningWave = !isChildSelected && familyActive && !anchorActive;
+  const activeTaskList = sortedTasks.filter((t) => t.status !== "done");
+  const doneTaskList = sortedTasks.filter((t) => t.status === "done");
+  const visibleTasks =
+    showAllDoneTasks || doneTaskList.length <= 4
+      ? sortedTasks
+      : [...activeTaskList, ...doneTaskList.slice(0, 4)];
+  const hiddenDoneTaskCount = sortedTasks.length - visibleTasks.length;
 
   const steerHint = isSwarm
     ? isChildSelected
@@ -337,7 +364,10 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
             >
               {root.goal || root.label || root.id}
             </Text>
-            <StatusBadge theme={theme} status={root.status} />
+            <StatusBadge theme={theme} status={effectiveStatus} />
+            {familyActive && !rootActive ? (
+              <MetaChip theme={theme} label={`${activeMembers.length} 工蜂运行中`} color={theme.colors.accent} />
+            ) : null}
           </View>
           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
             {modeLabel(root.mode)} · {runDisplayAgent(anchorRun)}/{runDisplayModel(anchorRun)} · 整队{" "}
@@ -465,93 +495,204 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
               </ScrollView>
             ) : null}
 
-            <View
-              style={{
-                padding: 12,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: anchorActive ? theme.colors.accent : theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                gap: 8,
-              }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <Icon
-                  name={anchorActive ? "Play" : "Check"}
-                  size={14}
-                  color={anchorActive ? theme.colors.accent : theme.colors.statusSuccess}
-                />
-                <Text
-                  style={{
-                    color: theme.colors.foreground,
-                    fontSize: textSize(theme, "base"),
-                    fontWeight: "700",
-                    flex: 1,
-                  }}
-                >
-                  {isChildSelected
-                    ? `成员输出 · ${anchorRun.label || anchorRun.id}`
-                    : anchorActive
-                      ? "实时进展"
-                      : "最终结论"}
-                </Text>
-                {anchorActive ? <ActivityIndicator size="small" color={theme.colors.accent} /> : null}
-                <MetaChip theme={theme} label={`共 ${turns.length} 轮`} />
-              </View>
-
-              {headline ? (
-                <Text style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), lineHeight: 18 }}>
-                  {headline}
-                </Text>
-              ) : null}
-
-              {anchorActive && liveLog.log ? (
-                <View
-                  style={{
-                    padding: 8,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                  }}
-                >
+            {workersRunningWave ? (
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 10,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <Icon name="Play" size={14} color={theme.colors.accent} />
                   <Text
-                    selectable
                     style={{
                       color: theme.colors.foreground,
-                      fontSize: textSize(theme, "code"),
-                      fontFamily: monoFontFamily(),
-                      lineHeight: 17,
+                      fontSize: textSize(theme, "base"),
+                      fontWeight: "700",
+                      flex: 1,
                     }}
                   >
-                    {liveLog.log}
+                    {`本波次运行中（${activeMembers.length} 名工蜂干活中）`}
                   </Text>
+                  <ActivityIndicator size="small" color={theme.colors.accent} />
                 </View>
-              ) : null}
 
-              {visibleConclusion ? (
-                <MarkdownText theme={theme} content={visibleConclusion} size="base" />
-              ) : (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm"), lineHeight: 18 }}>
-                  {anchorActive
-                    ? "正在执行中，尚未生成本轮终稿，实时进展会自动刷新…"
-                    : "该成员尚无文本结论输出，可切换「过程」或「黑板/Diff」查看详情。"}
+                  入口代理处于静默待命态，等全部工蜂收口后会自动汇总新版终稿；点击下方工蜂可直看实时流日志。
                 </Text>
-              )}
 
-              {conclusionLong ? (
-                <View style={{ flexDirection: "row" }}>
-                  <ConsoleButton
-                    theme={theme}
-                    compact={false}
-                    label={showFullConclusion ? "收起长文" : `展开全文（共 ${conclusionText.length} 字）`}
-                    icon={showFullConclusion ? "ChevronDown" : "ChevronRight"}
-                    tone="neutral"
-                    onPress={() => setShowFullConclusion((v) => !v)}
-                  />
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  {activeMembers.map((m) => (
+                    <ChoiceChip
+                      key={m.id}
+                      theme={theme}
+                      compact={false}
+                      label={`${m.label || m.id} ●`}
+                      selected={false}
+                      onPress={() => setSelectedMemberId(m.id)}
+                    />
+                  ))}
                 </View>
-              ) : null}
-            </View>
+
+                {latestWavePosts.length > 0 ? (
+                  <View style={{ gap: 6 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: textSize(theme, "sm"),
+                          fontWeight: "700",
+                        }}
+                      >
+                        最新黑板动态
+                      </Text>
+                      <Pressable accessibilityRole="button" onPress={() => setSection("board")}>
+                        <Text style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), fontWeight: "600" }}>
+                          {`查看全部 (${posts.length})`}
+                        </Text>
+                      </Pressable>
+                    </View>
+                    {latestWavePosts.map((post) => {
+                      const sender = allRuns.find((r) => r.id === post.from_run)?.label || post.from_run || "system";
+                      return (
+                        <View
+                          key={String(post.seq)}
+                          style={{
+                            padding: 8,
+                            borderRadius: 8,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface0,
+                            gap: 4,
+                          }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                            <MetaChip theme={theme} label={`#${post.seq}`} />
+                            <Text
+                              style={{
+                                color: theme.colors.foreground,
+                                fontSize: textSize(theme, "sm"),
+                                fontWeight: "600",
+                                flex: 1,
+                              }}
+                            >
+                              {sender}
+                            </Text>
+                            {formatRelativeTime(post.created_at) ? (
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
+                                {formatRelativeTime(post.created_at)}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <Text
+                            numberOfLines={3}
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: textSize(theme, "sm"),
+                              lineHeight: 17,
+                            }}
+                          >
+                            {stripMarkdownToPlain(post.body || "")}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
+              </View>
+            ) : (
+              <View
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: anchorActive ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 8,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <Icon
+                    name={anchorActive ? "Play" : "Check"}
+                    size={14}
+                    color={anchorActive ? theme.colors.accent : theme.colors.statusSuccess}
+                  />
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: textSize(theme, "base"),
+                      fontWeight: "700",
+                      flex: 1,
+                    }}
+                  >
+                    {isChildSelected
+                      ? `成员输出 · ${anchorRun.label || anchorRun.id}`
+                      : anchorActive
+                        ? "实时进展"
+                        : "最终结论"}
+                  </Text>
+                  {anchorActive ? <ActivityIndicator size="small" color={theme.colors.accent} /> : null}
+                  <MetaChip theme={theme} label={`共 ${turns.length} 轮`} />
+                </View>
+
+                {headline ? (
+                  <Text style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), lineHeight: 18 }}>
+                    {headline}
+                  </Text>
+                ) : null}
+
+                {anchorActive && liveLog.log ? (
+                  <View
+                    style={{
+                      padding: 8,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: textSize(theme, "code"),
+                        fontFamily: monoFontFamily(),
+                        lineHeight: 17,
+                      }}
+                    >
+                      {liveLog.log}
+                    </Text>
+                  </View>
+                ) : null}
+
+                {visibleConclusion ? (
+                  <MarkdownText theme={theme} content={visibleConclusion} size="base" />
+                ) : (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm"), lineHeight: 18 }}>
+                    {anchorActive
+                      ? "正在执行中，尚未生成本轮终稿，实时进展会自动刷新…"
+                      : "该成员尚无文本结论输出，可切换「过程」或「黑板/Diff」查看详情。"}
+                  </Text>
+                )}
+
+                {conclusionLong ? (
+                  <View style={{ flexDirection: "row" }}>
+                    <ConsoleButton
+                      theme={theme}
+                      compact={false}
+                      label={showFullConclusion ? "收起长文" : `展开全文（共 ${conclusionText.length} 字）`}
+                      icon={showFullConclusion ? "ChevronDown" : "ChevronRight"}
+                      tone="neutral"
+                      onPress={() => setShowFullConclusion((v) => !v)}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            )}
 
             <View
               style={{
@@ -580,60 +721,89 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                 hasFailed={taskProg.failed > 0 || memberProg.failed > 0}
               />
 
-              {tasks.length > 0 ? (
+              {visibleTasks.length > 0 ? (
                 <View style={{ gap: 6, marginTop: 2 }}>
-                  {tasks.map((task) => (
-                    <View
-                      key={task.id}
-                      style={{
-                        padding: 8,
-                        borderRadius: 8,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                        gap: 4,
-                      }}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <Text
-                          numberOfLines={2}
-                          style={{
-                            color: theme.colors.foreground,
-                            fontSize: textSize(theme, "sm"),
-                            fontWeight: "600",
-                            flex: 1,
-                          }}
-                        >
-                          {task.title}
-                        </Text>
-                        <MetaChip
-                          theme={theme}
-                          label={taskStatusLabel(task.status)}
-                          color={
-                            task.status === "done"
-                              ? theme.colors.statusSuccess
-                              : task.status === "in_progress"
-                                ? theme.colors.accent
-                                : task.status === "failed"
-                                  ? theme.colors.statusDanger
-                                  : undefined
-                          }
-                        />
+                  {visibleTasks.map((task) => {
+                    const ownerLabel = task.owner_run_id
+                      ? allRuns.find((r) => r.id === task.owner_run_id)?.label || task.owner_run_id
+                      : "";
+                    return (
+                      <View
+                        key={task.id}
+                        style={{
+                          padding: 8,
+                          borderRadius: 8,
+                          borderWidth: 1,
+                          borderColor: task.status === "in_progress" ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: theme.colors.surface0,
+                          gap: 4,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <Text
+                            numberOfLines={2}
+                            style={{
+                              color: theme.colors.foreground,
+                              fontSize: textSize(theme, "sm"),
+                              fontWeight: "600",
+                              flex: 1,
+                            }}
+                          >
+                            {task.title}
+                          </Text>
+                          {ownerLabel ? <MetaChip theme={theme} label={ownerLabel} /> : null}
+                          <MetaChip
+                            theme={theme}
+                            label={taskStatusLabel(task.status)}
+                            color={
+                              task.status === "done"
+                                ? theme.colors.statusSuccess
+                                : task.status === "in_progress"
+                                  ? theme.colors.accent
+                                  : task.status === "failed"
+                                    ? theme.colors.statusDanger
+                                    : undefined
+                            }
+                          />
+                        </View>
+                        {task.result ? (
+                          <Text
+                            numberOfLines={3}
+                            style={{
+                              color: theme.colors.foregroundMuted,
+                              fontSize: textSize(theme, "sm"),
+                              lineHeight: 17,
+                            }}
+                          >
+                            {stripMarkdownToPlain(task.result)}
+                          </Text>
+                        ) : null}
                       </View>
-                      {task.result ? (
-                        <Text
-                          numberOfLines={3}
-                          style={{
-                            color: theme.colors.foregroundMuted,
-                            fontSize: textSize(theme, "sm"),
-                            lineHeight: 17,
-                          }}
-                        >
-                          {stripMarkdownToPlain(task.result)}
-                        </Text>
-                      ) : null}
+                    );
+                  })}
+                  {hiddenDoneTaskCount > 0 ? (
+                    <View style={{ flexDirection: "row" }}>
+                      <ConsoleButton
+                        theme={theme}
+                        compact={false}
+                        label={`展开其余 ${hiddenDoneTaskCount} 条已完成任务`}
+                        icon="ChevronRight"
+                        tone="neutral"
+                        onPress={() => setShowAllDoneTasks(true)}
+                      />
                     </View>
-                  ))}
+                  ) : showAllDoneTasks && doneTaskList.length > 4 ? (
+                    <View style={{ flexDirection: "row" }}>
+                      <ConsoleButton
+                        theme={theme}
+                        compact={false}
+                        label="收起历史已完成任务"
+                        icon="ChevronDown"
+                        tone="neutral"
+                        onPress={() => setShowAllDoneTasks(false)}
+                      />
+                    </View>
+                  ) : null}
                 </View>
               ) : (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
@@ -641,6 +811,73 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                 </Text>
               )}
             </View>
+
+            {workersRunningWave && visibleConclusion ? (
+              <View
+                style={{
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: showPrevConclusion }}
+                  onPress={() => setShowPrevConclusion((v) => !v)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 10,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                  }}
+                >
+                  <Icon
+                    name={showPrevConclusion ? "ChevronDown" : "ChevronRight"}
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: textSize(theme, "sm"),
+                      fontWeight: "600",
+                      flex: 1,
+                    }}
+                  >
+                    {`上一轮收口结论（共 ${conclusionText.length} 字 · 本波次完成后自动更新）`}
+                  </Text>
+                </Pressable>
+                {showPrevConclusion ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 12,
+                      paddingBottom: 12,
+                      paddingTop: 8,
+                      borderTopWidth: 1,
+                      borderTopColor: theme.colors.border,
+                      gap: 8,
+                    }}
+                  >
+                    <MarkdownText theme={theme} content={visibleConclusion} size="base" />
+                    {conclusionLong ? (
+                      <View style={{ flexDirection: "row" }}>
+                        <ConsoleButton
+                          theme={theme}
+                          compact={false}
+                          label={showFullConclusion ? "收起长文" : `展开全文（共 ${conclusionText.length} 字）`}
+                          icon={showFullConclusion ? "ChevronDown" : "ChevronRight"}
+                          tone="neutral"
+                          onPress={() => setShowFullConclusion((v) => !v)}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
 
             <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               {anchorActive ? (
@@ -654,7 +891,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                   onPress={() => performAction(anchorId, "cancel")}
                 />
               ) : null}
-              {rootActive && (root.mode === "swarm" || root.mode === "team" || children.length > 0) ? (
+              {(familyActive || rootActive) && (root.mode === "swarm" || root.mode === "team" || children.length > 0) ? (
                 <ConsoleButton
                   theme={theme}
                   compact={false}
