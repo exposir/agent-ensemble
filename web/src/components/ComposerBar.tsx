@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
-// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群只读问入口/收口补查/黑板投递切换（统一 getSwarmDeliverCopy 文案）与多模态附件上传输入栏组件
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/composer-options、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
+// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群只读问入口/收口补查/黑板投递切换（复用 getSwarmDeliverCopy 文案）与多模态附件上传输入栏组件
 // [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长，蜂群会话默认只读询问入口代理且切换会话自动回落，主输入框收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -24,6 +24,15 @@ import {
 
 import { api, type SteerDeliver } from "../lib/api";
 import { appendAttachmentsToPrompt, fmtFileSize } from "../lib/attachments";
+import {
+  COMPOSER_AGENT_OPTIONS,
+  COMPOSER_MODE_OPTIONS,
+  COMPOSER_MODEL_OPTIONS,
+  COMPOSER_SANDBOX_OPTIONS,
+  COMPOSER_WORKER_OPTIONS,
+  SWARM_DELIVER_MODES,
+  getSwarmDeliverCopy,
+} from "../lib/composer-options";
 import { cn, resolveRootRun } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
@@ -36,6 +45,8 @@ import type {
 } from "../types";
 import { NovaSelect } from "./ui/NovaSelect";
 
+export { getSwarmDeliverCopy };
+
 interface PendingAttachment {
   localId: string;
   name: string;
@@ -43,39 +54,6 @@ interface PendingAttachment {
   mimeType: string;
   status: "uploading" | "ready";
   meta?: AttachmentMeta;
-}
-
-const SWARM_DELIVER_MODES = ["gateway", "blackboard"] as const;
-
-const SWARM_DELIVER_COPY = {
-  gateway: {
-    label: "只读问入口",
-    activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
-    hint: "只读问入口 · 不打断运行中工蜂 · Enter 发送",
-    banner: "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
-    toast: "已向蜂群入口代理发送只读查询（未打断运行中工蜂）",
-  },
-  blackboard: {
-    label: "投递黑板",
-    activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-    hint: "投递共享黑板 · 写入高优任务并广播唤醒平级工蜂 · Enter 发送",
-    banner: "向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）",
-    toast: "已投递到蜂群共享黑板并唤醒工蜂",
-  },
-};
-
-const SWARM_SETTLED_GATEWAY_COPY = {
-  label: "问入口/补查",
-  activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
-  hint: "蜂群已收口 · 问入口可直答细节，要求补查将自动写黑板唤醒全部热工蜂 · Enter 发送",
-  banner: "向蜂群入口代理追问细节，或直接要求补查遗漏（自动投递黑板唤醒全队）",
-  toast: "已发送给蜂群入口代理（可直答或自动发起补查）",
-};
-
-export function getSwarmDeliverCopy(mode: SteerDeliver, isSettled: boolean) {
-  return mode === "gateway" && isSettled
-    ? SWARM_SETTLED_GATEWAY_COPY
-    : SWARM_DELIVER_COPY[mode];
 }
 
 export function ComposerBar({
@@ -184,57 +162,11 @@ export function ComposerBar({
     el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
   }, [promptText]);
 
-  const modeOptions = useMemo(
-    () => [
-      { value: "team", label: "组长协作", sub: "Claude Agent Teams · 入口组长纯编排派队、零改码并汇总收口" },
-      { value: "swarm", label: "无组长蜂群", sub: "只读入口/收口代理 · 自动定人数、不打断工蜂自治、收官结构化汇总" },
-    ],
-    [],
-  );
-
-  const workerOptions = useMemo(
-    () => [
-      { value: "0", label: "自动人数", sub: "入口代理按任务复杂度自动决定工蜂数" },
-      { value: "2", label: "2 工蜂", sub: "手动指定 · 0 秒直发 · 轻量双路并行" },
-      { value: "3", label: "3 工蜂", sub: "手动指定 · 0 秒直发 · 三路均衡吞吐" },
-      { value: "4", label: "4 工蜂", sub: "手动指定 · 0 秒直发 · 四路高并发清队列" },
-      { value: "6", label: "6 工蜂", sub: "手动指定 · 0 秒直发 · 大规模批量攻坚" },
-    ],
-    [],
-  );
-
-  const agentOptions = useMemo(
-    () => [
-      { value: "", label: "claude", sub: "Peer 持久会话 · 默认经 magpie" },
-      { value: "codex", label: "codex", sub: "Peer 持久会话 · OpenAI Codex" },
-      { value: "pi", label: "pi", sub: "Peer 持久会话 · Pi" },
-      { value: "opencode", label: "opencode", sub: "Peer 持久会话 · OpenCode" },
-      { value: "qoder", label: "qoder", sub: "Peer 持久会话 · Qoder" },
-      { value: "dst", label: "dst", sub: "Peer 持久会话 · DeepSeek Harness" },
-    ],
-    [],
-  );
-
-  const modelOptions = useMemo(
-    () => [
-      { value: "group/deepseek1214", label: "DeepSeek 1214", sub: "默认高吞吐主力" },
-      { value: "claude-sonnet-4-6", label: "Sonnet 4.6", sub: "Claude Sonnet 4.6" },
-      { value: "gpt-5.4", label: "GPT-5.4", sub: "OpenAI GPT-5.4" },
-      { value: "", label: "CLI 默认", sub: "跟随底层 CLI 配置" },
-    ],
-    [],
-  );
-
-  const sandboxOptions = useMemo(
-    () => [
-      { value: "", label: "隔离分支", sub: "git worktree (零改动自动回收)" },
-      { value: "readonly", label: "只读调研", sub: "无写入 · 适合查证与审计" },
-      { value: "orbstack", label: "容器沙盒", sub: "OrbStack 无网强隔离" },
-    ],
-    [],
-  );
-
-  const normalizedAgentValue = agentCli === "claude" ? "" : agentCli;
+  const modeOptions = COMPOSER_MODE_OPTIONS;
+  const workerOptions = COMPOSER_WORKER_OPTIONS;
+  const agentOptions = COMPOSER_AGENT_OPTIONS;
+  const modelOptions = COMPOSER_MODEL_OPTIONS;
+  const sandboxOptions = COMPOSER_SANDBOX_OPTIONS;
 
   const uploadFiles = async (files: File[]) => {
     const incoming = files.filter(Boolean);
@@ -719,9 +651,17 @@ export function ComposerBar({
 
                 <NovaSelect
                   variant="ghost"
-                  value={normalizedAgentValue}
+                  value={agentCli}
                   options={agentOptions}
-                  onChange={(v) => setAgentCli(v)}
+                  onChange={(v) => {
+                    setAgentCli(v);
+                    const lm = model.toLowerCase();
+                    if ((v === "" || v === "agy") && (lm.startsWith("group/deepseek") || lm.startsWith("claude-") || lm.startsWith("gpt-"))) {
+                      setModel("");
+                    } else if (v === "claude" && (lm.startsWith("gemini-") || lm.startsWith("gpt-"))) {
+                      setModel("");
+                    }
+                  }}
                   icon={<Bot className="h-3.5 w-3.5" />}
                   title="底层 Agent 引擎"
                 />

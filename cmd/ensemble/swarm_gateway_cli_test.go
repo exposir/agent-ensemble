@@ -132,7 +132,7 @@ func readDecision(t *testing.T, homeDir, phase, toolJSON string) map[string]any 
 	oldStdin := os.Stdin
 	os.Stdin = r
 	defer func() { os.Stdin = oldStdin; _ = r.Close() }()
-	raw := captureStdout(t, func() { runDelegateHook(homeDir) })
+	raw := captureStdout(t, func() { runDelegateHook(homeDir, nil) })
 	var resp struct {
 		HookSpecificOutput struct {
 			PermissionDecision       string `json:"permissionDecision"`

@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils 与 ../ui/primitives
-// [OUTPUT]: 导出 TopologyNodeCard 组件及 extractLiveHeadline / cleanSnippet 文本提取工具（含 Swarm Gateway 只读角色徽标与评估派发标签）
+// [OUTPUT]: 导出 TopologyNodeCard 组件及 extractLiveHeadline / cleanSnippet 文本提取工具（含 Swarm Gateway 只读角色徽标、评估派发标签与按深度回落的默认 Agent 展示）
 // [POS]: web/src/components/topology 的多态画布卡片渲染器（支持 Swarm Gateway / Team Lead、Peer、Task DAG、静默收敛门与泳道轮次块）
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
@@ -26,6 +26,7 @@ import {
   isTerminalStatus,
   liveElapsedMs,
   relTime,
+  runAgentLabel,
   runRootGoal,
   statusLabel,
   statusTone,
@@ -424,7 +425,7 @@ export function TopologyNodeCard({
         </div>
         <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-[var(--subtle-foreground)]">
           <Bot className="h-3 w-3" />
-          {run.agent_cli || "claude"}
+          {runAgentLabel(run)}
         </span>
       </div>
 

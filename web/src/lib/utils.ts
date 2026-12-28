@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 clsx、tailwind-merge 与 ../types 中的 Run / RunFamilyDetail / RunStatus 类型
-// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、isSwarmGatewayRun、runSandboxLabel、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns、mergeRunScope 等纯函数
+// [OUTPUT]: 导出 cn、statusTone、statusLabel、isTerminalStatus、isActivelyRunningStatus、isSwarmGatewayRun、runSandboxLabel、runAgentLabel、runModelLabel、fmtDur、fmtTok、relTime、resolveRootRun、collectTeamRuns、mergeRunScope 等纯函数
 // [POS]: web/src/lib 的无副作用通用工具库，供全部视图组件与拓扑布局引擎共享
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { clsx, type ClassValue } from "clsx";
@@ -9,6 +9,24 @@ import type { Run, RunFamilyDetail, RunStatus } from "../types";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
+}
+
+export function runAgentLabel(
+  run: Pick<Run, "agent_cli" | "depth"> | null | undefined,
+): string {
+  if (!run) return "agy";
+  const explicit = (run.agent_cli || "").trim();
+  if (explicit) return explicit;
+  return run.depth > 0 ? "claude" : "agy";
+}
+
+export function runModelLabel(
+  run: Pick<Run, "model" | "depth"> | null | undefined,
+): string {
+  if (!run) return "gemini-4-neon-high";
+  const explicit = (run.model || "").trim();
+  if (explicit) return explicit;
+  return run.depth > 0 ? "group/deepseek1214" : "gemini-4-neon-high";
 }
 
 export function isSwarmGatewayRun(

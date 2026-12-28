@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 internal/store 领域模型、本机 peer/claude/sh 子进程执行器与标准库 os/exec、encoding/json
+// [INPUT]: 依赖 internal/store 领域模型、internal/guard 边界、model_tier.go 分层解析与标准库 os/exec、encoding/json
 // [OUTPUT]: 导出 Runner 接口、Response（含 SessionID）、PeerRunner/ClaudeRunner/ShellRunner、IsRateLimitError 限流分类器、IsDelegateLead 判定器、DefaultEffortForRun 角色分层推理器与 ReadLiveLog
 // [POS]: internal/runner 的智能体执行适配器，注入自治契约环境变量、按角色分配推理强度、持久化 Claude stream-json 会话标识并流式落盘日志
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -158,29 +158,6 @@ func DefaultEffortForRun(r store.Run) string {
 		}
 	}
 	return "medium"
-}
-
-// AdaptModelForRequest applies role-aware effort tiering unless an explicit `#effort` was specified.
-func AdaptModelForRequest(agent string, req Request) string {
-	raw := strings.TrimSpace(req.Run.Model)
-	if raw == "" {
-		raw = strings.TrimSpace(req.Project.DefaultModel)
-	}
-	if raw == "" {
-		raw = store.DefaultModel
-	}
-	if !strings.Contains(raw, "#") {
-		raw = raw + "#" + DefaultEffortForRun(req.Run)
-	}
-	return AdaptModelForAgent(agent, raw)
-}
-
-func splitModelAndEffort(spec string) (model, effort string) {
-	spec = strings.TrimSpace(spec)
-	if idx := strings.IndexByte(spec, '#'); idx >= 0 {
-		return strings.TrimSpace(spec[:idx]), strings.TrimSpace(spec[idx+1:])
-	}
-	return spec, ""
 }
 
 // IsDelegateLead reports whether the run is a root Session Lead (team/chief at depth 0)
@@ -444,6 +421,9 @@ func ExtractPeerLiveTail(peerHome, topic string, maxChars int) string {
 		if json.Unmarshal([]byte(line), &obj) != nil {
 			continue
 		}
+		if appendAgyStepUpdateTail(&b, obj) {
+			continue
+		}
 		// 1. pi / stream delta format: assistantMessageEvent.delta
 		if ame, ok := obj["assistantMessageEvent"].(map[string]any); ok {
 			if d, ok := ame["delta"].(string); ok {
@@ -591,13 +571,7 @@ func (r *PeerRunner) Name() string { return "peer" }
 
 func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	agent := req.Run.AgentCLI
-	if agent == "" {
-		agent = req.Project.DefaultAgent
-	}
-	if agent == "" {
-		agent = store.DefaultAgent
-	}
+	agent := EffectiveAgentForRequest(req)
 	model := AdaptModelForRequest(agent, req)
 
 	peerHome := r.PeerHome

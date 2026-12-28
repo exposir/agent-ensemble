@@ -57,6 +57,63 @@ func isSwarmFollowupCloseCandidate(root store.Run, peers []store.Run) bool {
 		!hasTeammateActivityAfterLeadTurn(peers, root)
 }
 
+func (d *Daemon) markLeadClosePending(rootID string) {
+	d.mu.Lock()
+	if d.leadClosePending == nil {
+		d.leadClosePending = make(map[string]bool)
+	}
+	d.leadClosePending[rootID] = true
+	d.mu.Unlock()
+}
+
+func (d *Daemon) consumeLeadClose(rootID string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.leadClosePending != nil && d.leadClosePending[rootID] {
+		delete(d.leadClosePending, rootID)
+		return true
+	}
+	return false
+}
+
+// CloseTeamForLead closes all non-terminal child teammates when the running depth-0 Team Lead
+// itself invokes `ensemble team close` mid-turn, keeping the Lead's own process alive to finish
+// emitting its final synthesis before finishRunTurn transitions the root atomically to done.
+func (d *Daemon) CloseTeamForLead(ctx context.Context, runID string) (int, error) {
+	rootID := d.store.ResolveRootRunID(ctx, runID)
+	d.mu.Lock()
+	leadActive := d.active[rootID] != nil
+	d.mu.Unlock()
+	if !leadActive {
+		return d.CloseTeam(ctx, rootID)
+	}
+	root, err := d.store.GetRun(ctx, rootID)
+	if err != nil {
+		return 0, err
+	}
+	peers, _ := d.store.ListTeamPeers(ctx, rootID)
+	closed, err := d.store.CloseTeamDescendants(ctx, rootID, true)
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range peers {
+		if p.ID == rootID {
+			continue
+		}
+		_, _ = d.store.ReleaseOwnerTasks(ctx, p.ID)
+		d.mu.Lock()
+		cf := d.active[p.ID]
+		d.mu.Unlock()
+		if cf != nil {
+			cf()
+		}
+		d.publishRunEvent(ctx, "run.done", root.ProjectID, p.ID, "Team closed by Lead")
+	}
+	d.markLeadClosePending(rootID)
+	d.Notify()
+	return closed + 1, nil
+}
+
 func (d *Daemon) finalizeTeamFollowupIfSettled(
 	ctx context.Context,
 	projectID string,
@@ -67,6 +124,10 @@ func (d *Daemon) finalizeTeamFollowupIfSettled(
 	openCnt, inProgCnt int,
 	hasMail bool,
 ) bool {
+	if d.consumeLeadClose(root.ID) {
+		d.finalizeRootAtomic(ctx, projectID, root.ID, lease, resp, true, false)
+		return true
+	}
 	if root.Mode != store.RunModeTeam || len(peers) <= 1 || !allTeammatesTerminal(peers, root.ID) {
 		return false
 	}

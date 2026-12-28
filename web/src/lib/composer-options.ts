@@ -1,0 +1,78 @@
+// [INPUT]: 依赖 ./api 的 SteerDeliver 类型
+// [OUTPUT]: 导出 SWARM_DELIVER_MODES、getSwarmDeliverCopy 与协作模式、工蜂数量、Agent 引擎、推理模型、沙盒隔离静态选项常量
+// [POS]: web/src/lib 的 ComposerBar 静态选型与蜂群投递文案真源，隔离固定选项数据以控制组件文件行数
+// [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
+import type { SteerDeliver } from "./api";
+
+export const SWARM_DELIVER_MODES = ["gateway", "blackboard"] as const;
+
+const SWARM_DELIVER_COPY = {
+  gateway: {
+    label: "只读问入口",
+    activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
+    hint: "只读问入口 · 不打断运行中工蜂 · Enter 发送",
+    banner: "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
+    toast: "已向蜂群入口代理发送只读查询（未打断运行中工蜂）",
+  },
+  blackboard: {
+    label: "投递黑板",
+    activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
+    hint: "投递共享黑板 · 写入高优任务并广播唤醒平级工蜂 · Enter 发送",
+    banner: "向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）",
+    toast: "已投递到蜂群共享黑板并唤醒工蜂",
+  },
+};
+
+const SWARM_SETTLED_GATEWAY_COPY = {
+  label: "问入口/补查",
+  activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
+  hint: "蜂群已收口 · 问入口可直答细节，要求补查将自动写黑板唤醒全部热工蜂 · Enter 发送",
+  banner: "向蜂群入口代理追问细节，或直接要求补查遗漏（自动投递黑板唤醒全队）",
+  toast: "已发送给蜂群入口代理（可直答或自动发起补查）",
+};
+
+export function getSwarmDeliverCopy(mode: SteerDeliver, isSettled: boolean) {
+  return mode === "gateway" && isSettled
+    ? SWARM_SETTLED_GATEWAY_COPY
+    : SWARM_DELIVER_COPY[mode];
+}
+
+export const COMPOSER_MODE_OPTIONS = [
+  { value: "team", label: "组长协作", sub: "Claude Agent Teams · 入口组长纯编排派队、零改码并汇总收口" },
+  { value: "swarm", label: "无组长蜂群", sub: "只读入口/收口代理 · 自动定人数、不打断工蜂自治、收官结构化汇总" },
+];
+
+export const COMPOSER_WORKER_OPTIONS = [
+  { value: "0", label: "自动人数", sub: "入口代理按任务复杂度自动决定工蜂数" },
+  { value: "2", label: "2 工蜂", sub: "手动指定 · 0 秒直发 · 轻量双路并行" },
+  { value: "3", label: "3 工蜂", sub: "手动指定 · 0 秒直发 · 三路均衡吞吐" },
+  { value: "4", label: "4 工蜂", sub: "手动指定 · 0 秒直发 · 四路高并发清队列" },
+  { value: "6", label: "6 工蜂", sub: "手动指定 · 0 秒直发 · 大规模批量攻坚" },
+];
+
+export const COMPOSER_AGENT_OPTIONS = [
+  { value: "", label: "agy (默认)", sub: "主控/入口用 agy · 子工蜂自动用 claude" },
+  { value: "agy", label: "agy", sub: "Antigravity CLI · 持久会话" },
+  { value: "claude", label: "claude", sub: "Peer 持久会话 · 默认经 magpie" },
+  { value: "codex", label: "codex", sub: "Peer 持久会话 · OpenAI Codex" },
+  { value: "pi", label: "pi", sub: "Peer 持久会话 · Pi" },
+  { value: "opencode", label: "opencode", sub: "Peer 持久会话 · OpenCode" },
+  { value: "qoder", label: "qoder", sub: "Peer 持久会话 · Qoder" },
+  { value: "dst", label: "dst", sub: "Peer 持久会话 · DeepSeek Harness" },
+];
+
+export const COMPOSER_MODEL_OPTIONS = [
+  { value: "", label: "Neon High (默认)", sub: "主控/入口用 Gemini Neon High · 子工蜂自动 DeepSeek 1214" },
+  { value: "gemini-4-neon-high", label: "Gemini Neon High", sub: "agy · 高阶推理主控/入口" },
+  { value: "gemini-4-neon-xhigh", label: "Gemini Neon XHigh", sub: "agy · 极限深度推理" },
+  { value: "gemini-4-neon-medium", label: "Gemini Neon Medium", sub: "agy · 均衡推理" },
+  { value: "group/deepseek1214", label: "DeepSeek 1214", sub: "claude · 高吞吐主力" },
+  { value: "claude-sonnet-4-6", label: "Sonnet 4.6", sub: "Claude Sonnet 4.6" },
+  { value: "gpt-5.4", label: "GPT-5.4", sub: "OpenAI GPT-5.4" },
+];
+
+export const COMPOSER_SANDBOX_OPTIONS = [
+  { value: "", label: "隔离分支", sub: "git worktree (零改动自动回收)" },
+  { value: "readonly", label: "只读调研", sub: "无写入 · 适合查证与审计" },
+  { value: "orbstack", label: "容器沙盒", sub: "OrbStack 无网强隔离" },
+];

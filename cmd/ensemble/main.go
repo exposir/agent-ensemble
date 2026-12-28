@@ -39,7 +39,7 @@ func runMain(args []string) {
 		os.Exit(1)
 	}
 	if args[0] == "_delegate-hook" {
-		runDelegateHook(homeDir)
+		runDelegateHook(homeDir, args[1:])
 		return
 	}
 

@@ -281,61 +281,6 @@ type SwarmRequest struct {
 	CreatedBy   string
 }
 
-func extractSwarmSeedTasks(goal string, explicit []string) []string {
-	var out []string
-	seen := make(map[string]bool)
-	add := func(s string) {
-		s = strings.TrimSpace(s)
-		if s == "" || seen[s] {
-			return
-		}
-		seen[s] = true
-		out = append(out, s)
-	}
-	for _, t := range explicit {
-		add(t)
-	}
-	if len(out) > 0 {
-		return out
-	}
-	var bullets []string
-	for _, raw := range strings.Split(goal, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		trimmed := ""
-		switch {
-		case strings.HasPrefix(line, "- "):
-			trimmed = strings.TrimSpace(line[2:])
-		case strings.HasPrefix(line, "* "):
-			trimmed = strings.TrimSpace(line[2:])
-		case strings.HasPrefix(line, "• "):
-			trimmed = strings.TrimSpace(strings.TrimPrefix(line, "• "))
-		default:
-			// Detect numbered bullets like "1. foo" or "2) bar".
-			for i := 0; i < len(line) && i < 3; i++ {
-				if line[i] >= '0' && line[i] <= '9' {
-					continue
-				}
-				if i > 0 && (line[i] == '.' || line[i] == ')') && i+1 < len(line) && line[i+1] == ' ' {
-					trimmed = strings.TrimSpace(line[i+2:])
-				}
-				break
-			}
-		}
-		if trimmed != "" {
-			bullets = append(bullets, trimmed)
-		}
-	}
-	if len(bullets) >= 2 {
-		for _, b := range bullets {
-			add(b)
-		}
-	}
-	return out
-}
-
 // CreateSwarm atomically creates a depth-0 swarm run:
 //   - Workers == 0 (auto): a pending Swarm Gateway root that runs Turn 1 to evaluate the mission and
 //     either answer directly or invoke `LaunchSwarmWorkers` once to spawn an equal peer cohort.
@@ -491,6 +436,7 @@ func (s *Store) CreateSwarm(ctx context.Context, req SwarmRequest) (root Run, wo
 
 	// Spawn N completely equal peer workers (no Lead!).
 	workerGoal := swarmWorkerGoal(root.Goal, workerCnt)
+	workerAgent, workerModel := workerInheritedAgentModel(req.AgentCLI, req.Model)
 	workers = make([]Run, 0, workerCnt)
 	for i := 1; i <= workerCnt; i++ {
 		w, werr := insertRunExec(ctx, tx, Run{
@@ -501,8 +447,8 @@ func (s *Store) CreateSwarm(ctx context.Context, req SwarmRequest) (root Run, wo
 			Label:       fmt.Sprintf("peer-%d", i),
 			Goal:        workerGoal,
 			SandboxMode: req.SandboxMode,
-			AgentCLI:    strings.TrimSpace(req.AgentCLI),
-			Model:       strings.TrimSpace(req.Model),
+			AgentCLI:    workerAgent,
+			Model:       workerModel,
 			Status:      RunPending,
 			Priority:    70,
 			VerifyCmd:   strings.TrimSpace(req.VerifyCmd),
@@ -604,6 +550,7 @@ func (s *Store) LaunchSwarmWorkers(ctx context.Context, rootRunID string, worker
 	}
 
 	workerGoal := swarmWorkerGoal(root.Goal, workers)
+	workerAgent, workerModel := workerInheritedAgentModel(root.AgentCLI, root.Model)
 	created := make([]Run, 0, workers)
 	for i := 1; i <= workers; i++ {
 		w, werr := insertRunExec(ctx, tx, Run{
@@ -614,8 +561,8 @@ func (s *Store) LaunchSwarmWorkers(ctx context.Context, rootRunID string, worker
 			Label:       fmt.Sprintf("peer-%d", i),
 			Goal:        workerGoal,
 			SandboxMode: root.SandboxMode,
-			AgentCLI:    root.AgentCLI,
-			Model:       root.Model,
+			AgentCLI:    workerAgent,
+			Model:       workerModel,
 			Status:      RunPending,
 			Priority:    70,
 			VerifyCmd:   root.VerifyCmd,

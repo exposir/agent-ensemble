@@ -238,15 +238,34 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		s.notifyDaemon()
 		writeJSON(w, http.StatusOK, out)
 	case "close":
+		var req struct {
+			CallerRunID string `json:"caller_run_id"`
+		}
+		if r.ContentLength != 0 {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+		}
 		var (
 			n   int
 			err error
 		)
 		rootID := s.store.ResolveRootRunID(ctx, id)
+		callerID := strings.TrimSpace(req.CallerRunID)
 		if s.daemon != nil {
-			n, err = s.daemon.CloseTeam(ctx, rootID)
+			if callerID != "" && callerID == rootID {
+				n, err = s.daemon.CloseTeamForLead(ctx, rootID)
+			} else {
+				n, err = s.daemon.CloseTeam(ctx, rootID)
+			}
 		} else {
-			n, err = s.store.CloseTeam(ctx, rootID, true)
+			if callerID != "" && callerID == rootID {
+				if cur, gerr := s.store.GetRun(ctx, rootID); gerr == nil && cur.Status == store.RunRunning {
+					n, err = s.store.CloseTeamDescendants(ctx, rootID, true)
+				} else {
+					n, err = s.store.CloseTeam(ctx, rootID, true)
+				}
+			} else {
+				n, err = s.store.CloseTeam(ctx, rootID, true)
+			}
 			if err == nil {
 				s.publish("run.done", "", rootID, fmt.Sprintf("Closed team %s (%d peers)", rootID, n))
 			}

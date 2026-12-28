@@ -1,5 +1,5 @@
 // [INPUT]: 依赖标准库 time
-// [OUTPUT]: 导出 Project、Run、RunTurn、Post、TeamTask、Approval、Schedule、Meter、OverviewStats 及状态枚举常量
+// [OUTPUT]: 导出 Project、Run、RunTurn、Post、TeamTask、Approval、Schedule、Meter、OverviewStats、根主控/工蜂默认 Agent/Model 常量及状态枚举常量
 // [POS]: internal/store 的单一领域模型定义源，供存储层、守护进程、运行器与 Web 控制平面共享
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
@@ -7,9 +7,11 @@ package store
 import "time"
 
 const (
-	DefaultRunner = "peer"
-	DefaultAgent  = "claude"
-	DefaultModel  = "group/deepseek1214"
+	DefaultRunner    = "peer"
+	DefaultAgent     = "claude"
+	DefaultModel     = "group/deepseek1214"
+	DefaultRootAgent = "agy"
+	DefaultRootModel = "gemini-4-neon-high"
 )
 
 type RunMode string

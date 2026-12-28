@@ -2,6 +2,8 @@ module: internal/guard/
 level: L2
 parent: ../../AGENTS.md
 members:
+  agy_hook.go: Antigravity CLI PreToolUse/SessionStart hook protojson 协议转换与严格裁决输出
+  agy_hook_test.go: agy hook 协议转换、三态边界同源裁决与严格 protojson 单测套件
   automode.go: Auto 审批安全分类器，自动放行无宿主命令的常规动作并拦截推送、发布与高危系统指令
   automode_test.go: Auto 审批分类规则正反例单测套件
   delegate.go: 物理级 Delegate Mode 与 Swarm Gateway 系统提示词、PreToolUse 判定器、Claude hook 设置落盘与 guard-bin/claude 透传包装脚本

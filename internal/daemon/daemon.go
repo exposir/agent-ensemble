@@ -64,8 +64,9 @@ type Daemon struct {
 	tails   *LiveTailTracker
 	limiter *aimdLimiter
 
-	mu     sync.Mutex
-	active map[string]context.CancelFunc
+	mu               sync.Mutex
+	active           map[string]context.CancelFunc
+	leadClosePending map[string]bool
 }
 
 func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daemon {
@@ -92,7 +93,8 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 		logger:  logger,
 		tails:   newLiveTailTracker(homeDir),
 		limiter: newAIMDLimiter(cfg),
-		active:  make(map[string]context.CancelFunc),
+		active:           make(map[string]context.CancelFunc),
+		leadClosePending: make(map[string]bool),
 	}
 }
 

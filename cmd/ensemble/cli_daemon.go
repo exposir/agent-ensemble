@@ -160,7 +160,11 @@ func tryDaemonCancelRun(ctx context.Context, st *store.Store, id string) (bool, 
 }
 
 func tryDaemonCloseTeam(ctx context.Context, st *store.Store, rootID string) (bool, int, error) {
-	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(rootID)+"/close", map[string]any{})
+	payload := map[string]any{}
+	if caller := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID")); caller != "" {
+		payload["caller_run_id"] = caller
+	}
+	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(rootID)+"/close", payload)
 	if err != nil {
 		return false, 0, nil
 	}
@@ -180,6 +184,17 @@ func tryDaemonCloseTeam(ctx context.Context, st *store.Store, rootID string) (bo
 func closeTeamViaDaemonOrStore(ctx context.Context, st *store.Store, rootID string) (int, error) {
 	if handled, n, err := tryDaemonCloseTeam(ctx, st, rootID); handled {
 		return n, err
+	}
+	caller := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	if caller != "" && caller == rootID {
+		if r, rerr := st.GetRun(ctx, rootID); rerr == nil && r.Status == store.RunRunning {
+			n, err := st.CloseTeamDescendants(ctx, rootID, true)
+			if err != nil {
+				return 0, err
+			}
+			daemon.NotifyDaemonSocket(st.HomeDir())
+			return n, nil
+		}
 	}
 	n, err := st.CloseTeam(ctx, rootID, true)
 	if err != nil {

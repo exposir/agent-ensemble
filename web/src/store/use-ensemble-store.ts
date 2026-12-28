@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo 与 ../types 领域实体及 SseEvent 类型
-// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠与拓扑隐藏已完成偏好、O(1) applySseEvent 增量合并器）、normalizeSwarmWorkers 与 useSelectedRunFamily 选择器
+// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠与拓扑隐藏已完成偏好、默认空值分层的 Agent/模型选型与 composerModelVersion v2 迁移、O(1) applySseEvent 增量合并器）、normalizeSwarmWorkers 与 useSelectedRunFamily 选择器
 // [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流、持久化 UI 偏好与归档家族按需加载
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo } from "react";
@@ -173,6 +173,7 @@ interface EnsembleState {
   swarmWorkers: number;
   agentCli: string;
   model: string;
+  composerModelVersion: number;
   sandboxMode: SandboxMode;
   verifyOpen: boolean;
   verifyCmd: string;
@@ -533,7 +534,8 @@ export const useEnsembleStore = create<EnsembleState>()(
       runMode: "team",
       swarmWorkers: 0,
       agentCli: "",
-      model: "group/deepseek1214",
+      model: "",
+      composerModelVersion: 2,
       sandboxMode: "",
       verifyOpen: false,
       verifyCmd: "",
@@ -622,11 +624,24 @@ export const useEnsembleStore = create<EnsembleState>()(
       name: "agent-ensemble-ui-v1",
       storage: createJSONStorage(() => safeStorage),
       merge: (persisted, current) => {
+        const saved = (persisted && typeof persisted === "object"
+          ? persisted
+          : {}) as Partial<EnsembleState>;
         const merged = {
           ...current,
-          ...(persisted as Partial<EnsembleState>),
+          ...saved,
         };
         merged.swarmWorkers = normalizeSwarmWorkers(merged.swarmWorkers);
+        const savedVersion =
+          typeof saved.composerModelVersion === "number"
+            ? saved.composerModelVersion
+            : 1;
+        if (savedVersion < 2) {
+          if (saved.model === "group/deepseek1214") {
+            merged.model = "";
+          }
+          merged.composerModelVersion = 2;
+        }
         return merged;
       },
       partialize: (s) => ({
@@ -643,7 +658,9 @@ export const useEnsembleStore = create<EnsembleState>()(
         expandedRunTeams: s.expandedRunTeams,
         runMode: s.runMode,
         swarmWorkers: s.swarmWorkers,
+        agentCli: s.agentCli,
         model: s.model,
+        composerModelVersion: s.composerModelVersion,
       }),
     },
   ),

@@ -2,12 +2,13 @@ module: cmd/ensemble/
 level: L2
 parent: ../../AGENTS.md
 members:
+  agy_hook_cli_test.go: agy hook CLI 参数分发、SessionStart 注入、PreToolUse 三态边界与严格 protojson 回归单测套件
   cli_collab.go: 黑板通信（含 --run/--limit 只读流）、审批网关、STATE.md、定时与信号巡航调度及守护进程启动子命令实现
   cli_daemon.go: 后置 flag 重排器 parseFlagsAnywhere 与经本地 daemon HTTP API 执行 archive/steer 的优先通路客户端
   cli_remote.go: 远程运维聚合视图（ps 含 --archived、show）、会话软归档命令（archive/unarchive）、预算上限调整、附件归档与工作目录项目匹配实现
   cli_remote_test.go: 远程运维子命令（ps、show、--attach、set-budget、目录匹配与团队等待）单测套件
   cli_runs.go: 会话追问、终态感知等待、日志追踪、归档候选 GC 与 launchd 服务子命令实现
-  delegate_hook.go: Delegate Mode 与 Swarm Gateway PreToolUse hook 极速入口，按环境变量分阶段输出 allow/deny 裁决
+  delegate_hook.go: Delegate Mode 与 Swarm Gateway 的 Claude/agy PreToolUse 及 agy SessionStart hook 极速入口，按 --format/--event 输出裁决或提示注入
   e2e_test.go: CLI 端到端全链路集成与多智能体协作回归测试套件
   main.go: CLI 二进制主入口、全局参数分发器及工作区注册与任务派生子命令（含 --each 同构扇出）
   operator_guard.go: 人类操作者身份校验层，结合环境变量、托管 worktree、daemon.pid 与祖先进程链识别代理沙盒上下文

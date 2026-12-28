@@ -371,3 +371,70 @@ func TestSyncExternalCancelsReactsToExternalDoneAndSettledSwarmPostStillOpensWav
 		return gerr == nil && cur.Status == store.RunDone && cur.Output == "WAVE2 SYNTHESIS OK" && len(cur.Turns) == 3
 	})
 }
+
+func TestCloseTeamForLeadPreservesRunningLeadSynthesis(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	st, proj := newSwarmTestStore(t, "lead-self-close", t.TempDir(), store.SandboxNone)
+
+	var d *Daemon
+	leadTurn := 0
+	d = New(st, &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth == 0 {
+			leadTurn++
+			if leadTurn == 1 {
+				if _, err := st.CreateRun(rctx, store.Run{
+					ProjectID:   proj.ID,
+					ParentRunID: req.Run.ID,
+					Depth:       1,
+					Mode:        store.RunModeTeam,
+					Label:       "inspector",
+					Goal:        "inspect",
+					SandboxMode: store.SandboxNone,
+				}); err != nil {
+					return runner.Response{}, err
+				}
+				return runner.Response{Output: "Dispatched inspector"}, nil
+			}
+			// Turn 2: Lead calls CloseTeamForLead mid-turn (simulating `ensemble team close --summary ...`).
+			if _, err := d.CloseTeamForLead(rctx, req.Run.ID); err != nil {
+				return runner.Response{}, err
+			}
+			// Sleep past several daemon ticks to prove neither CloseTeamForLead nor syncExternalCancels
+			// SIGTERMs the running Lead before it finishes emitting its final synthesis.
+			select {
+			case <-rctx.Done():
+				return runner.Response{}, rctx.Err()
+			case <-time.After(120 * time.Millisecond):
+			}
+			return runner.Response{Output: "LEAD FINAL SYNTHESIS INTACT"}, nil
+		}
+		return runner.Response{Output: "inspector verified 3 functions"}, nil
+	}}, Config{PollInterval: 15 * time.Millisecond, MaxGlobal: 4, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
+
+	dCtx, cancelD := context.WithCancel(ctx)
+	defer cancelD()
+	go func() { _ = d.Run(dCtx) }()
+
+	root, err := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		Mode:        store.RunModeTeam,
+		Goal:        "audit agy_hook.go",
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Notify()
+
+	waitSwarmCondition(t, 5*time.Second, "team lead self-close preserves full Turn 2 output", func() bool {
+		cur, gerr := st.GetRun(ctx, root.ID)
+		return gerr == nil && cur.Status == store.RunDone && cur.Output == "LEAD FINAL SYNTHESIS INTACT" && len(cur.Turns) == 2
+	})
+	peers, _ := st.ListTeamPeers(ctx, root.ID)
+	for _, p := range peers {
+		if p.Status != store.RunDone {
+			t.Fatalf("expected all peers done after lead self-close, got %s=%s", p.ID, p.Status)
+		}
+	}
+}

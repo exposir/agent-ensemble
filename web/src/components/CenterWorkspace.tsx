@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../lib/utils、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
-// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor 系统自动唤醒判定、summarizeSystemWakePrompt 摘要、extractWrappedHumanPrompt 忙时入箱人类消息拆壳、内联附件渲染与多轮协作工作台容器组件（系统唤醒上下文默认折叠，归档家族完整只读视图）
+// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor 系统自动唤醒判定、summarizeSystemWakePrompt 摘要、extractWrappedHumanPrompt 忙时入箱人类消息拆壳、内联附件渲染与多轮协作工作台容器组件（系统唤醒上下文默认折叠，归档家族完整只读视图，轮次元信息按深度回落展示默认 Agent/模型）
 // [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线（人类轮次默认展开、系统唤醒紧凑折叠可展开）、附件缩略图与差异落地，主滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -15,6 +15,8 @@ import {
   isTerminalStatus,
   mergeRunScope,
   resolveRootRun,
+  runAgentLabel,
+  runModelLabel,
 } from "../lib/utils";
 import {
   useEnsembleStore,
@@ -515,8 +517,8 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         <span>{curRun.id}</span>
                         <span>·</span>
                         <span>
-                          {curRun.agent_cli || "claude"} /{" "}
-                          {curRun.model || "group/deepseek1214"}
+                          {runAgentLabel(curRun)} /{" "}
+                          {runModelLabel(curRun)}
                         </span>
                         <span>·</span>
                         <span>{sandboxBadge}</span>
