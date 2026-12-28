@@ -3361,4 +3361,139 @@ describe("Agent Ensemble Nova UI", () => {
     );
     expect(screen.queryByTestId("turn-prompt-2")).not.toBeInTheDocument();
   });
+
+  it("unwraps busy-queued human follow-up prompts and aggregates team family cost in TopBar for root sessions", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const wrappedPrompt = [
+      "### Swarm Gateway — Human Follow-up (Read-Only)",
+      "Do NOT launch workers, message peers, or modify tasks/board.",
+      "",
+      "### Team Roster",
+      "- peer-1 [peer, status=running, turns=1]",
+      "",
+      "### Incoming Human Message",
+      "- [#1 message | direct -> you] human:",
+      "  现在进展到哪了？简短汇报一下当前工蜂状态。",
+      "",
+      "Answer concisely for the human from verified state, then end this turn back to `idle`.",
+    ].join("\n");
+    const gwRoot = {
+      id: "run_gw_cost",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "无组长蜂群 (2工蜂 · 自动)",
+      goal: "Rust 动态调研",
+      status: "done" as const,
+      priority: 70,
+      cost_usd: 1.26,
+      input_tokens: 21000,
+      output_tokens: 6000,
+      duration_ms: 60000,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      turns: [
+        { seq: 1, prompt: "Rust 动态调研", output: "已启动 2 名工蜂", created_by: "human", created_at: now },
+        { seq: 2, prompt: wrappedPrompt, output: "两名工蜂运行中", created_by: "human", created_at: now },
+      ],
+    };
+    const gwPeer1 = {
+      id: "run_gw_p1",
+      project_id: "proj_1",
+      parent_run_id: "run_gw_cost",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-1",
+      goal: "worker 1",
+      status: "done" as const,
+      priority: 70,
+      cost_usd: 7.99,
+      input_tokens: 200000,
+      output_tokens: 20000,
+      duration_ms: 120000,
+      created_by: "run_gw_cost",
+      created_at: now,
+      updated_at: now,
+    };
+    const gwPeer2 = {
+      id: "run_gw_p2",
+      project_id: "proj_1",
+      parent_run_id: "run_gw_cost",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-2",
+      goal: "worker 2",
+      status: "done" as const,
+      priority: 70,
+      cost_usd: 5.89,
+      input_tokens: 180000,
+      output_tokens: 16000,
+      duration_ms: 100000,
+      created_by: "run_gw_cost",
+      created_at: now,
+      updated_at: now,
+    };
+    const ov = { ...base, runs: [...base.runs, gwRoot, gwPeer1, gwPeer2] };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") {
+        return { ok: true, json: async () => ov };
+      }
+      if (url.startsWith("/api/runs/run_gw_cost")) {
+        return {
+          ok: true,
+          json: async () =>
+            url.includes("family=1")
+              ? { run: gwRoot, family_runs: [gwRoot, gwPeer1, gwPeer2], tasks: [], posts: [] }
+              : gwRoot,
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    useEnsembleStore.setState({ viewMode: "workspace" });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().overview.runs).toHaveLength(ov.runs.length),
+    );
+    const sidebar = document.querySelector("aside")!;
+    const btn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("无组长蜂群 (2工蜂 · 自动)"),
+    )!;
+    fireEvent.click(btn);
+    await waitFor(() =>
+      expect(useEnsembleStore.getState().selectedRunId).toBe("run_gw_cost"),
+    );
+
+    // Wrapped busy-queued human turn shows ONLY the clean human message; English system wrapper stays collapsed.
+    expect(await screen.findByTestId("turn-prompt-2")).toHaveTextContent(
+      "现在进展到哪了？简短汇报一下当前工蜂状态。",
+    );
+    expect(screen.getByTestId("turn-prompt-2")).not.toHaveTextContent(
+      "Do NOT launch workers",
+    );
+    expect(screen.queryByTestId("wrapped-context-body-2")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("wrapped-context-toggle-2"));
+    expect(screen.getByTestId("wrapped-context-body-2")).toHaveTextContent(
+      "Do NOT launch workers",
+    );
+
+    // TopBar shows team total spend ($15.14) with breakdown tooltip on the root session.
+    const topCost = screen.getByTestId("topbar-cost");
+    expect(topCost).toHaveTextContent("整队 $15.14");
+    expect(topCost).toHaveAttribute(
+      "title",
+      "整队总计 $15.14（入口 $1.26 + 2 名成员 $13.88）",
+    );
+
+    // Selecting a child worker switches TopBar back to that individual worker's cost ($7.99).
+    useEnsembleStore.getState().selectRun("run_gw_p1");
+    await waitFor(() =>
+      expect(screen.getByTestId("topbar-cost")).toHaveTextContent("$7.99"),
+    );
+    expect(screen.getByTestId("topbar-cost")).not.toHaveTextContent("整队");
+  });
 });

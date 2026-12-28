@@ -177,8 +177,26 @@ export function TopBar({
       { id: "board", label: "看板", icon: Kanban },
     ];
 
-  const totalTokens =
-    (curRun?.input_tokens || 0) + (curRun?.output_tokens || 0);
+  const showFamilyMetrics = Boolean(
+    curRun && curRun.depth === 0 && teamPeers.length > 1,
+  );
+  const totalTokens = showFamilyMetrics
+    ? teamPeers.reduce(
+        (sum, m) => sum + (m.input_tokens || 0) + (m.output_tokens || 0),
+        0,
+      )
+    : (curRun?.input_tokens || 0) + (curRun?.output_tokens || 0);
+  const displayCost = showFamilyMetrics
+    ? teamPeers.reduce((sum, m) => sum + (m.cost_usd || 0), 0)
+    : curRun?.cost_usd || 0;
+  const workerCount = showFamilyMetrics
+    ? teamPeers.filter((m) => m.depth > 0).length
+    : 0;
+  const rootOwnCost = curRun?.cost_usd || 0;
+  const workerCost = Math.max(0, displayCost - rootOwnCost);
+  const costTooltip = showFamilyMetrics
+    ? `整队总计 $${displayCost.toFixed(2)}（${curRun?.mode === "swarm" ? "入口" : "组长"} $${rootOwnCost.toFixed(2)} + ${workerCount} 名成员 $${workerCost.toFixed(2)}）`
+    : undefined;
 
   return (
     <header className="nova-titlebar flex h-[43px] shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-3 select-none">
@@ -304,9 +322,15 @@ export function TopBar({
               <span>{curRun.turns.length} 轮</span>
             )}
             {curRun.duration_ms > 0 && <span>{fmtDur(curRun.duration_ms)}</span>}
-            {totalTokens > 0 && <span>{fmtTok(totalTokens)}</span>}
-            {curRun.cost_usd > 0 && (
-              <span>${curRun.cost_usd.toFixed(2)}</span>
+            {totalTokens > 0 && (
+              <span data-testid="topbar-tokens" title={costTooltip}>
+                {fmtTok(totalTokens)}
+              </span>
+            )}
+            {displayCost > 0 && (
+              <span data-testid="topbar-cost" title={costTooltip}>
+                {showFamilyMetrics ? `整队 $${displayCost.toFixed(2)}` : `$${displayCost.toFixed(2)}`}
+              </span>
             )}
           </div>
         )}

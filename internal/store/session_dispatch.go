@@ -626,6 +626,12 @@ func (s *Store) LaunchSwarmWorkers(ctx context.Context, rootRunID string, worker
 		}
 		created = append(created, w)
 	}
+	if root.Label == "" || root.Label == "无组长蜂群（网关自动编队）" {
+		newLabel := fmt.Sprintf("无组长蜂群 (%d工蜂 · 自动)", workers)
+		if _, err := tx.ExecContext(ctx, `UPDATE runs SET label=?, updated_at=? WHERE id=?`, newLabel, nowStr, root.ID); err != nil {
+			return nil, nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, nil, err
 	}

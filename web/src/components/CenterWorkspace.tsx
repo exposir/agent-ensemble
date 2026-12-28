@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../lib/utils、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
-// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor 系统自动唤醒判定、summarizeSystemWakePrompt 摘要、内联附件渲染与多轮协作工作台容器组件（系统唤醒上下文默认折叠，归档家族完整只读视图）
+// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor 系统自动唤醒判定、summarizeSystemWakePrompt 摘要、extractWrappedHumanPrompt 忙时入箱人类消息拆壳、内联附件渲染与多轮协作工作台容器组件（系统唤醒上下文默认折叠，归档家族完整只读视图）
 // [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线（人类轮次默认展开、系统唤醒紧凑折叠可展开）、附件缩略图与差异落地，主滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -74,6 +74,47 @@ export function summarizeSystemWakePrompt(
   else if (actor.startsWith("peer:")) kind = "同伴质询上下文";
   else if (actor.startsWith("schedule:")) kind = "定时巡航上下文";
   return `系统自动注入${kind} · ${formatPromptSize(raw)}`;
+}
+
+// extractWrappedHumanPrompt unwraps busy-queued human follow-up messages that the daemon wrapped
+// in a system roster/taskboard template (`### Swarm Gateway — Human Follow-up` or `### Team Roster`)
+// so the user's bubble displays their actual message cleanly while tucking the system wrapper away.
+export function extractWrappedHumanPrompt(
+  raw: string,
+): { humanText: string; systemContext: string } | null {
+  const trimmed = (raw || "").trim();
+  if (
+    !trimmed.startsWith("### Swarm Gateway — Human Follow-up") &&
+    !trimmed.startsWith("### Team Roster")
+  ) {
+    return null;
+  }
+  const headingRe = /^### Incoming (?:Human|Peer) Messages?\s*$/m;
+  const match = headingRe.exec(trimmed);
+  if (!match) return null;
+  let section = trimmed.slice(match.index + match[0].length);
+  const nextSection = section.search(/\n### /);
+  if (nextSection >= 0) section = section.slice(0, nextSection);
+  const footerRe =
+    /\n\n(?:Answer concisely|Respond directly|If the human|Do NOT )/m;
+  const footerIdx = section.search(footerRe);
+  if (footerIdx >= 0) section = section.slice(0, footerIdx);
+
+  const lines = section.trim().split("\n");
+  const bodies: string[] = [];
+  let cur: string[] = [];
+  for (const line of lines) {
+    if (/^- \[#\d+ [^\]]+\].*:\s*$/.test(line)) {
+      if (cur.length > 0) bodies.push(cur.join("\n").trim());
+      cur = [];
+      continue;
+    }
+    cur.push(line.startsWith("  ") ? line.slice(2) : line);
+  }
+  if (cur.length > 0) bodies.push(cur.join("\n").trim());
+  const humanText = bodies.filter(Boolean).join("\n\n").trim();
+  if (!humanText) return null;
+  return { humanText, systemContext: trimmed };
 }
 
 export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
@@ -446,7 +487,15 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                             : "blue";
                 const turnToks =
                   (t.input_tokens || 0) + (t.output_tokens || 0);
-                const parsedPrompt = extractAttachmentsFromPrompt(t.prompt || "");
+                const wrappedHuman = !systemWake
+                  ? extractWrappedHumanPrompt(t.prompt || "")
+                  : null;
+                const parsedPrompt = extractAttachmentsFromPrompt(
+                  wrappedHuman ? wrappedHuman.humanText : t.prompt || "",
+                );
+                const wrappedContextExpanded = Boolean(
+                  expandedSystemPrompts[`${promptKey}:ctx`],
+                );
                 const sandboxBadge = isSwarmGatewayRun(curRun)
                   ? "readonly"
                   : curRun.sandbox_mode || "worktree";
@@ -503,6 +552,35 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                             {parsedPrompt.cleanText}
                           </div>
                         )}
+                      {wrappedHuman && (
+                        <div className="mt-2">
+                          <button
+                            type="button"
+                            data-testid={`wrapped-context-toggle-${seq}`}
+                            aria-expanded={wrappedContextExpanded}
+                            onClick={() =>
+                              toggleSystemPrompt(`${promptKey}:ctx`)
+                            }
+                            className="flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1 text-left transition-colors hover:border-[var(--border-strong)]"
+                          >
+                            <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-[var(--subtle-foreground)]">
+                              系统附带忙时入箱上下文 ·{" "}
+                              {formatPromptSize(wrappedHuman.systemContext)}
+                            </span>
+                            <span className="shrink-0 text-[10.5px] font-medium text-[var(--blue)]">
+                              {wrappedContextExpanded ? "收起" : "展开上下文"}
+                            </span>
+                          </button>
+                          {wrappedContextExpanded && (
+                            <div
+                              data-testid={`wrapped-context-body-${seq}`}
+                              className="mt-1.5 whitespace-pre-wrap break-words rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 font-mono text-[11px] leading-relaxed text-[var(--muted-foreground)]"
+                            >
+                              {wrappedHuman.systemContext}
+                            </div>
+                          )}
+                        </div>
+                      )}
                       {(!systemWake || promptExpanded) &&
                         parsedPrompt.attachments.length > 0 && (
                         <div

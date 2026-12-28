@@ -105,6 +105,10 @@ func TestLaunchSwarmWorkersOneShotIdempotentAndValidated(t *testing.T) {
 	if len(workers) != 2 || len(tasks) != 2 {
 		t.Fatalf("LaunchSwarmWorkers clamp(0)=2 / seeded tasks = workers:%d tasks:%d", len(workers), len(tasks))
 	}
+	updatedAutoRoot, _ := st.GetRun(ctx, autoRoot.ID)
+	if updatedAutoRoot.Label != "无组长蜂群 (2工蜂 · 自动)" {
+		t.Fatalf("auto root label after launch = %q, want %q", updatedAutoRoot.Label, "无组长蜂群 (2工蜂 · 自动)")
+	}
 	for i, w := range workers {
 		if w.Label != fmt.Sprintf("peer-%d", i+1) {
 			t.Fatalf("unexpected worker label: %q", w.Label)
