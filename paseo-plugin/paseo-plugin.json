@@ -1,0 +1,15 @@
+{
+  "id": "agent-ensemble",
+  "name": "Agent Ensemble",
+  "description": "Monitor and command your local Agent Ensemble teams and leaderless swarms from Paseo desktop and mobile.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "Agent Ensemble",
+      "description": "在 Paseo 桌面端与手机端实时监控并远程操控本机 Agent Ensemble 团队与无组长蜂群。"
+    }
+  }
+}

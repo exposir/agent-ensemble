@@ -1,0 +1,877 @@
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import type { Approval, OverviewData, Project, Run } from "../shared/contracts";
+
+const helpersUrl = new URL("../shared/helpers.ts", import.meta.url).href;
+const helpers = (await import(helpersUrl)) as typeof import("../shared/helpers");
+const markdownUrl = new URL("../shared/markdown.ts", import.meta.url).href;
+const markdown = (await import(markdownUrl)) as typeof import("../shared/markdown");
+const contractsUrl = new URL("../shared/contracts.ts", import.meta.url).href;
+const contracts = (await import(contractsUrl)) as typeof import("../shared/contracts");
+
+const {
+  extractCleanTurnPrompt,
+  extractRunConclusion,
+  formatDurationShort,
+  formatRelativeTime,
+  formatTokensCompact,
+  formatTurnTitle,
+  formatUsd,
+  getSwarmDeliverLabel,
+  groupRunFamilies,
+  isActiveStatus,
+  isSwarmDeliverSettled,
+  isTerminalStatus,
+  matchProjectByDirectory,
+  normalizePath,
+  resetIncompatibleModel,
+  runDisplayAgent,
+  runDisplayModel,
+  sortProjectsByActivity,
+  summarizeMemberProgress,
+  summarizeProjectActivity,
+  summarizeTaskProgress,
+} = helpers;
+
+function makeRun(input: Partial<Run> & { id: string }): Run {
+  const base: Run = {
+    id: input.id,
+    project_id: "proj-1",
+    depth: 0,
+    goal: "",
+    status: "running",
+    priority: 50,
+    cost_usd: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    duration_ms: 0,
+    created_by: "human",
+    created_at: "2026-12-28T00:00:00.000Z",
+    updated_at: "2026-12-28T00:00:00.000Z",
+  };
+  return { ...base, ...input };
+}
+
+function makeProject(input: Partial<Project> & { id: string; name: string; path: string }): Project {
+  const base: Project = {
+    id: input.id,
+    name: input.name,
+    path: input.path,
+    default_agent: "claude",
+    default_model: "group/deepseek1214",
+    sandbox_mode: "worktree",
+    max_parallel: 4,
+    max_depth: 3,
+    max_budget_usd: 0,
+    budget_used_usd: 0,
+  };
+  return { ...base, ...input };
+}
+
+function makeApproval(input: Partial<Approval> & { id: string; title: string; status: string }): Approval {
+  const base: Approval = {
+    id: input.id,
+    title: input.title,
+    status: input.status,
+    category: "",
+    context: "",
+    created_at: "2026-12-28T00:00:00.000Z",
+  };
+  return { ...base, ...input };
+}
+
+function makeOverview(input: Partial<OverviewData> = {}): OverviewData {
+  return {
+    approval_mode: "auto",
+    stats: {
+      projects: 0,
+      pending_runs: 0,
+      running_runs: 0,
+      idle_runs: 0,
+      waiting_runs: 0,
+      done_runs: 0,
+      failed_runs: 0,
+      pending_approvals: 0,
+      total_posts: 0,
+      open_tasks: 0,
+      enabled_schedules: 0,
+      archived_runs: 0,
+      total_spend_usd: 0,
+    },
+    projects: [],
+    runs: [],
+    archived_runs: [],
+    approvals: [],
+    posts: [],
+    tasks: [],
+    live_headlines: {},
+    ...input,
+  };
+}
+
+test("matchProjectByDirectory matches exact and nested workspace paths with longest prefix", () => {
+  const repo = makeProject({ id: "p-repo", name: "repo", path: "/Users/dev/repo" });
+  const worktrees = makeProject({ id: "p-wt", name: "worktrees", path: "/Users/dev/repo/worktrees" });
+  const other = makeProject({ id: "p-other", name: "other", path: "/Users/dev/other" });
+  const projects = [repo, worktrees, other];
+
+  assert.equal(matchProjectByDirectory(projects, "/Users/dev/repo")?.id, "p-repo");
+  assert.equal(matchProjectByDirectory(projects, "/Users/dev/repo/")?.id, "p-repo");
+  assert.equal(matchProjectByDirectory(projects, "/Users/dev/repo/sub/dir")?.id, "p-repo");
+  assert.equal(matchProjectByDirectory(projects, "/Users/dev/repo/worktrees/feature-x")?.id, "p-wt");
+  assert.equal(matchProjectByDirectory(projects, "/Users/dev/repository"), null);
+  assert.equal(matchProjectByDirectory(projects, "/Users/dev/unknown"), null);
+  assert.equal(matchProjectByDirectory(projects, undefined), null);
+  assert.equal(matchProjectByDirectory(projects, ""), null);
+  assert.equal(matchProjectByDirectory([], "/Users/dev/repo"), null);
+});
+
+test("matchProjectByDirectory normalizes backslashes and trailing slashes", () => {
+  const win = makeProject({ id: "p-win", name: "win", path: "C:\\dev\\repo\\" });
+  assert.equal(matchProjectByDirectory([win], "C:\\dev\\repo\\sub")?.id, "p-win");
+  assert.equal(matchProjectByDirectory([win], "C:/dev/repo/sub")?.id, "p-win");
+  assert.equal(matchProjectByDirectory([win], "C:/dev/other"), null);
+});
+
+test("groupRunFamilies groups root and children with totals and settled state", () => {
+  const root = makeRun({
+    id: "root-1",
+    mode: "swarm",
+    label: "蜂群A",
+    status: "running",
+    cost_usd: 1,
+    input_tokens: 1000,
+    output_tokens: 500,
+    updated_at: "2026-12-28T02:00:00.000Z",
+  });
+  const childB = makeRun({
+    id: "child-b",
+    parent_run_id: "root-1",
+    depth: 1,
+    label: "B",
+    status: "pending",
+    cost_usd: 2,
+    input_tokens: 200,
+    output_tokens: 100,
+  });
+  const childA = makeRun({
+    id: "child-a",
+    parent_run_id: "root-1",
+    depth: 1,
+    label: "A",
+    status: "done",
+    cost_usd: 0.5,
+    input_tokens: 50,
+    output_tokens: 50,
+  });
+
+  const groups = groupRunFamilies([root, childB, childA]);
+  assert.equal(groups.length, 1);
+  const group = groups[0];
+  assert.equal(group.root.id, "root-1");
+  assert.deepEqual(
+    group.children.map((c) => c.id),
+    ["child-a", "child-b"],
+  );
+  assert.equal(group.activeCount, 2);
+  assert.equal(group.totalCostUsd, 3.5);
+  assert.equal(group.totalTokens, 1900);
+  assert.equal(group.settled, false);
+});
+
+test("groupRunFamilies marks family settled only when every member is terminal", () => {
+  const root = makeRun({ id: "root-1", status: "done", updated_at: "2026-12-28T01:00:00.000Z" });
+  const doneChild = makeRun({ id: "child-1", parent_run_id: "root-1", depth: 1, status: "done" });
+  assert.equal(groupRunFamilies([root, doneChild])[0].settled, true);
+
+  const runningChild = makeRun({ id: "child-2", parent_run_id: "root-1", depth: 1, status: "running" });
+  assert.equal(groupRunFamilies([root, runningChild])[0].settled, false);
+});
+
+test("groupRunFamilies filters by project and sorts active families first then by recency", () => {
+  const activeOld = makeRun({ id: "r-active-old", status: "running", updated_at: "2026-12-28T01:00:00.000Z" });
+  const idleNew = makeRun({ id: "r-idle-new", status: "done", updated_at: "2026-12-28T05:00:00.000Z" });
+  const idleOlder = makeRun({ id: "r-idle-old", status: "failed", updated_at: "2026-12-28T02:00:00.000Z" });
+  const otherProject = makeRun({ id: "r-other", project_id: "proj-2", status: "running" });
+
+  const all = groupRunFamilies([activeOld, idleNew, idleOlder, otherProject]);
+  assert.deepEqual(
+    all.map((g) => g.root.id),
+    ["r-active-old", "r-other", "r-idle-new", "r-idle-old"],
+  );
+
+  const filtered = groupRunFamilies([activeOld, idleNew, idleOlder, otherProject], "proj-1");
+  assert.deepEqual(
+    filtered.map((g) => g.root.id),
+    ["r-active-old", "r-idle-new", "r-idle-old"],
+  );
+});
+
+test("groupRunFamilies promotes a child whose parent is absent to its own family", () => {
+  const orphan = makeRun({ id: "orphan", parent_run_id: "missing-root", depth: 1, status: "done" });
+  const groups = groupRunFamilies([orphan]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].root.id, "orphan");
+  assert.equal(groups[0].children.length, 0);
+});
+
+test("summarizeProjectActivity reports active runs and pending approvals for matched workspace", () => {
+  const project = makeProject({ id: "p1", name: "repo", path: "/dev/repo" });
+  const overview = makeOverview({
+    projects: [project],
+    runs: [
+      makeRun({ id: "r1", project_id: "p1", status: "running" }),
+      makeRun({ id: "r2", project_id: "p1", status: "done" }),
+      makeRun({ id: "r3", project_id: "p1", status: "waiting_approval" }),
+      makeRun({ id: "r4", project_id: "p2", status: "running" }),
+    ],
+    approvals: [
+      makeApproval({ id: "a1", project_id: "p1", title: "push", status: "pending" }),
+      makeApproval({ id: "a2", project_id: "p1", title: "push", status: "approved" }),
+      makeApproval({ id: "a3", project_id: "p2", title: "push", status: "pending" }),
+    ],
+  });
+
+  const hit = summarizeProjectActivity(overview, "/dev/repo/worktree-1");
+  assert.equal(hit.project?.id, "p1");
+  assert.equal(hit.activeRuns, 2);
+  assert.equal(hit.pendingApprovals, 1);
+
+  const miss = summarizeProjectActivity(overview, "/dev/elsewhere");
+  assert.equal(miss.project, null);
+  assert.equal(miss.activeRuns, 0);
+  assert.equal(miss.pendingApprovals, 0);
+
+  const none = summarizeProjectActivity(undefined, "/dev/repo");
+  assert.equal(none.project, null);
+  assert.equal(none.activeRuns, 0);
+  assert.equal(none.pendingApprovals, 0);
+});
+
+test("isSwarmDeliverSettled requires swarm mode and every family member terminal", () => {
+  const swarmRoot = makeRun({ id: "root", mode: "swarm", status: "done" });
+  const doneChild = makeRun({ id: "c1", parent_run_id: "root", depth: 1, status: "done" });
+  const runningChild = makeRun({ id: "c2", parent_run_id: "root", depth: 1, status: "running" });
+
+  assert.equal(isSwarmDeliverSettled(swarmRoot, [doneChild]), true);
+  assert.equal(isSwarmDeliverSettled(swarmRoot, [doneChild, runningChild]), false);
+  assert.equal(isSwarmDeliverSettled(makeRun({ id: "root", mode: "swarm", status: "running" }), [doneChild]), false);
+  assert.equal(isSwarmDeliverSettled(makeRun({ id: "root", mode: "team", status: "done" }), [doneChild]), false);
+  assert.equal(isSwarmDeliverSettled(makeRun({ id: "root", status: "done" }), []), false);
+});
+
+test("getSwarmDeliverLabel reflects deliver mode and settled state", () => {
+  assert.equal(getSwarmDeliverLabel("gateway", false), "只读问入口");
+  assert.equal(getSwarmDeliverLabel("gateway", true), "问入口/补查");
+  assert.equal(getSwarmDeliverLabel("blackboard", false), "投递黑板");
+  assert.equal(getSwarmDeliverLabel("blackboard", true), "投递黑板");
+});
+
+test("resetIncompatibleModel clears models that cannot run on the next agent", () => {
+  assert.equal(resetIncompatibleModel("", "group/deepseek1214"), "");
+  assert.equal(resetIncompatibleModel("", "claude-sonnet-4-6"), "");
+  assert.equal(resetIncompatibleModel("", "gpt-5.4"), "");
+  assert.equal(resetIncompatibleModel("agy", "group/deepseek1214"), "");
+  assert.equal(resetIncompatibleModel("", "gemini-4-neon-high"), "gemini-4-neon-high");
+  assert.equal(resetIncompatibleModel("agy", "gemini-4-neon-high"), "gemini-4-neon-high");
+
+  assert.equal(resetIncompatibleModel("claude", "gemini-4-neon-high"), "");
+  assert.equal(resetIncompatibleModel("claude", "gpt-5.4"), "");
+  assert.equal(resetIncompatibleModel("claude", "group/deepseek1214"), "group/deepseek1214");
+  assert.equal(resetIncompatibleModel("claude", "claude-sonnet-4-6"), "claude-sonnet-4-6");
+
+  assert.equal(resetIncompatibleModel("codex", "gemini-4-neon-high"), "");
+  assert.equal(resetIncompatibleModel("codex", "claude-sonnet-4-6"), "");
+  assert.equal(resetIncompatibleModel("codex", "gpt-5.4"), "gpt-5.4");
+
+  assert.equal(resetIncompatibleModel("claude", "GEMINI-4-NEON-HIGH"), "");
+  assert.equal(resetIncompatibleModel("", "Group/DeepSeek1214"), "");
+  assert.equal(resetIncompatibleModel("pi", "gemini-4-neon-high"), "gemini-4-neon-high");
+});
+
+test("formatTokensCompact abbreviates token counts", () => {
+  assert.equal(formatTokensCompact(0), "0");
+  assert.equal(formatTokensCompact(-10), "0");
+  assert.equal(formatTokensCompact(Number.NaN), "0");
+  assert.equal(formatTokensCompact(999), "999");
+  assert.equal(formatTokensCompact(1000), "1.0k");
+  assert.equal(formatTokensCompact(1500), "1.5k");
+  assert.equal(formatTokensCompact(12_345), "12.3k");
+  assert.equal(formatTokensCompact(1_000_000), "1.0M");
+  assert.equal(formatTokensCompact(2_345_678), "2.3M");
+});
+
+test("formatUsd formats zero, sub-cent, and regular costs", () => {
+  assert.equal(formatUsd(0), "$0.00");
+  assert.equal(formatUsd(-1), "$0.00");
+  assert.equal(formatUsd(Number.NaN), "$0.00");
+  assert.equal(formatUsd(0.0012), "$0.0012");
+  assert.equal(formatUsd(0.01), "$0.01");
+  assert.equal(formatUsd(1.5), "$1.50");
+  assert.equal(formatUsd(12.5), "$12.50");
+});
+
+test("status helpers classify active, terminal, and idle states", () => {
+  for (const status of ["pending", "claimed", "running", "verifying", "waiting_approval"]) {
+    assert.equal(isActiveStatus(status), true, status);
+  }
+  for (const status of ["done", "failed", "cancelled", "idle"]) {
+    assert.equal(isActiveStatus(status), false, status);
+  }
+  for (const status of ["done", "failed", "cancelled"]) {
+    assert.equal(isTerminalStatus(status), true, status);
+  }
+  for (const status of ["pending", "running", "idle", "waiting_approval"]) {
+    assert.equal(isTerminalStatus(status), false, status);
+  }
+});
+
+test("runDisplayAgent and runDisplayModel fall back by depth and honor overrides", () => {
+  assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 0 })), "agy");
+  assert.equal(runDisplayModel(makeRun({ id: "r", depth: 0 })), "gemini-4-neon-high");
+  assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 1 })), "claude");
+  assert.equal(runDisplayModel(makeRun({ id: "r", depth: 1 })), "group/deepseek1214");
+  assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 0, agent_cli: " codex " })), "codex");
+  assert.equal(runDisplayModel(makeRun({ id: "r", depth: 0, model: "  " })), "gemini-4-neon-high");
+  assert.equal(runDisplayModel(makeRun({ id: "r", depth: 1, model: "claude-sonnet-4-6" })), "claude-sonnet-4-6");
+});
+
+test("normalizePath collapses backslashes and trailing slashes", () => {
+  assert.equal(normalizePath(undefined), "");
+  assert.equal(normalizePath(null), "");
+  assert.equal(normalizePath(""), "");
+  assert.equal(normalizePath("/a/b///"), "/a/b");
+  assert.equal(normalizePath("C:\\a\\b\\"), "C:/a/b");
+});
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const ROOT = resolve(TEST_DIR, "..");
+const CLIENT_DIR = join(ROOT, "client");
+const SHARED_DIR = join(ROOT, "shared");
+const CLIENT_ENTRY = join(ROOT, "index.client.tsx");
+
+function collectSourceFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    if (statSync(full).isDirectory()) files.push(...collectSourceFiles(full));
+    else if (/\.(ts|tsx)$/.test(entry)) files.push(full);
+  }
+  return files;
+}
+
+const clientFiles = [CLIENT_ENTRY, ...collectSourceFiles(CLIENT_DIR)];
+
+const DOM_POLLUTION_PATTERN =
+  /document\.|window\.|localStorage|navigator\.|<(div|span|p|a|button|input|textarea|select|option|form|label|img|svg|path|canvas|video|audio|ul|ol|li|h[1-6]|table|thead|tbody|tr|td|th|section|article|header|footer|main|nav|aside|pre|code|strong|em|br|hr)[ />]|<\/[a-z]+>|className=|onClick=/;
+
+test("client bundle has zero DOM/HTML pollution", () => {
+  assert.ok(clientFiles.length >= 9, "expected client source files to be present");
+  const hits: string[] = [];
+  for (const file of clientFiles) {
+    const lines = readFileSync(file, "utf8").split("\n");
+    lines.forEach((line, index) => {
+      const match = DOM_POLLUTION_PATTERN.exec(line);
+      if (match) hits.push(`${relative(ROOT, file)}:${index + 1}: ${match[0]}`);
+    });
+  }
+  assert.deepEqual(hits, []);
+});
+
+const ALLOWED_BARE_IMPORTS = new Set([
+  "react",
+  "react-native",
+  "@tanstack/react-query",
+  "zod",
+  "@getpaseo/plugin",
+  "@getpaseo/plugin/client",
+  "@getpaseo/plugin/client/ui",
+]);
+
+function extractImportSpecifiers(source: string): string[] {
+  const specs: string[] = [];
+  const pattern = /\bfrom\s+["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)|\bimport\s+["']([^"']+)["']/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const spec = match[1] ?? match[2] ?? match[3];
+    if (spec) specs.push(spec);
+  }
+  return specs;
+}
+
+test("client bundle imports stay inside allowed RN/shared boundaries", () => {
+  const violations: string[] = [];
+  for (const file of clientFiles) {
+    const source = readFileSync(file, "utf8");
+    const rel = relative(ROOT, file);
+    for (const spec of extractImportSpecifiers(source)) {
+      if (spec.startsWith("node:")) {
+        violations.push(`${rel}: node builtin import ${spec}`);
+        continue;
+      }
+      if (spec.includes("server/") || spec.startsWith("../server") || spec.startsWith("./server")) {
+        violations.push(`${rel}: server import ${spec}`);
+        continue;
+      }
+      if (spec.startsWith("lucide-react-native") || spec.startsWith("react-native-svg")) {
+        violations.push(`${rel}: forbidden UI package ${spec}`);
+        continue;
+      }
+      if (spec.startsWith(".")) {
+        const resolved = resolve(dirname(file), spec);
+        const inClient = resolved === CLIENT_DIR || resolved.startsWith(CLIENT_DIR + sep);
+        const inShared = resolved === SHARED_DIR || resolved.startsWith(SHARED_DIR + sep);
+        if (!inClient && !inShared) {
+          violations.push(`${rel}: relative import escapes client/shared: ${spec}`);
+        }
+        continue;
+      }
+      if (!ALLOWED_BARE_IMPORTS.has(spec)) {
+        violations.push(`${rel}: forbidden package import ${spec}`);
+      }
+    }
+  }
+  assert.deepEqual(violations, []);
+});
+
+test("every Text element sets explicit color and fontSize", () => {
+  const problems: string[] = [];
+  const textTag = /<Text\b[\s\S]*?>/g;
+  for (const file of clientFiles) {
+    const source = readFileSync(file, "utf8");
+    let match: RegExpExecArray | null;
+    while ((match = textTag.exec(source)) !== null) {
+      const tag = match[0];
+      if (!/\bcolor\s*:/.test(tag) || !/\bfontSize\s*:/.test(tag)) {
+        const line = source.slice(0, match.index).split("\n").length;
+        problems.push(`${relative(ROOT, file)}:${line}`);
+      }
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+const STANDARD_LUCIDE_ICONS = new Set([
+  "Hexagon",
+  "Bot",
+  "Play",
+  "Square",
+  "RefreshCw",
+  "Check",
+  "X",
+  "Send",
+  "Layers",
+  "ShieldAlert",
+  "Settings",
+  "Plus",
+  "ChevronLeft",
+  "ChevronRight",
+  "ChevronDown",
+  "Archive",
+]);
+
+test("all Lucide icon names are standard icons", () => {
+  const problems: string[] = [];
+  const iconPatterns = [
+    /\bicon\s*[=:]\s*["']([A-Za-z0-9]+)["']/g,
+    /<Icon\b[^>]*\bname\s*=\s*["']([A-Za-z0-9]+)["']/g,
+  ];
+  for (const file of clientFiles) {
+    const source = readFileSync(file, "utf8");
+    for (const pattern of iconPatterns) {
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(source)) !== null) {
+        const icon = match[1];
+        if (!STANDARD_LUCIDE_ICONS.has(icon)) {
+          problems.push(`${relative(ROOT, file)}: ${icon}`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test("runDisplayAgent infers claude for legacy depth-0 deepseek runs and extracts conclusion/progress", () => {
+  const legacyRoot = makeRun({
+    id: "legacy-1",
+    depth: 0,
+    agent_cli: "",
+    model: "group/deepseek1214",
+    output: "根级最终结论",
+    turns: [
+      { seq: 1, prompt: "派发", created_by: "human", output: "已派发 2 工蜂", created_at: "" },
+      { seq: 2, prompt: "### Swarm Quiescence", created_by: "team-quiesced", output: "最终去重汇总结论", created_at: "" },
+    ],
+  });
+  assert.equal(runDisplayAgent(legacyRoot), "claude");
+  assert.equal(extractRunConclusion(legacyRoot), "最终去重汇总结论");
+  assert.equal(formatTurnTitle(legacyRoot.turns![1]), "全队收敛汇总");
+  assert.deepEqual(
+    summarizeTaskProgress([
+      { id: "t1", root_run_id: "r", project_id: "p", title: "A", status: "done", priority: 50, created_by: "", updated_at: "" },
+      { id: "t2", root_run_id: "r", project_id: "p", title: "B", status: "in_progress", priority: 50, created_by: "", updated_at: "" },
+    ]),
+    { total: 2, done: 1, inProgress: 1, open: 0, failed: 0 },
+  );
+  assert.deepEqual(
+    summarizeMemberProgress([
+      makeRun({ id: "r1", status: "done" }),
+      makeRun({ id: "r2", status: "running" }),
+    ]),
+    { total: 2, done: 1, active: 1, idle: 0, failed: 0 },
+  );
+  assert.equal(
+    extractCleanTurnPrompt({
+      seq: 2,
+      prompt: "### Swarm Gateway — Human Follow-up\nHuman follow-up:\n帮我补查一下模块 C",
+      created_by: "human",
+      created_at: "",
+    }),
+    "帮我补查一下模块 C",
+  );
+  assert.equal(extractCleanTurnPrompt({ seq: 2, prompt: "sys", created_by: "team-quiesced", created_at: "" }), "");
+  const now = Date.parse("2026-12-28T12:00:00Z");
+  assert.equal(formatRelativeTime("2026-12-28T11:59:30Z", now), "刚刚");
+  assert.equal(formatRelativeTime("2026-12-28T11:45:00Z", now), "15分钟前");
+  assert.equal(formatRelativeTime("2026-12-28T09:00:00Z", now), "3小时前");
+  assert.equal(formatRelativeTime("2026-12-25T12:00:00Z", now), "3天前");
+  assert.equal(formatDurationShort(850), "850ms");
+  assert.equal(formatDurationShort(4500), "4.5s");
+  assert.equal(formatDurationShort(75_000), "1m15s");
+  const sorted = sortProjectsByActivity(
+    [
+      makeProject({ id: "p-empty", name: "aaa-empty", path: "/a" }),
+      makeProject({ id: "p-done", name: "zzz-done", path: "/z" }),
+      makeProject({ id: "p-active", name: "mmm-active", path: "/m" }),
+    ],
+    [
+      makeRun({ id: "r1", project_id: "p-done", status: "done", updated_at: "2026-12-28T10:00:00Z" }),
+      makeRun({ id: "r2", project_id: "p-active", status: "running", updated_at: "2026-12-28T09:00:00Z" }),
+    ],
+  );
+  assert.deepEqual(
+    sorted.map((x) => x.project.id),
+    ["p-active", "p-done", "p-empty"],
+  );
+});
+
+test("markdown parser supports GFM tables, alignment, escaped pipes, and pipes inside inline code", () => {
+  const sample = [
+    "## 三、国际制度与服务系统",
+    "",
+    "| 国家/地区 | 框架与年龄 | 关键机制 | 最新数据 |",
+    "|---|:---:|---:|---|",
+    "| 美国 | IDEA **Part C** | `IFSP|IEP`、45\\|60 天 | 460,321 人 |",
+    "| 英国 | EHCP/SEND | 法定评估 | 718,838 |",
+    "",
+    "后续段落说明。",
+  ].join("\n");
+
+  const blocks = markdown.parseMarkdownBlocks(sample);
+  assert.equal(blocks.length, 3);
+  assert.equal(blocks[0].kind, "heading");
+  assert.equal(blocks[1].kind, "table");
+  if (blocks[1].kind === "table") {
+    assert.deepEqual(blocks[1].headers, ["国家/地区", "框架与年龄", "关键机制", "最新数据"]);
+    assert.deepEqual(blocks[1].aligns, ["left", "center", "right", "left"]);
+    assert.equal(blocks[1].rows.length, 2);
+    assert.deepEqual(blocks[1].rows[0], ["美国", "IDEA **Part C**", "`IFSP|IEP`、45|60 天", "460,321 人"]);
+    assert.deepEqual(blocks[1].rows[1], ["英国", "EHCP/SEND", "法定评估", "718,838"]);
+  }
+  assert.equal(blocks[2].kind, "paragraph");
+});
+
+test("markdown parser supports headings H1-H6, fenced code, quotes, task lists, nested lists, and inline rich text", () => {
+  const doc = [
+    "#### 四级标题",
+    "> 引用第一行",
+    "> 引用第二行",
+    "- [x] 已完成任务",
+    "- [ ] 待办任务",
+    "  - 嵌套子项",
+    "1. 有序项",
+    "```ts",
+    "const x = 1;",
+    "```",
+    "---",
+  ].join("\n");
+
+  const blocks = markdown.parseMarkdownBlocks(doc);
+  assert.deepEqual(
+    blocks.map((b) => b.kind),
+    ["heading", "quote", "listItem", "listItem", "listItem", "listItem", "code", "rule"],
+  );
+  assert.equal(blocks[0].kind === "heading" && blocks[0].level, 4);
+  assert.deepEqual(blocks[1].kind === "quote" && blocks[1].lines, ["引用第一行", "引用第二行"]);
+  assert.equal(blocks[2].kind === "listItem" && blocks[2].checked, true);
+  assert.equal(blocks[3].kind === "listItem" && blocks[3].checked, false);
+  assert.equal(blocks[4].kind === "listItem" && blocks[4].indent, 1);
+  assert.equal(blocks[6].kind === "code" && blocks[6].lang, "ts");
+
+  const inline = markdown.parseInlineTokens(
+    "含 ***粗斜***、**加粗**、*斜体*、~~删除~~、`run_d042_code`、run_d042_plain、[文档](https://example.com) 和 https://paseo.sh。",
+  );
+  assert.deepEqual(
+    inline.filter((t) => t.kind !== "text").map((t) => [t.kind, t.text]),
+    [
+      ["boldItalic", "粗斜"],
+      ["bold", "加粗"],
+      ["italic", "斜体"],
+      ["strike", "删除"],
+      ["code", "run_d042_code"],
+      ["link", "文档"],
+      ["link", "https://paseo.sh"],
+    ],
+  );
+  assert.ok(inline.some((t) => t.kind === "text" && t.text.includes("run_d042_plain")));
+});
+
+test("truncateMarkdownSafely never cuts mid-table or leaves unclosed code fences, and stripMarkdownToPlain cleans cards", () => {
+  const prefix = "## 一、概览\n\n" + "说明文字。".repeat(30) + "\n\n";
+  const table = [
+    "| 国家 | 数据 |",
+    "|---|---|",
+    "| 美国 | 460,321 |",
+    "| 英国 | 718,838 |",
+    "| 日本 | 22,859 |",
+  ].join("\n");
+  const tail = "\n\n## 二、后续章节\n\n" + "补充说明。".repeat(40);
+  const full = prefix + table + tail;
+
+  const cut = markdown.truncateMarkdownSafely(full, prefix.length + 30);
+  assert.equal(cut.truncated, true);
+  const blocks = markdown.parseMarkdownBlocks(cut.text);
+  const tbl = blocks.find((b) => b.kind === "table");
+  assert.ok(tbl && tbl.kind === "table");
+  assert.equal(tbl.rows.length, 3);
+
+  const codeDoc = "前文\n\n```js\n" + "console.log(1);\n".repeat(40) + "```\n\n后文";
+  const codeCut = markdown.truncateMarkdownSafely(codeDoc, 40);
+  assert.equal((codeCut.text.match(/```/g) ?? []).length % 2, 0);
+
+  const plain = markdown.stripMarkdownToPlain("## 标题\n| 列1 | 列2 |\n|---|---|\n| **值1** | [链接](https://a.co) |");
+  assert.equal(plain, "标题 列1 · 列2 值1 · 链接");
+});
+
+test("no React component or hook in client/ calls a hook after an early return or inside conditionals/loops", () => {
+  const violations: string[] = [];
+
+  function isHookName(name: string): boolean {
+    return /^use[A-Z]/.test(name);
+  }
+
+  function getCallName(node: ts.CallExpression): string | null {
+    if (ts.isIdentifier(node.expression)) return node.expression.text;
+    if (ts.isPropertyAccessExpression(node.expression)) return node.expression.name.text;
+    return null;
+  }
+
+  function checkBlock(
+    body: ts.Block,
+    fileRel: string,
+    sourceFile: ts.SourceFile,
+    fnName: string,
+    inBranch = false,
+  ) {
+    let sawReturn = false;
+
+    function visitNested(node: ts.Node, branched: boolean) {
+      // Do not descend into nested function declarations/arrows/methods (separate scope)
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node)
+      ) {
+        return;
+      }
+      if (ts.isCallExpression(node)) {
+        const name = getCallName(node);
+        if (name && isHookName(name)) {
+          if (sawReturn || branched) {
+            const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+            violations.push(
+              `${fileRel}:${line + 1} (${fnName}): ${name}() called ${sawReturn ? "after early return" : "inside branch/loop"}`,
+            );
+          }
+        }
+      }
+      const isShortCircuitBranch =
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+          node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken);
+
+      if (isShortCircuitBranch) {
+        visitNested(node.left, branched);
+        visitNested(node.right, true);
+        return;
+      }
+
+      const nextBranched =
+        branched ||
+        ts.isIfStatement(node) ||
+        ts.isConditionalExpression(node) ||
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node) ||
+        ts.isWhileStatement(node) ||
+        ts.isDoStatement(node) ||
+        ts.isSwitchStatement(node);
+      ts.forEachChild(node, (child) => visitNested(child, nextBranched));
+    }
+
+    for (const stmt of body.statements) {
+      visitNested(stmt, inBranch);
+      if (
+        ts.isReturnStatement(stmt) ||
+        (ts.isIfStatement(stmt) && containsDirectReturn(stmt))
+      ) {
+        sawReturn = true;
+      }
+    }
+  }
+
+  function containsDirectReturn(node: ts.Node): boolean {
+    if (ts.isReturnStatement(node)) return true;
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node)
+    ) {
+      return false;
+    }
+    let found = false;
+    ts.forEachChild(node, (child) => {
+      if (!found && containsDirectReturn(child)) found = true;
+    });
+    return found;
+  }
+
+  for (const file of clientFiles) {
+    const source = readFileSync(file, "utf8");
+    const rel = relative(ROOT, file);
+    const sf = ts.createSourceFile(
+      file,
+      source,
+      ts.ScriptTarget.Latest,
+      true,
+      file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+    );
+    const visit = (node: ts.Node) => {
+      if (ts.isFunctionDeclaration(node) && node.body && node.name) {
+        const name = node.name.text;
+        if (/^[A-Z]/.test(name) || isHookName(name)) {
+          checkBlock(node.body, rel, sf, name);
+        }
+      } else if (
+        ts.isVariableDeclaration(node) &&
+        ts.isIdentifier(node.name) &&
+        node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) &&
+        ts.isBlock(node.initializer.body)
+      ) {
+        const name = node.name.text;
+        if (/^[A-Z]/.test(name) || isHookName(name)) {
+          checkBlock(node.initializer.body, rel, sf, name);
+        }
+      } else if (
+        ts.isPropertyAssignment(node) &&
+        ts.isIdentifier(node.name) &&
+        node.name.text === "Component" &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+      ) {
+        const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+        violations.push(`${rel}:${line + 1}: inline anonymous Component prop should be a named component`);
+        if (ts.isBlock(node.initializer.body)) {
+          checkBlock(node.initializer.body, rel, sf, "Component");
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+
+  assert.deepEqual(violations, []);
+});
+
+test("shared Zod contracts tolerate Go nil JSON null arrays, maps, and nullable strings", () => {
+  const overview = contracts.OverviewDataSchema.parse({
+    approval_mode: "auto",
+    stats: {
+      projects: 0,
+      pending_runs: 0,
+      running_runs: 0,
+      idle_runs: 0,
+      waiting_runs: 0,
+      done_runs: 0,
+      failed_runs: 0,
+      pending_approvals: 0,
+      total_posts: 0,
+      open_tasks: 0,
+      enabled_schedules: 0,
+      total_spend_usd: 0,
+    },
+    projects: null,
+    runs: null,
+    archived_runs: null,
+    approvals: null,
+    posts: null,
+    tasks: null,
+    live_headlines: null,
+  });
+  assert.deepEqual(overview.projects, []);
+  assert.deepEqual(overview.runs, []);
+  assert.deepEqual(overview.archived_runs, []);
+  assert.deepEqual(overview.tasks, []);
+  assert.deepEqual(overview.posts, []);
+  assert.deepEqual(overview.live_headlines, {});
+
+  const run = contracts.RunSchema.parse({
+    id: "run_nulls",
+    project_id: "proj_1",
+    status: "pending",
+    parent_run_id: null,
+    mode: null,
+    label: null,
+    goal: null,
+    turns: null,
+    output: null,
+    last_error: null,
+    archived_at: null,
+  });
+  assert.equal(run.goal, "");
+  assert.equal(run.turns, undefined);
+  assert.equal(run.parent_run_id, undefined);
+  assert.equal(run.archived_at, undefined);
+
+  const diff = contracts.DiffReportSchema.parse({
+    work_dir: null,
+    branch_name: null,
+    changed_files: null,
+    stat: null,
+    patch: null,
+  });
+  assert.deepEqual(diff.changed_files, []);
+  assert.equal(diff.stat, "");
+});
+
+test("shared validateLoopbackBaseUrl keeps client Settings and server SSRF guard in sync", () => {
+  assert.deepEqual(contracts.validateLoopbackBaseUrl("http://127.0.0.1:7337/"), {
+    ok: true,
+    normalized: "http://127.0.0.1:7337",
+  });
+  assert.deepEqual(contracts.validateLoopbackBaseUrl("http://localhost:7337"), {
+    ok: true,
+    normalized: "http://localhost:7337",
+  });
+  assert.equal(contracts.validateLoopbackBaseUrl("http://192.168.1.5:7337").ok, false);
+  assert.equal(contracts.validateLoopbackBaseUrl("http://127.0.0.1:7337/api").ok, false);
+  assert.equal(contracts.validateLoopbackBaseUrl("http://user:pass@127.0.0.1:7337").ok, false);
+  assert.equal(contracts.validateLoopbackBaseUrl("ftp://127.0.0.1:7337").ok, false);
+});
