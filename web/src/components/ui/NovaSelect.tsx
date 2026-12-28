@@ -69,7 +69,7 @@ export function NovaSelect({
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className={cn(
-          "inline-flex cursor-pointer items-center gap-1.5 rounded-[var(--radius-md)] text-[11.5px] font-medium whitespace-nowrap transition-colors active:scale-[0.98]",
+          "inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-md)] text-[11.5px] font-medium whitespace-nowrap transition-colors active:scale-[0.98]",
           variant === "ghost"
             ? cn(
                 "h-7 max-w-[156px] border border-transparent bg-transparent px-2 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",

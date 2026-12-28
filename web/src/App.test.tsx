@@ -2188,10 +2188,10 @@ describe("Agent Ensemble Nova UI", () => {
     expect(blackboardBtn).toHaveAttribute("aria-pressed", "true");
     const boardBanner = screen.getByTestId("composer-lead-banner");
     expect(boardBanner).toHaveTextContent("投递黑板");
-    expect(boardBanner).toHaveTextContent("向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）");
+    expect(boardBanner).toHaveTextContent("向共享黑板投递新任务（运行中工蜂自由认领）");
     expect(boardBanner).toHaveClass("text-[var(--amber)]");
     textarea = screen.getByPlaceholderText(
-      /向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）/,
+      /向共享黑板投递新任务（运行中工蜂自由认领）/,
     );
     fireEvent.change(textarea, { target: { value: "新增任务：补齐 parser 边界单测" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
@@ -2201,7 +2201,7 @@ describe("Agent Ensemble Nova UI", () => {
       deliver: "blackboard",
     });
     expect(
-      await screen.findByText("已投递到蜂群共享黑板并唤醒工蜂"),
+      await screen.findByText("已投递到蜂群共享黑板"),
     ).toBeInTheDocument();
 
     // Switching to another session resets the target back to read-only gateway.
@@ -3142,7 +3142,7 @@ describe("Agent Ensemble Nova UI", () => {
     const settledBanner = screen.getByTestId("composer-lead-banner");
     expect(settledBanner).toHaveTextContent("问入口/补查");
     expect(settledBanner).toHaveTextContent(
-      "向蜂群入口代理追问细节，或直接要求补查遗漏（自动投递黑板唤醒全队）",
+      "向蜂群入口代理追问细节或补查（入口自主评估直答或按需唤醒热工蜂）",
     );
     let gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     let blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
@@ -3155,14 +3155,19 @@ describe("Agent Ensemble Nova UI", () => {
 
     fireEvent.click(blackboardBtn);
     expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("投递黑板");
+    expect(screen.getByTestId("composer-swarm-wake-1")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByTestId("composer-swarm-wake-all"));
+    expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute("aria-pressed", "true");
     expect(gatewayBtn).toHaveTextContent("问入口/补查");
     expect(blackboardBtn).toHaveTextContent("投递黑板");
 
-    // Running swarm keeps the original read-only gateway labels on both sides.
+    // Running swarm keeps the original read-only gateway labels on both sides and hides wake selector.
     fireEvent.click(findSidebarRunButton("运行中蜂群"));
     await waitFor(() =>
       expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_live"),
     );
+    expect(screen.queryByTestId("composer-swarm-wake-1")).not.toBeInTheDocument();
     gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
     const liveBanner = screen.getByTestId("composer-lead-banner");
@@ -3496,5 +3501,322 @@ describe("Agent Ensemble Nova UI", () => {
       expect(screen.getByTestId("topbar-cost")).toHaveTextContent("$7.99"),
     );
     expect(screen.getByTestId("topbar-cost")).not.toHaveTextContent("整队");
+  });
+
+  it("TopBar isolates run action buttons in a shrink-0 group and shows active worker status when swarm root is idle", async () => {
+    const gwRoot = {
+      id: "run_swarm_wave",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "无组长蜂群（网关自动编队）",
+      goal: "整理儿童康复 HTML 页面",
+      status: "idle" as const,
+      cost_usd: 1.5,
+      input_tokens: 10000,
+      output_tokens: 2000,
+      duration_ms: 45000,
+      turns: [
+        { seq: 1, prompt: "t1", output: "o1", created_at: "2026-12-28T01:00:00Z" },
+        { seq: 2, prompt: "t2", output: "o2", created_at: "2026-12-28T02:00:00Z" },
+      ],
+      created_at: "2026-12-28T01:00:00Z",
+      updated_at: "2026-12-28T02:00:00Z",
+    };
+    const gwPeer1 = {
+      id: "run_swarm_p1",
+      project_id: "proj_1",
+      parent_run_id: "run_swarm_wave",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-1",
+      goal: "p1",
+      status: "running" as const,
+      cost_usd: 3.2,
+      input_tokens: 50000,
+      output_tokens: 8000,
+      duration_ms: 12000,
+      created_at: "2026-12-28T02:00:01Z",
+      updated_at: "2026-12-28T02:00:05Z",
+    };
+    const gwPeer2 = {
+      id: "run_swarm_p2",
+      project_id: "proj_1",
+      parent_run_id: "run_swarm_wave",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-2",
+      goal: "p2",
+      status: "running" as const,
+      cost_usd: 2.1,
+      input_tokens: 40000,
+      output_tokens: 6000,
+      duration_ms: 10000,
+      created_at: "2026-12-28T02:00:01Z",
+      updated_at: "2026-12-28T02:00:05Z",
+    };
+    const base = makeOverviewFixture();
+    const ov = {
+      ...base,
+      runs: [gwRoot, gwPeer1, gwPeer2],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/overview") return { ok: true, json: async () => ov };
+        if (url.startsWith("/api/runs/run_swarm_wave")) {
+          return {
+            ok: true,
+            json: async () =>
+              url.includes("family=1")
+                ? { run: gwRoot, family_runs: [gwRoot, gwPeer1, gwPeer2], tasks: [], posts: [] }
+                : gwRoot,
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+    useEnsembleStore.setState({ viewMode: "topology", selectedRunId: "run_swarm_wave" });
+
+    render(<App />);
+    await waitFor(() =>
+      expect(screen.getByTestId("topbar-status")).toHaveTextContent("运行中 (2)"),
+    );
+    const actionsGroup = screen.getByTestId("topbar-run-actions");
+    expect(actionsGroup.className).toContain("shrink-0");
+    // While workers are actively running, 收口团队 is hidden to prevent accidental mid-wave kill!
+    expect(actionsGroup).not.toHaveTextContent("收口团队");
+    expect(actionsGroup).toHaveTextContent("取消");
+    // Actions must be a direct header child (not nested inside the shrinking flex-1 breadcrumb).
+    expect(actionsGroup.parentElement?.tagName).toBe("HEADER");
+  });
+
+  it("CenterWorkspace projects human blackboard follow-ups & live active-wave progress at bottom, and RightInspector isolates current-session blackboard", async () => {
+    const base = makeOverviewFixture();
+    const gwRoot = {
+      id: "run_wave_root",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "无组长蜂群（网关自动编队）",
+      goal: "怎么理解儿童康复",
+      status: "idle" as const,
+      priority: 70,
+      cost_usd: 1.32,
+      input_tokens: 10000,
+      output_tokens: 2000,
+      duration_ms: 45000,
+      turns: [
+        {
+          seq: 1,
+          prompt: "怎么理解儿童康复",
+          output: "昨天完成的旧终稿总结",
+          created_by: "human",
+          created_at: "2026-12-27T16:00:00Z",
+          finished_at: "2026-12-27T16:33:00Z",
+        },
+      ],
+      created_at: "2026-12-27T16:00:00Z",
+      updated_at: "2026-12-28T14:16:36Z",
+    };
+    const peer1 = {
+      id: "run_wave_p1",
+      project_id: "proj_1",
+      parent_run_id: "run_wave_root",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-1",
+      goal: "HTML 整合",
+      status: "running" as const,
+      priority: 70,
+      cost_usd: 5.0,
+      input_tokens: 50000,
+      output_tokens: 8000,
+      duration_ms: 12000,
+      created_at: "2026-12-27T16:01:00Z",
+      updated_at: "2026-12-28T14:16:37Z",
+    };
+    const otherPost = {
+      seq: 202,
+      project_id: "proj_1",
+      root_run_id: "run_other_session",
+      channel: "team:run_other_session",
+      from_run: "run_other_session",
+      kind: "decision" as const,
+      body: "这是另一个不相关会话的帖子",
+      created_at: "2026-12-28T10:00:00Z",
+    };
+    const followupPost = {
+      seq: 203,
+      project_id: "proj_1",
+      root_run_id: "run_wave_root",
+      channel: "team:run_wave_root",
+      from_run: "human",
+      to_run: "*",
+      kind: "message" as const,
+      tag: "followup",
+      body: "整理成一个精美的 HTML 页面，严禁使用 AI 生图",
+      created_at: "2026-12-28T14:16:36Z",
+    };
+    const workerPost = {
+      seq: 204,
+      project_id: "proj_1",
+      root_run_id: "run_wave_root",
+      channel: "team:run_wave_root",
+      from_run: "run_wave_p1",
+      to_run: "*",
+      kind: "broadcast" as const,
+      body: "peer-1 已落盘 268KB index.html",
+      created_at: "2026-12-28T14:20:00Z",
+    };
+    const waveTask = {
+      id: "task_wave_html",
+      root_run_id: "run_wave_root",
+      project_id: "proj_1",
+      title: "产出精美 HTML 页面",
+      status: "in_progress" as const,
+      priority: 90,
+      owner_run_id: "run_wave_p1",
+      created_by: "human",
+      updated_at: "2026-12-28T14:17:00Z",
+    };
+    const ov = {
+      ...base,
+      runs: [gwRoot, peer1],
+      posts: [workerPost, followupPost, otherPost],
+      tasks: [waveTask],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/overview") return { ok: true, json: async () => ov };
+        if (url.startsWith("/api/runs/run_wave_root")) {
+          return {
+            ok: true,
+            json: async () =>
+              url.includes("family=1")
+                ? { run: gwRoot, family_runs: [gwRoot, peer1], tasks: [waveTask], posts: [followupPost, workerPost] }
+                : gwRoot,
+          };
+        }
+        if (url.includes("/state")) return { ok: true, json: async () => ({ path: "", content: "" }) };
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+    useEnsembleStore.setState({
+      viewMode: "workspace",
+      selectedRunId: "run_wave_root",
+      rightTab: "board",
+      inspectorOpen: true,
+    });
+
+    render(<App />);
+    // Human follow-up post appears directly in main timeline bottom
+    expect(await screen.findByTestId("timeline-followup-203")).toHaveTextContent(
+      "整理成一个精美的 HTML 页面，严禁使用 AI 生图",
+    );
+    // Live active-wave card appears at bottom while root is idle and peer-1 is running
+    const waveCard = screen.getByTestId("active-wave-card");
+    expect(waveCard).toHaveTextContent("本波次实时进展（1/1 名工蜂运行中）");
+    expect(waveCard).toHaveTextContent("产出精美 HTML 页面");
+    expect(waveCard).toHaveTextContent("peer-1 已落盘 268KB index.html");
+
+    // RightInspector Blackboard defaults to 当前会话 and hides otherPost!
+    expect(screen.getByTestId("board-scope-switcher")).toBeInTheDocument();
+    expect(screen.queryByText("这是另一个不相关会话的帖子")).not.toBeInTheDocument();
+  });
+
+  it("CenterWorkspace keeps settled #followup blackboard posts interleaved chronologically before later synthesis turns and infers legacy claude label", async () => {
+    const base = makeOverviewFixture();
+    const settledRoot = {
+      id: "run_chron_root",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "无组长蜂群（网关自动编队）",
+      goal: "儿童康复",
+      agent_cli: "",
+      model: "group/deepseek1214",
+      status: "done" as const,
+      priority: 70,
+      cost_usd: 2.0,
+      input_tokens: 10000,
+      output_tokens: 2000,
+      duration_ms: 45000,
+      turns: [
+        {
+          seq: 1,
+          prompt: "儿童康复",
+          output: "T1 结论",
+          created_by: "human",
+          created_at: "2026-12-27T16:00:00Z",
+          finished_at: "2026-12-27T16:33:00Z",
+        },
+        {
+          seq: 2,
+          prompt: "### Swarm Quiescence",
+          output: "T2 网页收口汇总",
+          created_by: "team-quiesced",
+          created_at: "2026-12-28T15:24:58Z",
+          finished_at: "2026-12-28T15:24:59Z",
+        },
+      ],
+      created_at: "2026-12-27T16:00:00Z",
+      updated_at: "2026-12-28T15:24:59Z",
+    };
+    const followupPost = {
+      seq: 203,
+      project_id: "proj_1",
+      root_run_id: "run_chron_root",
+      channel: "team:run_chron_root",
+      from_run: "human",
+      to_run: "*",
+      kind: "message" as const,
+      tag: "followup",
+      body: "整理成精美 HTML 页面",
+      created_at: "2026-12-28T14:16:36Z",
+    };
+    const ov = {
+      ...base,
+      runs: [settledRoot],
+      posts: [followupPost],
+      tasks: [],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === "/api/overview") return { ok: true, json: async () => ov };
+        if (url.startsWith("/api/runs/run_chron_root")) {
+          return {
+            ok: true,
+            json: async () =>
+              url.includes("family=1")
+                ? { run: settledRoot, family_runs: [settledRoot], tasks: [], posts: [followupPost] }
+                : settledRoot,
+          };
+        }
+        if (url.includes("/state")) return { ok: true, json: async () => ({ path: "", content: "" }) };
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+    useEnsembleStore.setState({
+      viewMode: "workspace",
+      selectedRunId: "run_chron_root",
+    });
+
+    render(<App />);
+    // #203 MUST remain visible even after T2 settled later at 15:24:59Z!
+    const fpEl = await screen.findByTestId("timeline-followup-203");
+    expect(fpEl).toHaveTextContent("整理成精美 HTML 页面");
+    const t2Meta = screen.getByTestId("turn-meta-2");
+    // Chronological order: #203 appears BEFORE T2 in the DOM!
+    expect(
+      fpEl.compareDocumentPosition(t2Meta) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    // Legacy depth-0 deepseek run displays claude / group/deepseek1214 (not agy)
+    expect(t2Meta).toHaveTextContent("claude / group/deepseek1214");
   });
 });

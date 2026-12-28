@@ -388,6 +388,13 @@ export const useEnsembleStore = create<EnsembleState>()(
           const nextArchived = wasArchived
             ? prevArchived.filter((r) => r.id !== incoming.id)
             : prevArchived;
+          const nextFamilyById = wasArchived
+            ? (() => {
+                const copy = { ...cur.runFamilyById };
+                delete copy[incoming.id];
+                return copy;
+              })()
+            : cur.runFamilyById;
           const idx = cur.overview.runs.findIndex((r) => r.id === incoming.id);
           const nextRuns =
             idx >= 0
@@ -423,6 +430,7 @@ export const useEnsembleStore = create<EnsembleState>()(
               archived_runs: nextArchived,
               stats: nextStats,
             },
+            runFamilyById: nextFamilyById,
             fullRunsById: nextFull,
             liveHeadlines: nextHeadlines,
           });

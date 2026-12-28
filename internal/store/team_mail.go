@@ -245,7 +245,7 @@ func (s *Store) WakeIdleRunWithMailFilter(
 		priority = 95
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', output='', last_error='', updated_at=?
 		WHERE id=? AND status='idle'`,
 		marshalJSON(r.Turns), priority, formatTime(now), recipientRunID)
 	if err != nil {
@@ -361,7 +361,7 @@ func (s *Store) WakeLeadQuiesced(
 		priority = 90
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', output='', last_error='', updated_at=?
 		WHERE id=? AND status='idle'`,
 		marshalJSON(r.Turns), priority, formatTime(now), rootRunID)
 	if err != nil {
@@ -514,7 +514,7 @@ func (s *Store) WakeIdleRun(ctx context.Context, id, actor, prompt string, prior
 		priority = 90
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', output='', last_error='', updated_at=?
 		WHERE id=? AND status='idle'`,
 		marshalJSON(r.Turns), priority, formatTime(now), id)
 	if err != nil {
@@ -620,7 +620,7 @@ func (s *Store) FinalizeRootIfNoUnreadMail(
 		return false, err
 	}
 	if (onlyWaveReset && waveResetSender(unread) != "") || (!onlyWaveReset && hasWakeTrigger(unread)) {
-		if err := updateRunMetricsTx(ctx, tx, rootID, RunIdle, worktree, branch, output, "", 0, 0, 0, durMS); err != nil {
+		if err := updateRunMetricsTx(ctx, tx, rootID, RunIdle, worktree, branch, "", "", 0, 0, 0, durMS); err != nil {
 			return false, err
 		}
 		return false, tx.Commit()

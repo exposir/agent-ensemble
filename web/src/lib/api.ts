@@ -158,11 +158,26 @@ export const api = {
       },
     ),
 
-  steerRun: (id: string, message: string, deliver?: SteerDeliver) =>
+  steerRun: (
+    id: string,
+    message: string,
+    deliver?: SteerDeliver,
+    wakeWorkers?: number,
+  ) =>
     requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}/steer`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(deliver ? { message, deliver } : { message }),
+      body: JSON.stringify(
+        deliver
+          ? {
+              message,
+              deliver,
+              ...(deliver === "blackboard" && wakeWorkers !== undefined
+                ? { wake_workers: wakeWorkers }
+                : {}),
+            }
+          : { message },
+      ),
     }),
 
   cancelRun: (id: string) =>

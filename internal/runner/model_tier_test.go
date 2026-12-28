@@ -31,6 +31,16 @@ func TestEffectiveAgentForRequest(t *testing.T) {
 			want: "claude",
 		},
 		{
+			name: "legacy depth 0 with deepseek model and empty agent infers claude",
+			req:  Request{Project: store.Project{DefaultAgent: "claude"}, Run: store.Run{Depth: 0, Model: "group/deepseek1214"}},
+			want: "claude",
+		},
+		{
+			name: "depth 0 with gpt model and empty agent infers codex",
+			req:  Request{Project: store.Project{}, Run: store.Run{Depth: 0, Model: "gpt-5.4"}},
+			want: "codex",
+		},
+		{
 			name: "worker uses project default agent",
 			req:  Request{Project: store.Project{DefaultAgent: "codex"}, Run: store.Run{Depth: 1}},
 			want: "codex",
@@ -167,5 +177,32 @@ func TestExtractPeerLiveTailAgyStreamJSON(t *testing.T) {
 	_ = os.WriteFile(logPath+".answer", []byte("done"), 0o644)
 	if after := ExtractPeerLiveTail(peerHome, "ens-run_agy", 4000); after != "" {
 		t.Fatalf("expected empty live tail after .answer finalized, got %q", after)
+	}
+}
+
+func TestReadPeerTopicBindingPrefersMetaAndFallsBackToState(t *testing.T) {
+	peerHome := t.TempDir()
+	topicDir := filepath.Join(peerHome, "topics", "ens-run_legacy")
+	if err := os.MkdirAll(topicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(topicDir, "meta"), []byte("agent=claude\nsession=sess-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agent, warm := readPeerTopicBinding(peerHome, "ens-run_legacy")
+	if agent != "claude" || !warm {
+		t.Fatalf("expected claude + warm from meta, got agent=%q warm=%v", agent, warm)
+	}
+
+	topicDir2 := filepath.Join(peerHome, "topics", "ens-run_state_only")
+	if err := os.MkdirAll(topicDir2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(topicDir2, "state.json"), []byte(`{"agent":"codex","session":"s2","turns":2}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agent2, warm2 := readPeerTopicBinding(peerHome, "ens-run_state_only")
+	if agent2 != "codex" || !warm2 {
+		t.Fatalf("expected codex + warm from state.json, got agent=%q warm=%v", agent2, warm2)
 	}
 }

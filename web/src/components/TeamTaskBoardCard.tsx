@@ -34,12 +34,36 @@ export function TeamTaskBoardCard({
   onRefresh: () => void;
 }) {
   const [open, setOpen] = useState(true);
+  const [showAllDone, setShowAllDone] = useState(false);
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const pushToast = useToastStore((s) => s.pushToast);
 
   const doneCnt = tasks.filter((t) => t.status === "done").length;
+  const sortedTasks = React.useMemo(() => {
+    const rank = (status: string) =>
+      status === "in_progress"
+        ? 0
+        : status === "open" || status === "pending"
+          ? 1
+          : status === "failed"
+            ? 2
+            : 3;
+    return [...tasks].sort((a, b) => {
+      const ra = rank(a.status);
+      const rb = rank(b.status);
+      if (ra !== rb) return ra - rb;
+      return (b.priority || 50) - (a.priority || 50);
+    });
+  }, [tasks]);
+  const activeTasks = sortedTasks.filter((t) => t.status !== "done");
+  const doneTasks = sortedTasks.filter((t) => t.status === "done");
+  const visibleTasks =
+    showAllDone || doneTasks.length <= 4
+      ? sortedTasks
+      : [...activeTasks, ...doneTasks.slice(0, 4)];
+  const hiddenDoneCount = sortedTasks.length - visibleTasks.length;
 
   const handleAddTask = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -165,7 +189,7 @@ export function TeamTaskBoardCard({
               </form>
             )}
 
-            {tasks.map((t) => (
+            {visibleTasks.map((t) => (
               <div key={t.id} className="px-3.5 py-2.5">
                 <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
                   {renderStatus(t)}
@@ -197,6 +221,17 @@ export function TeamTaskBoardCard({
                 )}
               </div>
             ))}
+            {hiddenDoneCount > 0 && (
+              <div className="px-3.5 py-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAllDone(true)}
+                  className="cursor-pointer text-[11px] font-medium text-[var(--blue)] hover:underline"
+                >
+                  展开其余 {hiddenDoneCount} 条已完成任务
+                </button>
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>

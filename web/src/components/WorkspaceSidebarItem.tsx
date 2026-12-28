@@ -15,7 +15,13 @@ import {
   Radar,
 } from "lucide-react";
 
-import { cn, isTerminalStatus, relTime, runRootGoal } from "../lib/utils";
+import {
+  cn,
+  isActivelyRunningStatus,
+  isTerminalStatus,
+  relTime,
+  runRootGoal,
+} from "../lib/utils";
 import type { Project, Run } from "../types";
 import { StatusDot } from "./ui/primitives";
 
@@ -220,6 +226,13 @@ export function SortableWorkspaceItem({
               const childSelected = descendants.some(
                 (c) => c.id === selectedRunId,
               );
+              const activeDescCount = descendants.filter((c) =>
+                isActivelyRunningStatus(c.status),
+              ).length;
+              const effectiveDotStatus =
+                !isActivelyRunningStatus(root.status) && activeDescCount > 0
+                  ? "running"
+                  : root.status;
               const teamLive =
                 !isTerminalStatus(root.status) ||
                 descendants.some((c) => !isTerminalStatus(c.status));
@@ -256,13 +269,21 @@ export function SortableWorkspaceItem({
                       onClick={() => onSelectRun(root.id)}
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
                     >
-                      <StatusDot status={root.status} />
+                      <StatusDot status={effectiveDotStatus} />
                       {root.mode === "swarm" && (
                         <span
                           data-testid="swarm-badge"
                           className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
                         >
                           蜂群
+                        </span>
+                      )}
+                      {activeDescCount > 0 && !isExpanded && (
+                        <span
+                          title={`${activeDescCount} 名子工蜂正在运行`}
+                          className="shrink-0 rounded bg-[var(--blue-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--blue)] tabular"
+                        >
+                          {activeDescCount}运行
                         </span>
                       )}
                       {root.created_by?.startsWith("schedule:") && (

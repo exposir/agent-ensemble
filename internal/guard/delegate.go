@@ -23,7 +23,7 @@ const SwarmGatewayLaunchBashDenyReason = "Swarm Gateway 启动阶段仅允许 `e
 
 const SwarmGatewayObserveBashDenyReason = "Swarm Gateway 只读观察阶段仅允许只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、swarm-post、写任务/黑板或控制工蜂"
 
-const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允许 `ensemble swarm-post [--task \"...\"] \"<补查需求>\"`（一次性投递黑板唤醒全队）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、写文件或直接控制工蜂"
+const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允许 `ensemble swarm-post [--workers <N|all>] [--peers <peer,...>] [--task \"...\"] \"<补查需求>\"`（由入口按复杂度评估并一次性定向/按需唤醒热工蜂）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、写文件或直接控制工蜂"
 
 const SwarmGatewayReadDenyReason = "Swarm Gateway 的 Read 仅允许读取上传附件与 STATE.md；请用只读 `ensemble show/board/diff` 查看进展与代码改动"
 
@@ -39,8 +39,9 @@ const SwarmGatewaySystemPrompt = "你是 Agent Ensemble 的 Swarm Gateway（无�
 	"- 人类中段追问进展：只读汇总最新已核验事实与阻塞，简洁作答后结束本轮回到 `idle`，绝不打断运行中工蜂。\n" +
 	"- 全队静默收口：根据完整 roster、共享任务结果、黑板讨论与各工蜂输出摘要，去重并按优先级整理一篇结构化终稿后结束本轮，由宿主原子关闭整族。\n\n" +
 	"## 阶段 3：已收口阶段（全部工蜂已停止，人类新一轮追问）\n" +
-	"- 若人类只是追问既有报告的细节/解释：直接基于已有结论或只读命令作答并结束本轮，不唤醒工蜂。\n" +
-	"- 若人类指出漏查模块或要求进一步补查/深挖：调用一次 `ensemble swarm-post [--task \"...\"] \"<补查诉求>\"` 将高优补查内容写入黑板并触发唤醒全部热上下文工蜂（工蜂将原子抢锁并自主评估裂变或退让），然后立刻结束本轮进入 `idle`，等待新一波全队静默后做结构化合并收口。\n"
+	"- 先用自身推理结合已有成员与任务上下文（必要时用只读命令 `ensemble peers` / `ensemble task list`）评估本次追问需要唤醒几名工蜂、以及是否需要点名特定热上下文工蜂，**不要无脑唤醒全队**。\n" +
+	"- 只需解释既有结论，或请求本身属于工蜂隔离沙盒的物理禁区（工蜂沙盒硬禁 `git push` / `deploy` / 写外部仓库）：直接说明事实或给出边界提示并结束本轮，不唤醒工蜂（若仍需在隔离区内打包/预检/生成脚本，则只按需唤醒 1 名最相关工蜂）。\n" +
+	"- 确需工蜂补查、修改或深挖时，调用一次 `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"<补查诉求>\"` 写入共享黑板并按需唤醒评估出的热工蜂（单点任务 `--workers 1` 或 `--peers <最对口工蜂>`；需并行或独立 QA 传 `--workers 2..N`；大范围多维补查/全员竞速再传 `--workers all`），然后立刻结束本轮进入 `idle`，等待被唤醒工蜂静默收口后合并汇总。\n"
 
 // IsSwarmGateway reports whether r is the depth-0 Swarm Gateway boundary proxy.
 func IsSwarmGateway(r store.Run) bool {

@@ -17,6 +17,7 @@ export interface WatchEvent {
   kind: "status" | "delta" | "heartbeat";
   online: boolean;
   eventType?: string;
+  runStatus?: string;
   refId?: string;
   projectId?: string;
   message?: string;
@@ -54,6 +55,10 @@ interface DaemonRunPayload {
   parent_run_id?: unknown;
   label?: unknown;
   goal?: unknown;
+  status?: unknown;
+  last_error?: unknown;
+  updated_at?: unknown;
+  turns?: unknown;
   project_id?: unknown;
 }
 
@@ -347,6 +352,7 @@ export class EnsembleEventBridge {
       ? nonEmptyString(payload.message)
       : nonEmptyString(rawData);
     const headline = nonEmptyString(payload?.headline);
+    const runStatus = nonEmptyString(run?.status);
 
     const event: WatchEvent = {
       kind: eventType === "heartbeat" ? "heartbeat" : "delta",
@@ -354,6 +360,7 @@ export class EnsembleEventBridge {
       eventType,
       timestamp,
     };
+    if (runStatus) event.runStatus = runStatus;
     if (refId) event.refId = refId;
     if (projectId) event.projectId = projectId;
     if (message) event.message = message;
@@ -361,13 +368,16 @@ export class EnsembleEventBridge {
     this.broadcast(event);
 
     if (eventType === "run.done") {
-      void this.notifyRunDone(payload, refId, projectId, message);
+      void this.notifyRunTerminal("done", payload, refId, projectId, message);
+    } else if (eventType === "run.failed") {
+      void this.notifyRunTerminal("failed", payload, refId, projectId, message);
     } else if (eventType === "approval.created") {
       void this.notifyApproval(payload, refId, projectId, message);
     }
   }
 
-  private async notifyRunDone(
+  private async notifyRunTerminal(
+    outcome: "done" | "failed",
     payload: DaemonEventPayload | null,
     refId: string | undefined,
     projectId: string | undefined,
@@ -385,14 +395,26 @@ export class EnsembleEventBridge {
       if (nonEmptyString(run.parent_run_id)) return;
     }
 
-    const key = `ensemble:done:${refId}`;
+    const waveVersion =
+      nonEmptyString(run?.updated_at) ??
+      (Array.isArray(run?.turns) && run.turns.length > 0 ? `t${run.turns.length}` : "");
+    const key = waveVersion
+      ? `ensemble:${outcome}:${refId}:${waveVersion}`
+      : `ensemble:${outcome}:${refId}`;
     if (!this.rememberKey(key)) return;
 
     const label = nonEmptyString(run?.label) ?? nonEmptyString(run?.id) ?? refId;
     const goal = nonEmptyString(run?.goal);
-    const body = clipText(message || goal || `会话 ${refId} 已完成`, 180);
+    const lastError = nonEmptyString(run?.last_error);
+    const body =
+      outcome === "failed"
+        ? clipText(lastError || message || goal || `会话 ${refId} 执行失败`, 180)
+        : clipText(message || goal || `会话 ${refId} 已完成`, 180);
     await this.sendNotificationSafe({
-      title: `Agent Ensemble 已完成 · ${clipText(label, 60)}`,
+      title:
+        outcome === "failed"
+          ? `Agent Ensemble 失败 · ${clipText(label, 60)}`
+          : `Agent Ensemble 已完成 · ${clipText(label, 60)}`,
       body,
       key,
       open: {
@@ -401,7 +423,7 @@ export class EnsembleEventBridge {
         params: { runId: refId },
       },
       data: {
-        kind: "run.done",
+        kind: outcome === "failed" ? "run.failed" : "run.done",
         runId: refId,
         ...(projectId ? { projectId } : {}),
       },
@@ -421,12 +443,12 @@ export class EnsembleEventBridge {
     const approval = payload?.approval;
     const approvalStatus = nonEmptyString(approval?.status);
     if (approvalStatus && approvalStatus !== "pending") return;
-    if (!refId) return;
+    const approvalId = nonEmptyString(approval?.id) ?? refId;
+    if (!approvalId) return;
 
-    const key = `ensemble:approval:${refId}`;
+    const key = `ensemble:approval:${approvalId}`;
     if (!this.rememberKey(key)) return;
 
-    const approvalId = nonEmptyString(approval?.id) ?? refId;
     const runId = nonEmptyString(approval?.run_id) ?? nonEmptyString(payload?.ref_id);
     const title = nonEmptyString(approval?.title) ?? "待审批请求";
     const body = clipText(

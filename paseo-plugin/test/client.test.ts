@@ -15,6 +15,7 @@ const contracts = (await import(contractsUrl)) as typeof import("../shared/contr
 
 const {
   extractCleanTurnPrompt,
+  extractConclusionMeta,
   extractLatestWavePosts,
   extractRunConclusion,
   formatDurationShort,
@@ -924,4 +925,70 @@ test("resolveFamilyStatus, sortTasksForProgress, and extractLatestWavePosts surf
     recent.map((p) => p.seq),
     [4, 3],
   );
+
+  // Real daemon wrapped human follow-up prompt extraction
+  const wrappedDaemonPrompt = [
+    "### Swarm Gateway — Human Follow-up (Read-Only)",
+    "Do NOT launch workers, message peers, or modify tasks/board.",
+    "",
+    "### Incoming Human Message",
+    "- [#203 message | direct -> you] human:",
+    "  现在进展到哪了？简短汇报一下。",
+    "",
+    "Answer concisely for the human from verified state.",
+  ].join("\n");
+  assert.equal(
+    extractCleanTurnPrompt({
+      seq: 4,
+      prompt: wrappedDaemonPrompt,
+      created_by: "human",
+      created_at: "",
+    }),
+    "现在进展到哪了？简短汇报一下。",
+  );
+
+  // sortProjectsByActivity counts depth>0 active workers so idle-gateway swarms rank first
+  const projSorted = sortProjectsByActivity(
+    [
+      makeProject({ id: "p-idle", name: "aaa-idle", path: "/a" }),
+      makeProject({ id: "p-swarm", name: "zzz-swarm", path: "/z" }),
+    ],
+    [
+      makeRun({ id: "r-done", project_id: "p-idle", depth: 0, status: "done", updated_at: "2026-12-28T12:00:00Z" }),
+      makeRun({ id: "r-sw", project_id: "p-swarm", depth: 0, status: "idle", updated_at: "2026-12-28T10:00:00Z" }),
+      makeRun({ id: "r-sw-p1", project_id: "p-swarm", parent_run_id: "r-sw", depth: 1, status: "running", updated_at: "2026-12-28T12:01:00Z" }),
+    ],
+  );
+  assert.equal(projSorted[0].project.id, "p-swarm");
+  assert.equal(projSorted[0].activeCount, 1);
+
+  // Latest failed turn with empty output must NOT recycle older turn as conclusion
+  const failedLatest = makeRun({
+    id: "r-fail-latest",
+    depth: 0,
+    status: "failed",
+    last_error: "peer: 已绑定 claude",
+    turns: [
+      { seq: 1, prompt: "旧轮", created_by: "human", output: "旧总结", created_at: "" },
+      { seq: 2, prompt: "/cf-page", created_by: "human", output: "", error: "peer: 已绑定 claude", created_at: "" },
+    ],
+  });
+  assert.equal(extractRunConclusion(failedLatest), "");
+  const failMeta = extractConclusionMeta(failedLatest);
+  assert.equal(failMeta.text, "");
+  assert.equal(failMeta.error, "peer: 已绑定 claude");
+
+  // Host fallback summary is explicitly flagged isFallback=true
+  const fallbackRun = makeRun({
+    id: "r-fallback",
+    depth: 0,
+    status: "done",
+    turns: [
+      { seq: 1, prompt: "sys", created_by: "team-quiesced", output: "## 无组长蜂群自动汇总（0 Lead Token）\n> 收口兜底说明：failed", created_at: "" },
+    ],
+  });
+  assert.equal(extractConclusionMeta(fallbackRun).isFallback, true);
+
+  // Explicit agent_cli="claude" with empty model shows DeepSeek default (not agy Neon High)
+  assert.equal(runDisplayModel(makeRun({ id: "r-cl", depth: 0, agent_cli: "claude", model: "" })), "group/deepseek1214");
 });

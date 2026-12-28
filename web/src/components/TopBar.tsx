@@ -28,13 +28,16 @@ import {
   collectTeamRuns,
   fmtDur,
   fmtTok,
+  isActivelyRunningStatus,
   isTerminalStatus,
+  mergeRunScope,
   resolveRootRun,
   statusLabel,
   statusTone,
 } from "../lib/utils";
 import {
   useEnsembleStore,
+  useSelectedRunFamily,
   type ViewMode,
 } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
@@ -63,24 +66,29 @@ export function TopBar({
   const setNotifyEnabled = useEnsembleStore((s) => s.setNotifyEnabled);
   const startNewGoal = useEnsembleStore((s) => s.startNewGoal);
   const selectRun = useEnsembleStore((s) => s.selectRun);
+  const familyDetail = useSelectedRunFamily();
   const pushToast = useToastStore((s) => s.pushToast);
 
+  const scopeRuns = useMemo(
+    () => mergeRunScope(overview.runs, familyDetail),
+    [overview.runs, familyDetail],
+  );
   const curRun =
-    overview.runs.find((r) => r.id === selectedRunId) ||
+    scopeRuns.find((r) => r.id === selectedRunId) ||
     (overview.archived_runs || []).find((r) => r.id === selectedRunId);
   const curProj = overview.projects.find(
     (p) => p.id === (curRun ? curRun.project_id : selectedProjId),
   );
 
   const rootRun = useMemo(
-    () => resolveRootRun(overview.runs, curRun),
-    [curRun, overview.runs],
+    () => resolveRootRun(scopeRuns, curRun),
+    [curRun, scopeRuns],
   );
 
   const teamPeers = useMemo(() => {
-    const members = collectTeamRuns(overview.runs, curRun);
+    const members = collectTeamRuns(scopeRuns, curRun);
     return members.length > 1 ? members : [];
-  }, [curRun, overview.runs]);
+  }, [curRun, scopeRuns]);
 
   const failedRunsCount = useMemo(() => {
     if (!curRun) return 0;
@@ -138,7 +146,7 @@ export function TopBar({
     if (!curRun) return;
     try {
       const res = await api.closeTeam(rootRun?.id || curRun.id);
-      pushToast(`已收口团队并归档 (${res.closed} 个节点)`, "green");
+      pushToast(`已收口团队 (${res.closed} 个节点)`, "green");
       onRefresh();
     } catch (err) {
       pushToast(`收口失败: ${(err as Error).message}`, "red");
@@ -180,6 +188,40 @@ export function TopBar({
   const showFamilyMetrics = Boolean(
     curRun && curRun.depth === 0 && teamPeers.length > 1,
   );
+  const activePeersCount = useMemo(() => {
+    if (!curRun || curRun.depth !== 0 || teamPeers.length <= 1) return 0;
+    return teamPeers.filter(
+      (m) => m.depth > 0 && isActivelyRunningStatus(m.status),
+    ).length;
+  }, [curRun, teamPeers]);
+  const awaitingApprovalPeer = useMemo(
+    () =>
+      Boolean(
+        curRun &&
+          curRun.depth === 0 &&
+          teamPeers.some((m) => m.status === "waiting_approval"),
+      ),
+    [curRun, teamPeers],
+  );
+  const familyWaveActive = Boolean(
+    curRun &&
+      curRun.depth === 0 &&
+      !isActivelyRunningStatus(curRun.status) &&
+      curRun.status !== "waiting_approval" &&
+      activePeersCount > 0,
+  );
+  const effectiveStatus = awaitingApprovalPeer
+    ? "waiting_approval"
+    : familyWaveActive
+      ? "running"
+      : curRun?.status;
+  const effectiveStatusText = awaitingApprovalPeer
+    ? "待审批"
+    : familyWaveActive
+      ? `运行中 (${activePeersCount})`
+      : curRun
+        ? statusLabel(curRun.status)
+        : "";
   const totalTokens = showFamilyMetrics
     ? teamPeers.reduce(
         (sum, m) => sum + (m.input_tokens || 0) + (m.output_tokens || 0),
@@ -248,20 +290,23 @@ export function TopBar({
         })}
       </div>
 
-      {/* Active Context Breadcrumb */}
-      <div className="flex min-w-0 flex-1 items-center gap-2 pl-1">
+      {/* Active Context Breadcrumb (only this region shrinks; action buttons stay in a shrink-0 sibling) */}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 pl-1">
         {curProj && (
-          <span className="truncate text-[12px] text-[var(--subtle-foreground)]">
+          <span className="hidden max-w-[120px] truncate text-[12px] text-[var(--subtle-foreground)] 2xl:inline">
             {curProj.name}
           </span>
         )}
         {curRun && (
           <>
-            <span className="text-[var(--border-strong)]">/</span>
+            {curProj && (
+              <span className="hidden shrink-0 text-[var(--border-strong)] 2xl:inline">/</span>
+            )}
             {teamPeers.length > 1 ? (
               <NovaSelect
                 value={curRun.id}
                 placement="bottom"
+                className="min-w-0 max-w-[168px] shrink"
                 icon={<Users className="h-3 w-3 text-[var(--purple)]" />}
                 title="快速切换平级团队成员"
                 options={teamPeers.map((m) => ({
@@ -272,20 +317,49 @@ export function TopBar({
                 onChange={(id) => selectRun(id)}
               />
             ) : (
-              <span className="truncate text-[12.5px] font-medium text-[var(--foreground)]">
+              <span className="min-w-0 truncate text-[12.5px] font-medium text-[var(--foreground)]">
                 {curRun.label || curRun.id}
               </span>
             )}
             {curRun.mode === "swarm" && (
-              <Badge tone="green">无组长蜂群</Badge>
+              <Badge tone="green" className="hidden xl:inline-flex">
+                无组长蜂群
+              </Badge>
             )}
             {(curRun.mode === "team" || curRun.mode === "chief") &&
               teamPeers.length <= 1 && (
-                <Badge tone="purple">组长会话</Badge>
+                <Badge tone="purple" className="hidden xl:inline-flex">
+                  组长会话
+                </Badge>
               )}
-            <Badge tone={statusTone(curRun.status)}>
-              {statusLabel(curRun.status)}
-            </Badge>
+            {effectiveStatus && (
+              <span data-testid="topbar-status" className="inline-flex shrink-0">
+                <Badge
+                  tone={statusTone(effectiveStatus)}
+                  title={
+                    familyWaveActive
+                      ? `入口待命中，${activePeersCount} 名子工蜂正在运行`
+                      : undefined
+                  }
+                >
+                  {effectiveStatusText}
+                </Badge>
+              </span>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Run Controls — dedicated shrink-0 group so buttons never overflow onto right metrics */}
+      {curRun &&
+        !curRun.archived_at &&
+        (failedRunsCount > 0 ||
+          (curRun.depth === 0 && curRun.status === "idle" && !familyWaveActive) ||
+          !isTerminalStatus(curRun.status)) && (
+          <div
+            data-testid="topbar-run-actions"
+            className="flex shrink-0 items-center gap-1.5"
+          >
             {failedRunsCount > 0 && (
               <Button
                 variant="amber"
@@ -298,7 +372,7 @@ export function TopBar({
                 补跑失败 ({failedRunsCount})
               </Button>
             )}
-            {curRun.status === "idle" && (
+            {curRun.depth === 0 && curRun.status === "idle" && !familyWaveActive && (
               <Button variant="emerald" size="xs" onClick={handleCloseTeam}>
                 <CheckCircle2 className="h-3 w-3" />
                 收口团队
@@ -310,20 +384,25 @@ export function TopBar({
                 取消
               </Button>
             )}
-          </>
+          </div>
         )}
-      </div>
 
       {/* Right Metrics & Actions */}
-      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-1.5">
         {curRun && (
-          <div className="mr-2 hidden items-center gap-2 font-mono text-[11px] text-[var(--subtle-foreground)] tabular md:flex">
+          <div className="mr-1 hidden items-center gap-2 font-mono text-[11px] whitespace-nowrap text-[var(--subtle-foreground)] tabular lg:flex">
             {Array.isArray(curRun.turns) && curRun.turns.length > 1 && (
-              <span>{curRun.turns.length} 轮</span>
+              <span className="hidden 2xl:inline">{curRun.turns.length} 轮</span>
             )}
-            {curRun.duration_ms > 0 && <span>{fmtDur(curRun.duration_ms)}</span>}
+            {curRun.duration_ms > 0 && (
+              <span className="hidden 2xl:inline">{fmtDur(curRun.duration_ms)}</span>
+            )}
             {totalTokens > 0 && (
-              <span data-testid="topbar-tokens" title={costTooltip}>
+              <span
+                data-testid="topbar-tokens"
+                title={costTooltip}
+                className="hidden xl:inline"
+              >
                 {fmtTok(totalTokens)}
               </span>
             )}
@@ -361,7 +440,15 @@ export function TopBar({
           ) : (
             <ShieldCheck className="h-3 w-3" />
           )}
-          {approvalMode === "auto" ? "Auto 审批" : "手动审批"}
+          {approvalMode === "auto" ? (
+            <>
+              Auto<span className="hidden xl:inline"> 审批</span>
+            </>
+          ) : (
+            <>
+              手动<span className="hidden xl:inline">审批</span>
+            </>
+          )}
         </Button>
 
         <Button
@@ -371,7 +458,9 @@ export function TopBar({
           title="在当前工作区开启新会话（自带独立组长与隔离分支）"
         >
           <Plus className="h-3.5 w-3.5" />
-          新建会话
+          <span>
+            新建<span className="hidden xl:inline">会话</span>
+          </span>
         </Button>
 
         <IconButton

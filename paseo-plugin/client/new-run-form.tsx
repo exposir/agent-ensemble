@@ -178,8 +178,11 @@ export function NewRunForm({
       });
   };
 
+  const defaultModelLabel =
+    agent === "claude" ? "DeepSeek 默认" : agent === "codex" ? "Codex 默认" : "Neon High 默认";
   const agentSummary = AGENT_OPTIONS.find((o) => o.value === agent)?.label ?? agent;
-  const modelSummary = MODEL_OPTIONS.find((o) => o.value === model)?.label ?? model;
+  const modelSummary =
+    model === "" ? defaultModelLabel : (MODEL_OPTIONS.find((o) => o.value === model)?.label ?? model);
   const sandboxSummary = SANDBOX_OPTIONS.find((o) => o.value === sandbox)?.label ?? sandbox;
   const workerSummary = workers === 0 ? "自动人数" : `${workers} 工蜂`;
 

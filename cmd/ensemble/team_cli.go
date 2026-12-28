@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -704,17 +705,42 @@ func cmdSwarmPost(ctx context.Context, st *store.Store, args []string) {
 	}
 }
 
+func parseSwarmPostWorkers(raw string) (int, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if strings.EqualFold(s, "all") {
+		return -1, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > 16 {
+		return 0, fmt.Errorf("invalid --workers %q (expected 1..16 or all)", raw)
+	}
+	return n, nil
+}
+
 func runSwarmPost(ctx context.Context, st *store.Store, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("swarm-post", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var taskFlags multiStringFlag
+	var (
+		taskFlags   multiStringFlag
+		peerFlags   multiStringFlag
+		workersFlag string
+	)
 	fs.Var(&taskFlags, "task", "high-priority follow-up task (repeatable)")
+	fs.Var(&peerFlags, "peers", "specific warm peer ID(s) or label(s) to wake (comma-separated or repeatable)")
+	fs.StringVar(&workersFlag, "workers", "", "how many warm workers to wake (1..16 or all; omit to scale by task count)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	wakeWorkers, err := parseSwarmPostWorkers(workersFlag)
+	if err != nil {
 		return err
 	}
 	body := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if body == "" && len(taskFlags) == 0 {
-		return fmt.Errorf("usage: ensemble swarm-post [--task \"...\"] \"<follow-up mission>\"")
+		return fmt.Errorf("usage: ensemble swarm-post [--workers <N|all>] [--peers <peer,...>] [--task \"...\"] \"<follow-up mission>\"")
 	}
 	callerID := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
 	if callerID == "" {
@@ -727,12 +753,29 @@ func runSwarmPost(ctx context.Context, st *store.Store, args []string, out io.Wr
 	if caller.Depth != 0 || caller.Mode != store.RunModeSwarm {
 		return fmt.Errorf("caller %s is not a depth-0 swarm root (depth=%d mode=%s)", caller.ID, caller.Depth, caller.Mode)
 	}
-	_, tasks, woken, err := st.PostSwarmFollowupWave(ctx, caller.ID, caller.ID, body, taskFlags, true)
+	_, tasks, wokenRuns, err := st.PostSwarmFollowupWaveWithOptions(ctx, caller.ID, caller.ID, body, store.SwarmFollowupOptions{
+		ExtraTasks:     taskFlags,
+		RequireSettled: true,
+		WakeWorkers:    wakeWorkers,
+		TargetPeers:    peerFlags,
+	})
 	if err != nil {
 		return err
 	}
 	daemon.NotifyDaemonSocket(st.HomeDir())
-	fmt.Fprintf(out, "Posted follow-up wave to swarm %s blackboard (%d high-priority task(s), reopened %d warm worker(s)):\n", caller.ID, len(tasks), woken)
+	names := make([]string, 0, len(wokenRuns))
+	for _, w := range wokenRuns {
+		if strings.TrimSpace(w.Label) != "" {
+			names = append(names, fmt.Sprintf("%s(%s)", w.Label, w.ID))
+		} else {
+			names = append(names, w.ID)
+		}
+	}
+	suffix := ""
+	if len(names) > 0 {
+		suffix = " [" + strings.Join(names, ", ") + "]"
+	}
+	fmt.Fprintf(out, "Posted follow-up wave to swarm %s blackboard (%d high-priority task(s), reopened %d warm worker(s)%s):\n", caller.ID, len(tasks), len(wokenRuns), suffix)
 	for _, t := range tasks {
 		fmt.Fprintf(out, "- %s [prio=%d] %s\n", t.ID, t.Priority, t.Title)
 	}

@@ -6,6 +6,12 @@ import type { SteerDeliver } from "./api";
 
 export const SWARM_DELIVER_MODES = ["gateway", "blackboard"] as const;
 
+export const SWARM_WAKE_OPTIONS = [
+  { value: 1, label: "唤醒 1人" },
+  { value: 2, label: "2人" },
+  { value: -1, label: "全队" },
+] as const;
+
 const SWARM_DELIVER_COPY = {
   gateway: {
     label: "只读问入口",
@@ -17,24 +23,33 @@ const SWARM_DELIVER_COPY = {
   blackboard: {
     label: "投递黑板",
     activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-    hint: "投递共享黑板 · 写入高优任务并广播唤醒平级工蜂 · Enter 发送",
-    banner: "向共享黑板投递新任务（写入任务板并广播唤醒平级工蜂）",
-    toast: "已投递到蜂群共享黑板并唤醒工蜂",
+    hint: "投递共享黑板 · 运行中工蜂自由认领，不额外唤醒休眠工蜂 · Enter 发送",
+    banner: "向共享黑板投递新任务（运行中工蜂自由认领）",
+    toast: "已投递到蜂群共享黑板",
   },
 };
 
 const SWARM_SETTLED_GATEWAY_COPY = {
   label: "问入口/补查",
   activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
-  hint: "蜂群已收口 · 问入口可直答细节，要求补查将自动写黑板唤醒全部热工蜂 · Enter 发送",
-  banner: "向蜂群入口代理追问细节，或直接要求补查遗漏（自动投递黑板唤醒全队）",
-  toast: "已发送给蜂群入口代理（可直答或自动发起补查）",
+  hint: "蜂群已收口 · 入口大模型自主评估直答或按需唤醒指定数量热工蜂 · Enter 发送",
+  banner: "向蜂群入口代理追问细节或补查（入口自主评估直答或按需唤醒热工蜂）",
+  toast: "已发送给蜂群入口代理（自主评估直答或按需唤醒热工蜂）",
+};
+
+const SWARM_SETTLED_BLACKBOARD_COPY = {
+  label: "投递黑板",
+  activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
+  hint: "投递共享黑板 · 按选定名额唤醒最热工蜂认领，不无脑全唤醒 · Enter 发送",
+  banner: "向共享黑板投递新任务（按选定名额唤醒最热工蜂自由认领）",
+  toast: "已投递到蜂群共享黑板并按需唤醒热工蜂",
 };
 
 export function getSwarmDeliverCopy(mode: SteerDeliver, isSettled: boolean) {
-  return mode === "gateway" && isSettled
-    ? SWARM_SETTLED_GATEWAY_COPY
-    : SWARM_DELIVER_COPY[mode];
+  if (isSettled) {
+    return mode === "gateway" ? SWARM_SETTLED_GATEWAY_COPY : SWARM_SETTLED_BLACKBOARD_COPY;
+  }
+  return SWARM_DELIVER_COPY[mode];
 }
 
 export const COMPOSER_MODE_OPTIONS = [

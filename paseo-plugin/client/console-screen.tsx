@@ -751,12 +751,9 @@ function RunList({
         </View>
       ) : (
         groups.map((group) => {
+          const { activeMembers } = resolveFamilyStatus(group.root, [group.root, ...group.children]);
           const familyHeadline =
-            group.activeCount > 0
-              ? liveHeadlines[group.root.id] ||
-                group.children.map((c) => liveHeadlines[c.id]).find((h) => Boolean(h)) ||
-                ""
-              : "";
+            activeMembers.map((m) => liveHeadlines[m.id]).find((h) => Boolean(h)) || "";
           return (
             <FamilyCard
               key={group.root.id}
@@ -786,6 +783,7 @@ interface FamilyCardProps {
 function FamilyCard({ theme, compact, group, selected, headline, onPress }: FamilyCardProps) {
   const root = group.root;
   const { effectiveStatus, familyActive } = resolveFamilyStatus(root, [root, ...group.children]);
+  const failedChildren = group.children.filter((c) => c.status === "failed").length;
   const conclusion = stripMarkdownToPlain(extractRunConclusion(root));
   const relTime = formatRelativeTime(root.updated_at || root.created_at);
   return (
@@ -846,6 +844,9 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         {group.children.length > 0 ? <MetaChip theme={theme} label={`${group.children.length} 成员`} /> : null}
         {group.activeCount > 0 ? (
           <MetaChip theme={theme} label={`${group.activeCount} 运行中`} color={theme.colors.accent} />
+        ) : null}
+        {failedChildren > 0 ? (
+          <MetaChip theme={theme} label={`${failedChildren} 失败`} color={theme.colors.statusWarning} />
         ) : null}
         <MetaChip theme={theme} label={formatUsd(group.totalCostUsd)} />
         <MetaChip theme={theme} label={`${formatTokensCompact(group.totalTokens)} tok`} />

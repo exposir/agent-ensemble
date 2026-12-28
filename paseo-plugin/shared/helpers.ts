@@ -190,11 +190,34 @@ export function runDisplayAgent(r: Run): string {
 export function extractRunConclusion(r: Run | null | undefined): string {
   if (!r) return "";
   const turns = r.turns ?? [];
-  for (let i = turns.length - 1; i >= 0; i--) {
-    const out = (turns[i]?.output ?? "").trim();
-    if (out) return out;
+  if (turns.length > 0) {
+    const latest = turns[turns.length - 1];
+    const latestOut = (latest?.output ?? "").trim();
+    const latestErr = (latest?.error ?? "").trim();
+    // Never silently recycle an older turn as the "final conclusion" when the latest turn failed with no output
+    if (!latestOut && latestErr) return "";
+    if (latestOut) return latestOut;
+    for (let i = turns.length - 2; i >= 0; i--) {
+      const out = (turns[i]?.output ?? "").trim();
+      if (out) return out;
+    }
   }
   return (r.output ?? "").trim();
+}
+
+export function extractConclusionMeta(r: Run | null | undefined): {
+  text: string;
+  error: string;
+  isFallback: boolean;
+} {
+  if (!r) return { text: "", error: "", isFallback: false };
+  const turns = r.turns ?? [];
+  const latest = turns.length > 0 ? turns[turns.length - 1] : null;
+  const latestErr = (latest?.error ?? "").trim() || (r.last_error ?? "").trim();
+  const text = extractRunConclusion(r);
+  const isFallback =
+    text.includes("无组长蜂群自动汇总") || text.includes("收口兜底说明");
+  return { text, error: latestErr, isFallback };
 }
 
 export function summarizeTaskProgress(tasks: TeamTask[]): {
@@ -259,6 +282,34 @@ export function extractCleanTurnPrompt(turn: RunTurn): string {
   if (actor !== "human") return "";
   const raw = (turn.prompt || "").trim();
   if (!raw) return "";
+
+  // Match real daemon wrapped-prompt templates (Swarm Gateway / Team Lead busy-queued human mail)
+  const headingMatch =
+    /###\s+(?:Incoming Human Message|Incoming Peer Messages?|Unread Teammate Reports & Mail)[^\n]*\n([\s\S]*)/i.exec(
+      raw,
+    );
+  if (headingMatch) {
+    const section = headingMatch[1];
+    const lines = section.split("\n");
+    const extracted: string[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^###\s+/.test(trimmed)) break;
+      if (
+        /^Answer concisely for the human/i.test(trimmed) ||
+        /^Answer the human directly/i.test(trimmed) ||
+        /^Reply concisely/i.test(trimmed) ||
+        /^Do NOT launch workers/i.test(trimmed)
+      ) {
+        break;
+      }
+      if (/^-\s+\[#\d+\s+/.test(trimmed)) continue;
+      extracted.push(line.replace(/^ {2}/, ""));
+    }
+    const clean = extracted.join("\n").trim();
+    if (clean) return clean;
+  }
+
   const marker = raw.indexOf("Human follow-up:");
   if (marker >= 0) {
     return raw.slice(marker + "Human follow-up:".length).trim();
@@ -299,12 +350,13 @@ export function formatDurationShort(ms: number | undefined | null): string {
 export function sortProjectsByActivity(projects: Project[], runs: Run[]): Array<{ project: Project; runCount: number; activeCount: number }> {
   const counts = new Map<string, { runCount: number; activeCount: number; latest: string }>();
   for (const r of runs) {
-    if (r.depth !== 0) continue;
     const prev = counts.get(r.project_id) ?? { runCount: 0, activeCount: 0, latest: "" };
-    prev.runCount += 1;
     if (isActiveStatus(r.status)) prev.activeCount += 1;
-    const ts = r.updated_at || r.created_at || "";
-    if (ts > prev.latest) prev.latest = ts;
+    if (r.depth === 0) {
+      prev.runCount += 1;
+      const ts = r.updated_at || r.created_at || "";
+      if (ts > prev.latest) prev.latest = ts;
+    }
     counts.set(r.project_id, prev);
   }
   return projects
@@ -328,7 +380,9 @@ export function sortProjectsByActivity(projects: Project[], runs: Run[]): Array<
 
 export function runDisplayModel(r: Run): string {
   if (r.model && r.model.trim()) return r.model.trim();
-  return r.depth === 0 ? "gemini-4-neon-high" : "group/deepseek1214";
+  const agent = runDisplayAgent(r);
+  if (agent === "agy") return "gemini-4-neon-high";
+  return "group/deepseek1214";
 }
 
 export function formatTokensCompact(tokens: number): string {

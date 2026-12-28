@@ -22,9 +22,11 @@ import { api } from "../lib/api";
 import {
   cn,
   collectTeamRuns,
+  isActivelyRunningStatus,
   isTerminalStatus,
   mergeRunScope,
   relTime,
+  resolveRootRun,
   runRootGoal,
   statusLabel,
   statusTone,
@@ -59,7 +61,8 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const familyDetail = useSelectedRunFamily();
   const pushToast = useToastStore((s) => s.pushToast);
 
-  // Blackboard compose form
+  // Blackboard compose form + scope toggle
+  const [boardScope, setBoardScope] = useState<"session" | "workspace" | "all">("session");
   const [postBody, setPostBody] = useState("");
   const [postTag, setPostTag] = useState("");
   const [postRef, setPostRef] = useState("");
@@ -69,6 +72,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const [statePath, setStatePath] = useState("");
   const [stateContent, setStateContent] = useState("");
   const [savedContent, setSavedContent] = useState("");
+  const [loadingState, setLoadingState] = useState(false);
   const [savingState, setSavingState] = useState(false);
 
   const curRun = useMemo(() => {
@@ -119,10 +123,17 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     [overview.approvals],
   );
 
-  // Load STATE.md whenever active workspace changes and tab is state
+  // Load STATE.md whenever active workspace changes; reset immediately to avoid cross-project overwrite
   useEffect(() => {
-    if (!curProj?.name) return;
+    setStatePath("");
+    setStateContent("");
+    setSavedContent("");
+    if (!curProj?.name) {
+      setLoadingState(false);
+      return;
+    }
     let cancelled = false;
+    setLoadingState(true);
     api
       .getStateFile(curProj.name)
       .then((res) => {
@@ -130,20 +141,24 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
           setStatePath(res.path || "");
           setStateContent(res.content || "");
           setSavedContent(res.content || "");
+          setLoadingState(false);
         }
       })
-      .catch(() => {
-        // ignore
+      .catch((err) => {
+        if (!cancelled) {
+          setLoadingState(false);
+          pushToast(`读取 ${curProj.name} STATE.md 失败: ${(err as Error).message}`, "amber");
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [curProj?.name]);
+  }, [curProj?.name, pushToast]);
 
-  const isStateDirty = stateContent !== savedContent;
+  const isStateDirty = !loadingState && stateContent !== savedContent;
 
   const handleSaveState = async () => {
-    if (!curProj || savingState) return;
+    if (!curProj || savingState || loadingState) return;
     setSavingState(true);
     try {
       await api.saveStateFile(curProj.name, stateContent);
@@ -156,14 +171,30 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     }
   };
 
+  // Execution steps for current run family (recursive across arbitrary team depth)
+  const rootRun = useMemo(
+    () => resolveRootRun(scopeRuns, curRun),
+    [curRun, scopeRuns],
+  );
+  const rootRunId = rootRun?.id || "";
+
+  const familySteps = useMemo(
+    () => collectTeamRuns(scopeRuns, curRun),
+    [curRun, scopeRuns],
+  );
+
   const handlePublishPost = async (e: React.FormEvent) => {
     e.preventDefault();
     const body = postBody.trim();
     if (!body || posting) return;
     setPosting(true);
     try {
+      const bindSession = Boolean(rootRunId && boardScope === "session");
       await api.postBoard({
         project_id: curProj?.id,
+        root_run_id: bindSession ? rootRunId : undefined,
+        channel: bindSession ? `team:${rootRunId}` : undefined,
+        from_run: "human",
         tag: postTag.trim() || undefined,
         ref: postRef.trim() || undefined,
         body,
@@ -171,7 +202,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       setPostBody("");
       setPostTag("");
       setPostRef("");
-      pushToast("已发布至共享黑板", "green");
+      pushToast(bindSession ? "已发布至当前会话黑板" : "已发布至共享黑板", "green");
       onRefresh();
     } catch (err) {
       pushToast(`发布失败: ${(err as Error).message}`, "red");
@@ -193,22 +224,40 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     }
   };
 
-  // Execution steps for current run family (recursive across arbitrary team depth)
-  const familySteps = useMemo(
-    () => collectTeamRuns(scopeRuns, curRun),
-    [curRun, scopeRuns],
-  );
-
   const doneSteps = familySteps.filter((s) => s.status === "done").length;
+  const activeWorkerSteps = familySteps.filter(
+    (s) => s.depth > 0 && isActivelyRunningStatus(s.status),
+  ).length;
   const pct =
     familySteps.length > 0
       ? Math.round((doneSteps / familySteps.length) * 100)
       : 0;
 
+  // Scope-aware Blackboard posts (uniformly sorted newest-first seq DESC)
+  const scopedPosts = useMemo(() => {
+    const raw = scopePosts || [];
+    const effectiveScope = rootRunId ? boardScope : boardScope === "session" ? "workspace" : boardScope;
+    const memberIds = new Set(familySteps.map((m) => m.id));
+    const filtered = raw.filter((p) => {
+      if (effectiveScope === "session" && rootRunId) {
+        return (
+          p.root_run_id === rootRunId ||
+          p.channel === `team:${rootRunId}` ||
+          memberIds.has(p.from_run)
+        );
+      }
+      if (effectiveScope === "workspace" && curProj?.id) {
+        return p.project_id === curProj.id || memberIds.has(p.from_run);
+      }
+      return true;
+    });
+    return filtered.slice().sort((a, b) => b.seq - a.seq);
+  }, [scopePosts, rootRunId, boardScope, familySteps, curProj?.id]);
+
   // Filtered Blackboard posts
   const filteredPosts = useMemo(() => {
     const q = boardFilter.trim().toLowerCase();
-    return (scopePosts || []).filter((p) => {
+    return scopedPosts.filter((p) => {
       if (!q) return true;
       return (
         (p.body || "").toLowerCase().includes(q) ||
@@ -218,13 +267,12 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
         (runLabelMap.get(p.from_run) || p.from_run).toLowerCase().includes(q)
       );
     });
-  }, [boardFilter, scopePosts, runLabelMap]);
+  }, [boardFilter, scopedPosts, runLabelMap]);
 
   const workspaceSchedules = useMemo(() => {
     const all = overview.schedules || [];
     if (!curProj) return all;
-    const scoped = all.filter((s) => s.project_id === curProj.id);
-    return scoped.length > 0 ? scoped : all;
+    return all.filter((s) => s.project_id === curProj.id);
   }, [curProj, overview.schedules]);
 
   const enabledSchedulesCount = useMemo(
@@ -254,7 +302,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       id: "board",
       label: "黑板",
       icon: MessageSquareMore,
-      badge: scopePosts.length || undefined,
+      badge: scopedPosts.length || undefined,
     },
     { id: "state", label: "STATE.md", icon: FileText },
   ];
@@ -282,7 +330,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   return (
     <aside className="flex h-full min-w-0 flex-col bg-[var(--surface)]">
       {/* Tab Header */}
-      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-[var(--border)] px-2.5 select-none">
+      <div className="flex h-10 shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border)] px-2.5 select-none">
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = rightTab === tab.id;
@@ -292,7 +340,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
               type="button"
               onClick={() => setRightTab(tab.id)}
               className={cn(
-                "relative flex h-7 cursor-pointer items-center gap-1.5 rounded-[var(--radius-md)] px-2.5 text-[11.5px] font-medium transition-colors",
+                "relative flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-[var(--radius-md)] px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors",
                 active
                   ? "text-[var(--foreground)]"
                   : "text-[var(--subtle-foreground)] hover:text-[var(--muted-foreground)]",
@@ -330,8 +378,8 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
           <div className="space-y-4">
             {/* Family Topology Tree Card */}
             <section className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3">
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <MicroLabel>当前任务拓扑</MicroLabel>
                   {curRun?.archived_at && (
                     <Badge tone="neutral">已归档 · 只读</Badge>
@@ -339,6 +387,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                   {familySteps.length > 0 && (
                     <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
                       {doneSteps}/{familySteps.length} · {pct}%
+                      {activeWorkerSteps > 0 ? ` · ${activeWorkerSteps} 运行中` : ""}
                     </span>
                   )}
                 </div>
@@ -365,9 +414,15 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                           p.kind !== "decision" &&
                           (p.from_run === s.id || p.to_run === s.id),
                       ).length;
-                      const ownedTask = (scopeTasks || []).find(
-                        (t) => t.owner_run_id === s.id,
-                      );
+                      const ownedTask =
+                        (scopeTasks || []).find(
+                          (t) => t.owner_run_id === s.id && t.status !== "done",
+                        ) ||
+                        (scopeTasks || []).find((t) => t.owner_run_id === s.id);
+                      const rowStatus =
+                        isLead && !isActivelyRunningStatus(s.status) && activeWorkerSteps > 0
+                          ? "running"
+                          : s.status;
                       return (
                         <button
                           key={s.id}
@@ -388,7 +443,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                               └─
                             </span>
                           )}
-                          <StatusDot status={s.status} className="mt-1.5" />
+                          <StatusDot status={rowStatus} className="mt-1.5" />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-1.5">
                               <span className="truncate font-medium">
@@ -402,8 +457,10 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                                     ⇄{mailCnt}
                                   </span>
                                 )}
-                                <Badge tone={statusTone(s.status)}>
-                                  {statusLabel(s.status)}
+                                <Badge tone={statusTone(rowStatus)}>
+                                  {isLead && rowStatus === "running" && s.status === "idle"
+                                    ? `运行中 (${activeWorkerSteps})`
+                                    : statusLabel(rowStatus)}
                                 </Badge>
                               </div>
                             </div>
@@ -476,6 +533,40 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
 
         {rightTab === "board" && (
           <div className="space-y-3">
+            {/* Scope Filter */}
+            <div
+              data-testid="board-scope-switcher"
+              className="flex items-center gap-1 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[11px]"
+            >
+              {(
+                [
+                  { id: "session", label: "当前会话", disabled: !rootRunId },
+                  { id: "workspace", label: "当前工作区", disabled: !curProj?.id },
+                  { id: "all", label: "全部", disabled: false },
+                ] as const
+              ).map((opt) => {
+                const active =
+                  (rootRunId ? boardScope : boardScope === "session" ? "workspace" : boardScope) ===
+                  opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={opt.disabled}
+                    onClick={() => setBoardScope(opt.id)}
+                    className={cn(
+                      "flex-1 cursor-pointer rounded-[var(--radius-sm)] px-2 py-1 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                      active
+                        ? "bg-[var(--surface-elevated)] text-[var(--foreground)]"
+                        : "text-[var(--subtle-foreground)] hover:text-[var(--muted-foreground)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
             {/* Search */}
             <div className="relative flex items-center">
               <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-[var(--subtle-foreground)]" />
@@ -597,11 +688,11 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                 <Button
                   variant={isStateDirty ? "emerald" : "secondary"}
                   size="sm"
-                  disabled={savingState || !curProj}
+                  disabled={savingState || loadingState || !curProj}
                   onClick={handleSaveState}
                 >
                   <Save className="h-3.5 w-3.5" />
-                  保存
+                  {loadingState ? "读取中..." : "保存"}
                 </Button>
               </div>
 

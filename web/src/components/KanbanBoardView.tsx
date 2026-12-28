@@ -254,9 +254,24 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
     [rootRuns],
   );
 
+  const activeChildCounts = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const r of overview.runs || []) {
+      if (r.parent_run_id && isActivelyRunningStatus(r.status)) {
+        m.set(r.parent_run_id, (m.get(r.parent_run_id) || 0) + 1);
+      }
+    }
+    return m;
+  }, [overview.runs]);
+
   const hasRunning = useMemo(
-    () => activeCol.some((r) => isActivelyRunningStatus(r.status)),
-    [activeCol],
+    () =>
+      activeCol.some(
+        (r) =>
+          isActivelyRunningStatus(r.status) ||
+          (activeChildCounts.get(r.id) || 0) > 0,
+      ),
+    [activeCol, activeChildCounts],
   );
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {

@@ -185,19 +185,24 @@ export function useEnsembleOverview(selectedRunId?: string | null): EnsembleOver
   const subscription = useSubscription(watchEventsSub, EMPTY_SUBSCRIPTION_INPUT, (event) => {
     if (event.kind !== "delta" && event.kind !== "status") return;
     const refId = event.refId;
-    const isTerminalEvent =
+    const isRunEvent = Boolean(event.eventType && event.eventType.startsWith("run."));
+    const clearsHeadline =
       event.eventType === "run.done" ||
       event.eventType === "run.failed" ||
-      event.eventType === "run.cancelled";
-    if (refId && isTerminalEvent) {
+      event.eventType === "run.cancelled" ||
+      event.runStatus === "idle" ||
+      event.runStatus === "done" ||
+      event.runStatus === "failed" ||
+      event.runStatus === "cancelled";
+    if (refId && isRunEvent && clearsHeadline) {
       setHeadlinesState((prev) => {
         if (!(refId in prev)) return prev;
         const next = { ...prev };
         delete next[refId];
         return next;
       });
-    } else if (refId) {
-      const headline = event.headline ?? event.message;
+    } else if (refId && (event.headline || event.eventType === "run.live")) {
+      const headline = event.headline;
       if (headline) {
         setHeadlinesState((prev) => {
           if (prev[refId] === headline) return prev;
@@ -246,7 +251,10 @@ export function useEnsembleRunDetail(runId: string | null | undefined): Ensemble
       const data = q.state.data;
       if (!data) return ACTIVE_DETAIL_REFRESH_MS;
       const family = [data.run, ...data.family_runs];
-      return family.some((r) => isActiveStatus(r.status)) ? ACTIVE_DETAIL_REFRESH_MS : false;
+      if (family.some((r) => isActiveStatus(r.status))) return ACTIVE_DETAIL_REFRESH_MS;
+      // Keep polling during swarm idle handoff windows so blackboard wave wakeups are never missed
+      if (data.run.mode === "swarm" && data.run.status === "idle") return ACTIVE_DETAIL_REFRESH_MS;
+      return false;
     },
     retry: 1,
   });
@@ -352,6 +360,7 @@ export interface SteerRunInput {
   id: string;
   message: string;
   deliver?: "gateway" | "blackboard";
+  wakeWorkers?: number;
 }
 
 export interface SteerRunOutput {

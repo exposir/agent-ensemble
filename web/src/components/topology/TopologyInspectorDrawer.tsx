@@ -327,7 +327,11 @@ export function TopologyInspectorDrawer({
                   点对点通信与决策流 ({relatedPosts.length})
                 </div>
                 <div className="space-y-1.5">
-                  {relatedPosts.slice(-8).map((p) => (
+                  {relatedPosts
+                    .slice()
+                    .sort((a, b) => a.seq - b.seq)
+                    .slice(-8)
+                    .map((p) => (
                     <div
                       key={p.seq}
                       className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[11px]"

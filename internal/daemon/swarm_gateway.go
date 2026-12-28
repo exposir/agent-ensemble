@@ -69,7 +69,9 @@ func (d *Daemon) finishSwarmGatewayTurn(ctx context.Context, proj store.Project,
 // handleSwarmGatewayFailure keeps the swarm alive when a Gateway turn fails:
 //   - Mid-run progress query failure (or synthesis failure when new work arrived concurrently):
 //     root returns to idle with the error noted; running workers are untouched.
-//   - Truly quiescent synthesis failure: fall back to the zero-token host summary and close the family.
+//   - Truly quiescent `team-quiesced` synthesis failure: fall back to the zero-token host summary and close the family.
+//   - Settled human follow-up turn failure: NEVER overwrite the user's prompt with the old host summary;
+//     return false so the caller records the real error cleanly on the failed turn.
 func (d *Daemon) handleSwarmGatewayFailure(ctx context.Context, proj store.Project, run store.Run, resp runner.Response, runErr error) bool {
 	peers, _ := d.store.ListTeamPeers(ctx, run.ID)
 	workerCount := 0
@@ -81,11 +83,21 @@ func (d *Daemon) handleSwarmGatewayFailure(ctx context.Context, proj store.Proje
 	if workerCount == 0 {
 		return false
 	}
+	latest, gerr := d.store.GetRun(ctx, run.ID)
+	if gerr != nil {
+		latest = run
+	}
 	active := d.hasActiveTeammates(ctx, run.ID)
 	openCnt, inProgCnt, _, _ := d.store.CountTeamTasksByStatus(ctx, run.ID)
 	hasWakeableWorkerMail := d.store.HasUndeliveredWakeableMailWithCaps(ctx, run.ID, 0, d.maxTeamTurns(), true)
-	quiescent := !active && openCnt == 0 && inProgCnt == 0 && !hasWakeableWorkerMail
+	hasHumanMail := d.store.HasUnreadHumanOrScheduleMail(ctx, run.ID)
+	quiescent := !active && openCnt == 0 && inProgCnt == 0 && !hasWakeableWorkerMail && !hasHumanMail
 	if quiescent {
+		if lastTurnActor(latest) != "team-quiesced" {
+			// Human follow-up / direct steer failed after workers were already settled:
+			// surface the real failure error instead of replacing the answer with the host summary.
+			return false
+		}
 		closed, ferr := d.finalizeSwarmFallback(ctx, proj.ID, run.ID, "gateway turn failed: "+runErr.Error())
 		if ferr == nil {
 			if closed {
@@ -146,7 +158,7 @@ func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText 
 	workerCount, allTerminal := swarmWorkerStats(peers)
 	if workerCount > 0 && allTerminal {
 		b.WriteString("All workers are settled/terminal. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
-		b.WriteString("Answer the human directly from verified state. If the human explicitly asks for a follow-up check or deeper investigation (补查), you may call `ensemble swarm-post [--task \"...\"] \"...\"` once to post high-priority follow-up work to the blackboard and wake warm workers.\n")
+		b.WriteString("Evaluate with your own judgment: answer directly if no worker execution is needed (or if the request is a host-only action like `git push`/`deploy` blocked in worker sandboxes). Otherwise choose the exact wake count/targets and call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once (e.g. `--workers 1` or `--peers peer-6` for a focused task, `--workers 2..N` for parallel/QA, `--workers all` only for broad exploration).\n")
 	} else {
 		b.WriteString("Do NOT launch workers, message peers, or modify tasks/board. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
 	}

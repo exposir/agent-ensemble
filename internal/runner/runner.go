@@ -512,7 +512,10 @@ func resolvePeerHome() string {
 }
 
 type peerStateUsage struct {
-	Usage *struct {
+	Agent   string `json:"agent"`
+	Session string `json:"session"`
+	Turns   int    `json:"turns"`
+	Usage   *struct {
 		Turns        int     `json:"turns"`
 		InputTokens  int64   `json:"input_tokens"`
 		OutputTokens int64   `json:"output_tokens"`
@@ -520,19 +523,19 @@ type peerStateUsage struct {
 	} `json:"usage"`
 }
 
-func readPeerTopicStats(peerHome, topic string) (turns int, costUSD float64, inTok, outTok int64) {
+func readPeerTopicStats(peerHome, topic string) (turns int, costUSD float64, inTok, outTok int64, ok bool) {
 	if peerHome == "" || topic == "" {
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, false
 	}
 	b, err := os.ReadFile(filepath.Join(peerHome, "topics", topic, "state.json"))
 	if err != nil {
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, false
 	}
 	var st peerStateUsage
 	if err := json.Unmarshal(b, &st); err != nil || st.Usage == nil {
-		return 0, 0, 0, 0
+		return 0, 0, 0, 0, false
 	}
-	return st.Usage.Turns, st.Usage.CostUSD, st.Usage.InputTokens, st.Usage.OutputTokens
+	return st.Usage.Turns, st.Usage.CostUSD, st.Usage.InputTokens, st.Usage.OutputTokens, true
 }
 
 const (
@@ -563,7 +566,7 @@ func compactPeerTopic(peerHome, topic string) bool {
 
 // ReadPeerTopicUsage extracts real token and USD spend from ~/.peer/topics/<topic>/state.json.
 func ReadPeerTopicUsage(peerHome, topic string) (costUSD float64, inTok, outTok int64) {
-	_, costUSD, inTok, outTok = readPeerTopicStats(peerHome, topic)
+	_, costUSD, inTok, outTok, _ = readPeerTopicStats(peerHome, topic)
 	return costUSD, inTok, outTok
 }
 
@@ -571,21 +574,27 @@ func (r *PeerRunner) Name() string { return "peer" }
 
 func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	agent := EffectiveAgentForRequest(req)
-	model := AdaptModelForRequest(agent, req)
-
 	peerHome := r.PeerHome
 	if peerHome == "" {
 		peerHome = resolvePeerHome()
 	}
 	topic := "ens-" + req.Run.ID
-	prevTurns, prevCost, prevIn, prevOut := readPeerTopicStats(peerHome, topic)
+	prevTurns, prevCost, prevIn, prevOut, prevStatsOK := readPeerTopicStats(peerHome, topic)
 	compacted := false
 	if ShouldCompactChiefTopic(req.Run.Mode, prevTurns, prevIn) && compactPeerTopic(peerHome, topic) {
-		prevTurns, prevCost, prevIn, prevOut = 0, 0, 0, 0
+		prevTurns, prevCost, prevIn, prevOut, prevStatsOK = 0, 0, 0, 0, false
 		compacted = true
 	}
-	isWarmSession := prevTurns > 0
+
+	// Preserve existing peer topic binding (meta / state.json) when resuming an older session
+	// so changing global default agents never breaks pre-existing topics with "已绑定 X，不能改用 Y".
+	boundAgent, hasSession := readPeerTopicBinding(peerHome, topic)
+	agent := EffectiveAgentForRequest(req)
+	if boundAgent != "" && !compacted {
+		agent = boundAgent
+	}
+	model := AdaptModelForRequest(agent, req)
+	isWarmSession := prevTurns > 0 || hasSession
 
 	args := []string{"ask", topic, "--agent", agent, "--cwd", req.WorkDir, "--scope", "ensemble-" + req.Run.ID}
 	if model != "" {
@@ -619,9 +628,13 @@ func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 	err := cmd.Run()
 	out := strings.TrimSpace(stdout.String())
 	afterCost, afterIn, afterOut := ReadPeerTopicUsage(peerHome, topic)
-	costUSD := max(0.0, afterCost-prevCost)
-	inTok := max(int64(0), afterIn-prevIn)
-	outTok := max(int64(0), afterOut-prevOut)
+	var costUSD float64
+	var inTok, outTok int64
+	if prevStatsOK || !isWarmSession {
+		costUSD = max(0.0, afterCost-prevCost)
+		inTok = max(int64(0), afterIn-prevIn)
+		outTok = max(int64(0), afterOut-prevOut)
+	}
 	resp := Response{
 		Output:       out,
 		CostUSD:      costUSD,

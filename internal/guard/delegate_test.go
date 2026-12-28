@@ -658,9 +658,35 @@ func TestEvaluateSwarmGatewayHookReadAndToolBoundary(t *testing.T) {
 }
 
 func TestSwarmGatewaySystemPromptCoversPhasesAndBoundaries(t *testing.T) {
-	for _, want := range []string{"Swarm Gateway", "swarm-launch", "workers", "2..16", "idle", "只读", "ensemble show", "STATE.md", "paseo-progress"} {
+	for _, want := range []string{"Swarm Gateway", "swarm-launch", "swarm-post", "--workers", "--peers", "workers", "2..16", "idle", "只读", "ensemble show", "STATE.md", "paseo-progress"} {
 		if !strings.Contains(SwarmGatewaySystemPrompt, want) {
 			t.Fatalf("SwarmGatewaySystemPrompt missing %q", want)
+		}
+	}
+}
+
+func TestEvaluateSwarmPostSelectiveWakeFlags(t *testing.T) {
+	for _, cmd := range []string{
+		`ensemble swarm-post --workers 1 "单点修改"`,
+		`ensemble swarm-post --workers=2 --task "A" --task "B" "双路补查"`,
+		`ensemble swarm-post --workers all "广度深挖"`,
+		`ensemble swarm-post --peers peer-6 "定向打包"`,
+		`ensemble swarm-post --peers=peer-4,peer-6 --workers 2 "修改加QA"`,
+	} {
+		if d := runSwarmBash(t, "settled", cmd); !d.Allow {
+			t.Fatalf("settled phase expected allow for %q, got deny: %s", cmd, d.Reason)
+		}
+	}
+	for _, cmd := range []string{
+		`ensemble swarm-post --workers 0 "zero"`,
+		`ensemble swarm-post --workers 17 "too many"`,
+		`ensemble swarm-post --workers nope "invalid"`,
+		`ensemble swarm-post --peers "" "empty peer"`,
+		`ensemble swarm-post --peers $(whoami) "subst"`,
+		`ensemble swarm-post --workers 1`,
+	} {
+		if d := runSwarmBash(t, "settled", cmd); d.Allow {
+			t.Fatalf("settled phase expected deny for %q, got allow", cmd)
 		}
 	}
 }

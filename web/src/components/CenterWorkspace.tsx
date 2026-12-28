@@ -19,11 +19,22 @@ import {
   runModelLabel,
 } from "../lib/utils";
 import {
+  extractWrappedHumanPrompt,
+  formatPromptSize,
+  isSystemWakeActor,
+  summarizeSystemWakePrompt,
+} from "../lib/turn-prompts";
+import {
   useEnsembleStore,
   useSelectedRunFamily,
 } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Run } from "../types";
+import {
+  ActiveWaveSection,
+  FollowupTimelineCard,
+  deriveActiveWaveData,
+} from "./ActiveWaveSection";
 import { ApprovalCard } from "./ApprovalCard";
 import { ComposerBar } from "./ComposerBar";
 import { LiveStreamCard } from "./LiveStreamCard";
@@ -37,87 +48,11 @@ import {
 } from "./WorkspaceSubcards";
 import { WorktreeDiffCard } from "./WorktreeDiffCard";
 
-const SYSTEM_WAKE_ACTORS = new Set([
-  "team-quiesced",
-  "mailbox",
-  "task-board",
-  "followup-wave",
-]);
-
-export function isSystemWakeActor(
-  createdBy: string | undefined,
-  isFirst: boolean,
-): boolean {
-  const actor = (createdBy || "").trim().toLowerCase();
-  const isSystem =
-    SYSTEM_WAKE_ACTORS.has(actor) ||
-    actor.startsWith("peer:") ||
-    actor.startsWith("schedule:");
-  if (!isSystem) return false;
-  if (!isFirst) return true;
-  return actor.startsWith("schedule:");
-}
-
-function formatPromptSize(raw: string): string {
-  const bytes = new Blob([raw]).size;
-  return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
-}
-
-export function summarizeSystemWakePrompt(
-  createdBy: string | undefined,
-  raw: string,
-): string {
-  const actor = (createdBy || "").trim().toLowerCase();
-  let kind = "唤醒上下文";
-  if (actor === "team-quiesced") kind = "收敛汇总上下文";
-  else if (actor === "mailbox") kind = "信箱唤醒上下文";
-  else if (actor === "task-board") kind = "任务解锁唤醒上下文";
-  else if (actor === "followup-wave") kind = "二次补查唤醒上下文";
-  else if (actor.startsWith("peer:")) kind = "同伴质询上下文";
-  else if (actor.startsWith("schedule:")) kind = "定时巡航上下文";
-  return `系统自动注入${kind} · ${formatPromptSize(raw)}`;
-}
-
-// extractWrappedHumanPrompt unwraps busy-queued human follow-up messages that the daemon wrapped
-// in a system roster/taskboard template (`### Swarm Gateway — Human Follow-up` or `### Team Roster`)
-// so the user's bubble displays their actual message cleanly while tucking the system wrapper away.
-export function extractWrappedHumanPrompt(
-  raw: string,
-): { humanText: string; systemContext: string } | null {
-  const trimmed = (raw || "").trim();
-  if (
-    !trimmed.startsWith("### Swarm Gateway — Human Follow-up") &&
-    !trimmed.startsWith("### Team Roster")
-  ) {
-    return null;
-  }
-  const headingRe = /^### Incoming (?:Human|Peer) Messages?\s*$/m;
-  const match = headingRe.exec(trimmed);
-  if (!match) return null;
-  let section = trimmed.slice(match.index + match[0].length);
-  const nextSection = section.search(/\n### /);
-  if (nextSection >= 0) section = section.slice(0, nextSection);
-  const footerRe =
-    /\n\n(?:Answer concisely|Respond directly|If the human|Do NOT )/m;
-  const footerIdx = section.search(footerRe);
-  if (footerIdx >= 0) section = section.slice(0, footerIdx);
-
-  const lines = section.trim().split("\n");
-  const bodies: string[] = [];
-  let cur: string[] = [];
-  for (const line of lines) {
-    if (/^- \[#\d+ [^\]]+\].*:\s*$/.test(line)) {
-      if (cur.length > 0) bodies.push(cur.join("\n").trim());
-      cur = [];
-      continue;
-    }
-    cur.push(line.startsWith("  ") ? line.slice(2) : line);
-  }
-  if (cur.length > 0) bodies.push(cur.join("\n").trim());
-  const humanText = bodies.filter(Boolean).join("\n\n").trim();
-  if (!humanText) return null;
-  return { humanText, systemContext: trimmed };
-}
+export {
+  extractWrappedHumanPrompt,
+  isSystemWakeActor,
+  summarizeSystemWakePrompt,
+} from "../lib/turn-prompts";
 
 export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const overview = useEnsembleStore((s) => s.overview);
@@ -126,6 +61,8 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const fullRunsById = useEnsembleStore((s) => s.fullRunsById);
   const cacheFullRun = useEnsembleStore((s) => s.cacheFullRun);
   const selectRun = useEnsembleStore((s) => s.selectRun);
+  const setRightTab = useEnsembleStore((s) => s.setRightTab);
+  const liveHeadlines = useEnsembleStore((s) => s.liveHeadlines);
   const familyDetail = useSelectedRunFamily();
   const pushToast = useToastStore((s) => s.pushToast);
 
@@ -135,9 +72,10 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     Record<string, boolean>
   >({});
 
-  const [mailTarget, setMailTarget] = useState<Run | null>(null);
+  const [mailTarget, setMailTarget] = useState<{ run: Run; rootRunId: string } | null>(null);
   const [mailBody, setMailBody] = useState("");
   const [mailSending, setMailSending] = useState(false);
+  const [unarchiving, setUnarchiving] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
@@ -363,10 +301,32 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     setShowJumpBottom(false);
   }, []);
 
+  const waveData = useMemo(
+    () => deriveActiveWaveData(curRun, childRuns, turns, teamPosts, teamTasks),
+    [curRun, childRuns, turns, teamPosts, teamTasks],
+  );
+  const {
+    activeChildRuns,
+    followupsBeforeTurn,
+    followupBoardPosts,
+    activeWaveTasks,
+    latestWavePosts,
+    show: showActiveWaveSection,
+  } = waveData;
+
+  useEffect(() => {
+    setMailTarget(null);
+    stickBottomRef.current = true;
+    setShowJumpBottom(false);
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [curRun?.id]);
+
   useEffect(() => {
     if (!stickBottomRef.current || !scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [turns.length, teamPosts.length, teamTasks.length, curRun?.status]);
+  }, [turns.length, followupBoardPosts.length, activeChildRuns.length, curRun?.status]);
 
   const handleSendDirectPeerMail = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -375,17 +335,17 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     setMailSending(true);
     try {
       await api.postBoard({
-        project_id: mailTarget.project_id,
-        root_run_id: rootRunId,
-        channel: `team:${rootRunId}`,
+        project_id: mailTarget.run.project_id,
+        root_run_id: mailTarget.rootRunId,
+        channel: `team:${mailTarget.rootRunId}`,
         from_run: "human",
-        to_run: mailTarget.id,
+        to_run: mailTarget.run.id,
         kind: "message",
         tag: "human-mail",
         body,
       });
       pushToast(
-        `已直发邮件给 ${mailTarget.label || mailTarget.id}（空闲将自动热唤醒）`,
+        `已直发邮件给 ${mailTarget.run.label || mailTarget.run.id}（空闲将自动热唤醒）`,
         "green",
       );
       setMailTarget(null);
@@ -395,6 +355,20 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
       pushToast(`发送失败: ${(err as Error).message}`, "red");
     } finally {
       setMailSending(false);
+    }
+  };
+
+  const handleUnarchiveRun = async () => {
+    if (!curRun || unarchiving) return;
+    setUnarchiving(true);
+    try {
+      await api.archiveRun(rootRunId || curRun.id, false);
+      pushToast("已恢复归档会话，现在可以继续追问", "green");
+      onRefresh();
+    } catch (err) {
+      pushToast(`恢复归档失败: ${(err as Error).message}`, "red");
+    } finally {
+      setUnarchiving(false);
     }
   };
 
@@ -502,8 +476,12 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                   ? "readonly"
                   : curRun.sandbox_mode || "worktree";
 
+                const priorFollowups = followupsBeforeTurn.get(idx) || [];
                 return (
                   <React.Fragment key={t.seq || idx}>
+                    {priorFollowups.map((fp) => (
+                      <FollowupTimelineCard key={fp.seq} post={fp} />
+                    ))}
                     <div className="ml-auto w-full max-w-[86%] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-4 py-3">
                       <div
                         data-testid={`turn-meta-${seq}`}
@@ -655,7 +633,9 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         decisionPosts={decisionPosts}
                         resolveActor={resolveActor}
                         onSelectRun={selectRun}
-                        onMailPeer={setMailTarget}
+                        onMailPeer={(peer) =>
+                          setMailTarget({ run: peer, rootRunId })
+                        }
                       />
                     )}
 
@@ -676,6 +656,22 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                 );
               })}
 
+              {showActiveWaveSection && (
+                <ActiveWaveSection
+                  curRun={curRun}
+                  childRuns={childRuns}
+                  activeChildRuns={activeChildRuns}
+                  followupBoardPosts={followupBoardPosts}
+                  activeWaveTasks={activeWaveTasks}
+                  latestWavePosts={latestWavePosts}
+                  totalTeamPosts={teamPosts.length}
+                  liveHeadlines={liveHeadlines}
+                  resolveActor={resolveActor}
+                  onSelectRun={selectRun}
+                  onOpenBoard={() => setRightTab("board")}
+                />
+              )}
+
               {runApprovals.map((apr) => (
                 <ApprovalCard
                   key={apr.id}
@@ -684,7 +680,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                 />
               ))}
 
-              {isManagedWorktree(curRun) && (
+              {isManagedWorktree(curRun) && !curRun.archived_at && (
                 <WorktreeDiffCard run={curRun} onRefresh={onRefresh} />
               )}
             </motion.div>
@@ -709,17 +705,36 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
         )}
       </AnimatePresence>
 
-      <ComposerBar
-        curRun={curRun}
-        curProj={curProj}
-        draftSeed={draftSeed}
-        onDraftConsumed={() => setDraftSeed("")}
-        onRefresh={onRefresh}
-      />
+      {curRun?.archived_at ? (
+        <div
+          data-testid="archived-readonly-footer"
+          className="flex shrink-0 items-center justify-between gap-3 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 text-[12px] text-[var(--subtle-foreground)]"
+        >
+          <span className="min-w-0 truncate">
+            当前为已归档历史会话（只读），恢复归档后可继续追问或投递黑板。
+          </span>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={unarchiving}
+            onClick={handleUnarchiveRun}
+          >
+            {unarchiving ? "恢复中..." : "恢复归档并继续"}
+          </Button>
+        </div>
+      ) : (
+        <ComposerBar
+          curRun={curRun}
+          curProj={curProj}
+          draftSeed={draftSeed}
+          onDraftConsumed={() => setDraftSeed("")}
+          onRefresh={onRefresh}
+        />
+      )}
 
       <DialogFrame
         open={mailTarget !== null}
-        title={`直发邮件给 ${mailTarget?.label || mailTarget?.id || ""}`}
+        title={`直发邮件给 ${mailTarget?.run.label || mailTarget?.run.id || ""}`}
         eyebrow="direct peer mailbox"
         onClose={() => setMailTarget(null)}
         busy={mailSending}

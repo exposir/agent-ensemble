@@ -213,10 +213,15 @@ export class EnsembleClient {
     id: string,
     message: string,
     deliver?: SteerDeliver,
+    wakeWorkers?: number,
   ): Promise<{ ok: boolean; queued: boolean; run: Run }> {
     const encoded = encodeURIComponent(id);
+    const body: Record<string, unknown> = { message, deliver };
+    if (deliver === "blackboard" && wakeWorkers !== undefined) {
+      body.wake_workers = wakeWorkers;
+    }
     const { data, headers } = await this.request("POST", `/api/runs/${encoded}/steer`, {
-      body: { message, deliver },
+      body,
     });
     const run = parseWithSchema(RunSchema, data, `POST /api/runs/${id}/steer`);
     return { ok: true, queued: headers.get("x-ensemble-queued") === "1", run };

@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestCreateSwarmAutoModeVsExplicitDispatch(t *testing.T) {
@@ -335,11 +337,18 @@ func TestPostSwarmBlackboardRequiresSwarmAndReopensWorkers(t *testing.T) {
 	if len(posts) != 1 || posts[0].ToRun != "*" || posts[0].Ref != tasks[0].ID || posts[0].Body != "New wave\nDetails here" {
 		t.Fatalf("unexpected blackboard broadcast: %+v", posts)
 	}
-	for _, w := range workers {
-		got, _ := st.GetRun(ctx, w.ID)
-		if got.Status != RunIdle || got.LastError != "" || got.ClaimedBy != "" {
-			t.Fatalf("worker %s not reopened cleanly: status=%s err=%q claimed=%q", w.ID, got.Status, got.LastError, got.ClaimedBy)
-		}
+	// 1-task blackboard drop prioritizes cleanly done worker[1] over failed worker[0] and
+	// pre-marks sleeping worker[0] in delivered_to_json so it is never spuriously woken later.
+	gotDone, _ := st.GetRun(ctx, workers[1].ID)
+	if gotDone.Status != RunIdle || gotDone.LastError != "" || gotDone.ClaimedBy != "" {
+		t.Fatalf("done worker %s not reopened cleanly: status=%s err=%q claimed=%q", workers[1].ID, gotDone.Status, gotDone.LastError, gotDone.ClaimedBy)
+	}
+	gotFailed, _ := st.GetRun(ctx, workers[0].ID)
+	if gotFailed.Status != RunFailed {
+		t.Fatalf("failed worker %s should remain asleep on 1-task selective wake, got %s", workers[0].ID, gotFailed.Status)
+	}
+	if !strings.Contains(strings.Join(posts[0].DeliveredTo, ","), workers[0].ID) {
+		t.Fatalf("sleeping worker %s must be pre-marked in delivered_to_json, got %+v", workers[0].ID, posts[0].DeliveredTo)
 	}
 	if _, err := st.PostSwarmBlackboard(ctx, root.ID, "human", "   "); err == nil {
 		t.Fatal("empty blackboard message must fail")
@@ -440,5 +449,73 @@ func TestPostSwarmFollowupWaveEnforcesSettledOneShotAndPreservesWarmSession(t *t
 	}
 	if st.HasUnreadHumanOrScheduleMail(ctx, root.ID) {
 		t.Fatal("Gateway must not see its own swarm-post as unread human mail")
+	}
+}
+
+func TestPostSwarmFollowupWaveSelectiveWorkersAndPeerTargeting(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	proj, err := st.UpsertProject(ctx, Project{Name: "swarm-selective", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, workers, _, err := st.CreateSwarm(ctx, SwarmRequest{
+		ProjectID: proj.ID,
+		Workers:   3,
+		Tasks:     []string{"Wave 1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wave1Tasks, _ := st.ListTeamTasks(ctx, root.ID)
+	_, _ = st.CompleteTeamTask(ctx, wave1Tasks[0].ID, TaskDone, "done")
+	// Make workers[2] (peer-3) the freshest done worker, workers[1] (peer-2) second, workers[0] (peer-1) oldest.
+	for i, w := range workers {
+		_ = st.UpdateRunStatus(ctx, w.ID, RunDone, "", "", fmt.Sprintf("w%d", i+1), "", 0, 0)
+		time.Sleep(5 * time.Millisecond)
+	}
+	_ = st.UpdateRunStatus(ctx, root.ID, RunRunning, "", "", "wave1", "", 0, 0)
+
+	// 1. Unknown peer fails fast without mutating tasks/workers.
+	if _, _, _, err := st.PostSwarmFollowupWaveWithOptions(ctx, root.ID, root.ID, "check", SwarmFollowupOptions{
+		RequireSettled: true,
+		TargetPeers:    []string{"peer-99"},
+	}); err == nil {
+		t.Fatal("unknown peer must fail")
+	}
+
+	// 2. Explicit --peers peer-2 wakes ONLY peer-2 and suppresses peer-1 & peer-3.
+	_, tasks, woken, err := st.PostSwarmFollowupWaveWithOptions(ctx, root.ID, root.ID, "focused fix", SwarmFollowupOptions{
+		RequireSettled: true,
+		TargetPeers:    []string{"peer-2"},
+	})
+	if err != nil || len(tasks) != 1 || len(woken) != 1 || woken[0].ID != workers[1].ID {
+		t.Fatalf("targeted wake mismatch: tasks=%d woken=%+v err=%v", len(tasks), woken, err)
+	}
+	if w0, _ := st.GetRun(ctx, workers[0].ID); w0.Status != RunDone {
+		t.Fatalf("peer-1 must stay done, got %s", w0.Status)
+	}
+	if w2, _ := st.GetRun(ctx, workers[2].ID); w2.Status != RunDone {
+		t.Fatalf("peer-3 must stay done, got %s", w2.Status)
+	}
+	posts, _ := st.ListTeamPosts(ctx, root.ID)
+	if len(posts) != 1 {
+		t.Fatalf("expected 1 followup post, got %d", len(posts))
+	}
+	deliv := strings.Join(posts[0].DeliveredTo, ",")
+	if !strings.Contains(deliv, workers[0].ID) || !strings.Contains(deliv, workers[2].ID) || strings.Contains(deliv, workers[1].ID) {
+		t.Fatalf("unexpected delivered_to suppression: %+v (want peer-1 & peer-3 suppressed, peer-2 unread)", posts[0].DeliveredTo)
+	}
+
+	// 3. Mid-wave human blackboard drop (peer-2 is idle/active) must wake 0 extra sleeping workers.
+	_, _, wokenMid, err := st.PostSwarmFollowupWaveWithOptions(ctx, root.ID, "human", "mid-wave extra", SwarmFollowupOptions{
+		RequireSettled: false,
+		WakeWorkers:    0,
+	})
+	if err != nil || len(wokenMid) != 0 {
+		t.Fatalf("mid-wave auto blackboard drop must wake 0 sleeping workers, got %d err=%v", len(wokenMid), err)
+	}
+	if w0, _ := st.GetRun(ctx, workers[0].ID); w0.Status != RunDone {
+		t.Fatalf("mid-wave drop must keep peer-1 done, got %s", w0.Status)
 	}
 }

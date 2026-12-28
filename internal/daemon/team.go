@@ -33,9 +33,9 @@ func (d *Daemon) maxTurnsForRun(r store.Run) int {
 	if r.Mode == store.RunModeChief {
 		return max(defaultMaxChiefTurns, d.maxTeamTurns()*20)
 	}
-	if r.Depth == 0 && r.Mode == store.RunModeTeam {
+	if r.Depth == 0 && (r.Mode == store.RunModeTeam || r.Mode == store.RunModeSwarm) {
 		// Wave-scoped ceiling: each human/schedule follow-up gets a fresh autonomous wave
-		// without capping long-lived multi-turn Session Leads.
+		// without capping long-lived multi-turn Session Leads or Swarm Gateways.
 		priorWaves := len(r.Turns) - turnsSinceLastHuman(r)
 		if priorWaves > 0 {
 			return priorWaves + d.maxTeamTurns()
@@ -645,15 +645,15 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 				}
 				continue
 			}
+			// Post-close human follow-up with all workers already terminal: close directly
+			// instead of waking the Gateway for a late duplicate team-quiesced synthesis or overwriting with cap fallback.
+			if d.closeSettledSwarmFollowupIfNeeded(ctx, freshRoot, freshPeers) {
+				continue
+			}
 			// Turn-cap safety net: never deadlock if the Gateway consumed all its turns.
 			rootCap := d.maxTurnsForRun(freshRoot)
 			if len(freshRoot.Turns) >= rootCap {
 				d.finalizeSwarmFallback(ctx, root.ProjectID, root.ID, "gateway turn cap reached")
-				continue
-			}
-			// Post-close human follow-up with all workers already terminal: close directly
-			// instead of waking the Gateway for a late duplicate team-quiesced synthesis.
-			if d.closeSettledSwarmFollowupIfNeeded(ctx, freshRoot, freshPeers) {
 				continue
 			}
 			// Single quiescence synthesis wake with full roster, task outcomes, board log & worker outputs.

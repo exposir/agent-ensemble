@@ -5,6 +5,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { Post, Run, TeamTask } from "../shared/contracts";
 import {
   extractCleanTurnPrompt,
+  extractConclusionMeta,
   extractLatestWavePosts,
   extractRunConclusion,
   formatDurationShort,
@@ -103,8 +104,10 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const [showFullConclusion, setShowFullConclusion] = useState(false);
   const [showPrevConclusion, setShowPrevConclusion] = useState(false);
   const [showAllDoneTasks, setShowAllDoneTasks] = useState(false);
+  const [visiblePostCount, setVisiblePostCount] = useState(30);
   const [confirmAction, setConfirmAction] = useState<"cancel" | "close" | null>(null);
   const [deliver, setDeliver] = useState<"gateway" | "blackboard">("gateway");
+  const [wakeWorkers, setWakeWorkers] = useState<number>(1);
   const [steerText, setSteerText] = useState("");
 
   useEffect(() => {
@@ -115,8 +118,10 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     setShowFullConclusion(false);
     setShowPrevConclusion(false);
     setShowAllDoneTasks(false);
+    setVisiblePostCount(30);
     setConfirmAction(null);
     setDeliver("gateway");
+    setWakeWorkers(1);
     setSteerText("");
   }, [runId]);
 
@@ -183,9 +188,17 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const sortedTasks = useMemo(() => sortTasksForProgress(tasks), [tasks]);
   const latestWavePosts = useMemo(() => extractLatestWavePosts(posts, 3), [posts]);
   const taskProg = useMemo(() => summarizeTaskProgress(tasks), [tasks]);
-  const memberProg = useMemo(() => summarizeMemberProgress(allRuns), [allRuns]);
-  const conclusionText = useMemo(() => extractRunConclusion(anchorRun), [anchorRun]);
+  const memberProg = useMemo(
+    () => summarizeMemberProgress(children.length > 0 ? children : allRuns),
+    [children, allRuns],
+  );
+  const conclusionMeta = useMemo(() => extractConclusionMeta(anchorRun), [anchorRun]);
+  const conclusionText = conclusionMeta.text;
   const previewChunk = useMemo(() => truncateMarkdownSafely(conclusionText, 2400), [conclusionText]);
+  const humanFollowupPosts = useMemo(
+    () => posts.filter((p) => p.from_run === "human" && p.tag === "followup"),
+    [posts],
+  );
 
   const liveLog = useEnsembleLiveLog(anchorId, anchorActive);
   const diff = useEnsembleDiff(anchorId, section === "board");
@@ -199,6 +212,9 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     const input: SteerRunInput = { id: anchorRun.id, message };
     if (isSwarm && root && anchorRun.id === root.id) {
       input.deliver = deliver;
+      if (deliver === "blackboard" && swarmSettled) {
+        input.wakeWorkers = wakeWorkers;
+      }
     }
     void steerMutate(input)
       .then(() => {
@@ -212,7 +228,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
         setTimeout(() => void refresh(), 700);
       })
       .catch(() => {});
-  }, [steerText, anchorRun, isSwarm, root, deliver, steerMutate, refresh]);
+  }, [steerText, anchorRun, isSwarm, root, deliver, swarmSettled, wakeWorkers, steerMutate, refresh]);
 
   const performAction = useCallback(
     (id: string, action: RunActionKind) => {
@@ -289,29 +305,45 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
       : [...activeTaskList, ...doneTaskList.slice(0, 4)];
   const hiddenDoneTaskCount = sortedTasks.length - visibleTasks.length;
 
-  const steerHint = isSwarm
-    ? isChildSelected
-      ? `定向插话给成员 ${anchorRun.label || anchorRun.id}`
-      : deliver === "blackboard"
-        ? "投递共享黑板 · 写入高优任务并广播唤醒工蜂"
-        : swarmSettled
-          ? "蜂群已收口 · 问入口直答细节，补查自动唤醒热工蜂"
-          : "只读问入口 · 不打断运行中工蜂"
-    : isChildSelected
-      ? `定向插话给成员 ${anchorRun.label || anchorRun.id}`
-      : "直接给会话组长续发指令";
+  const canDeliverBlackboard = isSwarm && children.length > 0;
+  const childSteerBlocked = isChildSelected && anchorActive;
+
+  const steerHint = childSteerBlocked
+    ? `成员 ${anchorRun.label || anchorRun.id} 正在运行中 · 请切回主控投递黑板或等待本轮结束`
+    : isSwarm
+      ? isChildSelected
+        ? `定向插话给成员 ${anchorRun.label || anchorRun.id}`
+        : deliver === "blackboard" && canDeliverBlackboard
+          ? swarmSettled
+            ? "投递共享黑板 · 按选定名额唤醒最热工蜂认领"
+            : "投递共享黑板 · 运行中工蜂自由认领，不唤醒休眠工蜂"
+          : swarmSettled
+            ? "蜂群已收口 · 入口大模型自主评估直答或按需唤醒热工蜂"
+            : "只读问入口 · 不打断运行中工蜂"
+      : isChildSelected
+        ? `定向插话给成员 ${anchorRun.label || anchorRun.id}`
+        : "直接给会话组长续发指令";
   const steerPlaceholder =
     isSwarm && !isChildSelected
-      ? deliver === "blackboard"
+      ? deliver === "blackboard" && canDeliverBlackboard
         ? "输入要投递到共享黑板的任务…"
         : "向蜂群入口代理提问或追问…"
       : "输入要发送的指令…";
 
   const sectionTabs: Array<{ id: DetailSection; label: string }> = [
-    { id: "summary", label: "结论与进展" },
+    { id: "summary", label: compact ? "结论" : "结论与进展" },
     { id: "turns", label: `过程 (${turns.length})` },
     { id: "members", label: `成员 (${allRuns.length})` },
-    { id: "board", label: posts.length > 0 ? `黑板/Diff (${posts.length})` : "黑板/Diff" },
+    {
+      id: "board",
+      label: compact
+        ? posts.length > 0
+          ? `黑板 (${posts.length})`
+          : "黑板"
+        : posts.length > 0
+          ? `黑板/Diff (${posts.length})`
+          : "黑板/Diff",
+    },
   ];
 
   return (
@@ -450,7 +482,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
           </Text>
         ) : null}
 
-        {root.last_error ? (
+        {(anchorRun.last_error || conclusionMeta.error) ? (
           <View
             style={{
               padding: 10,
@@ -461,7 +493,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
             }}
           >
             <Text selectable style={{ color: theme.colors.statusDanger, fontSize: textSize(theme, "sm"), lineHeight: 18 }}>
-              {root.last_error}
+              {anchorRun.last_error || conclusionMeta.error}
             </Text>
           </View>
         ) : null}
@@ -633,9 +665,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                       ? `成员输出 · ${anchorRun.label || anchorRun.id}`
                       : anchorActive
                         ? "实时进展"
-                        : "最终结论"}
+                        : conclusionMeta.isFallback
+                          ? "收口兜底汇总"
+                          : "最终结论"}
                   </Text>
                   {anchorActive ? <ActivityIndicator size="small" color={theme.colors.accent} /> : null}
+                  {conclusionMeta.isFallback ? (
+                    <MetaChip theme={theme} label="非 LLM 终稿" color={theme.colors.statusWarning} />
+                  ) : null}
                   <MetaChip theme={theme} label={`共 ${turns.length} 轮`} />
                 </View>
 
@@ -709,8 +746,9 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                   整体进展
                 </Text>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
-                  成员 {memberProg.done}/{memberProg.total} 完成
+                  {children.length > 0 ? "工蜂" : "成员"} {memberProg.done}/{memberProg.total} 完成
                   {memberProg.active > 0 ? ` · ${memberProg.active} 运行中` : ""}
+                  {memberProg.failed > 0 ? ` · ${memberProg.failed} 失败` : ""}
                   {taskProg.total > 0 ? ` · 任务 ${taskProg.done}/${taskProg.total}` : ""}
                 </Text>
               </View>
@@ -941,6 +979,33 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
 
         {section === "turns" ? (
           <View style={{ gap: 8 }}>
+            {!isChildSelected && humanFollowupPosts.length > 0 ? (
+              <View style={{ gap: 6 }}>
+                {humanFollowupPosts.map((fp) => (
+                  <View
+                    key={`fp-${fp.seq}`}
+                    style={{
+                      padding: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.statusWarning,
+                      backgroundColor: theme.colors.surface1,
+                      gap: 4,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <MetaChip theme={theme} label={`投递黑板 #${fp.seq}`} color={theme.colors.statusWarning} />
+                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
+                        {formatRelativeTime(fp.created_at)}
+                      </Text>
+                    </View>
+                    <Text selectable style={{ color: theme.colors.foreground, fontSize: textSize(theme, "sm"), lineHeight: 19 }}>
+                      {fp.body}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
             {turns.length === 0 ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>暂无对话记录</Text>
             ) : (
@@ -1163,7 +1228,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
               ) : (
                 [...posts]
                   .reverse()
-                  .slice(0, 30)
+                  .slice(0, visiblePostCount)
                   .map((post) => {
                     const postKey = String(post.seq);
                     const postExpanded = expandedPosts[postKey] === true;
@@ -1217,6 +1282,18 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                     );
                   })
               )}
+              {posts.length > visiblePostCount ? (
+                <View style={{ flexDirection: "row" }}>
+                  <ConsoleButton
+                    theme={theme}
+                    compact={false}
+                    label={`加载更早 30 条（已显示 ${visiblePostCount}/${posts.length}）`}
+                    icon="ChevronDown"
+                    tone="neutral"
+                    onPress={() => setVisiblePostCount((n) => n + 30)}
+                  />
+                </View>
+              ) : null}
             </View>
 
             <View style={{ gap: 6 }}>
@@ -1308,7 +1385,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
           gap: 6,
         }}
       >
-        {isSwarm && !isChildSelected ? (
+        {canDeliverBlackboard && !isChildSelected ? (
           <View style={{ flexDirection: "row", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             <ChoiceChip
               theme={theme}
@@ -1324,6 +1401,31 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
               selected={deliver === "blackboard"}
               onPress={() => setDeliver("blackboard")}
             />
+            {deliver === "blackboard" && swarmSettled ? (
+              <>
+                <ChoiceChip
+                  theme={theme}
+                  compact={false}
+                  label="唤醒 1人"
+                  selected={wakeWorkers === 1}
+                  onPress={() => setWakeWorkers(1)}
+                />
+                <ChoiceChip
+                  theme={theme}
+                  compact={false}
+                  label="2人"
+                  selected={wakeWorkers === 2}
+                  onPress={() => setWakeWorkers(2)}
+                />
+                <ChoiceChip
+                  theme={theme}
+                  compact={false}
+                  label="全队"
+                  selected={wakeWorkers === -1}
+                  onPress={() => setWakeWorkers(-1)}
+                />
+              </>
+            ) : null}
           </View>
         ) : null}
         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
@@ -1357,11 +1459,11 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
           />
           <ConsoleButton
             theme={theme}
-            compact={false}
+            compact={compact}
             label="发送"
             icon="Send"
             tone="accent"
-            disabled={!steerText.trim()}
+            disabled={!steerText.trim() || childSteerBlocked}
             busy={steerRun.isPending}
             onPress={sendSteer}
           />

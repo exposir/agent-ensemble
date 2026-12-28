@@ -5,17 +5,78 @@
 package runner
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/exposir/agent-ensemble/internal/store"
 )
 
+// readPeerTopicBinding inspects ~/.peer/topics/<topic>/meta (source of truth for agent-peer)
+// and state.json to recover a pre-existing topic's bound agent CLI and warm session state.
+func readPeerTopicBinding(peerHome, topic string) (boundAgent string, hasSession bool) {
+	if peerHome == "" || topic == "" {
+		return "", false
+	}
+	topicDir := filepath.Join(peerHome, "topics", topic)
+	if mb, err := os.ReadFile(filepath.Join(topicDir, "meta")); err == nil {
+		for _, line := range strings.Split(string(mb), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "agent=") {
+				if v := strings.TrimSpace(strings.TrimPrefix(line, "agent=")); v != "" {
+					boundAgent = v
+				}
+			} else if strings.HasPrefix(line, "session=") {
+				if strings.TrimSpace(strings.TrimPrefix(line, "session=")) != "" {
+					hasSession = true
+				}
+			}
+		}
+	}
+	if sb, err := os.ReadFile(filepath.Join(topicDir, "state.json")); err == nil {
+		var st peerStateUsage
+		if json.Unmarshal(sb, &st) == nil {
+			if boundAgent == "" && strings.TrimSpace(st.Agent) != "" {
+				boundAgent = strings.TrimSpace(st.Agent)
+			}
+			if strings.TrimSpace(st.Session) != "" || st.Turns > 0 {
+				hasSession = true
+			}
+		}
+	}
+	return boundAgent, hasSession
+}
+
+// inferAgentFromModel derives the compatible agent CLI from an explicit model name when
+// Run.AgentCLI is empty (crucial for backward compatibility with pre-tiering sessions whose
+// persisted model is group/deepseek1214 and whose peer topic is bound to claude).
+func inferAgentFromModel(model string) string {
+	low := strings.ToLower(strings.TrimSuffix(strings.Split(strings.TrimSpace(model), "#")[0], "[1m]"))
+	switch {
+	case low == "":
+		return ""
+	case strings.HasPrefix(low, "group/deepseek") || low == "deepseek1214" || low == "deepseek-flash-1214" || strings.HasPrefix(low, "claude-"):
+		return "claude"
+	case strings.HasPrefix(low, "gpt-"):
+		return "codex"
+	case strings.HasPrefix(low, "gemini-"):
+		return store.DefaultRootAgent
+	default:
+		return ""
+	}
+}
+
 // EffectiveAgentForRequest resolves the agent CLI for a run: an explicit override wins;
-// depth-0 controllers/entry agents default to agy; workers keep the project/global default.
+// an explicit model family infers its compatible agent for legacy rows; depth-0 controllers
+// default to agy; workers keep the project/global default.
 func EffectiveAgentForRequest(req Request) string {
 	if agent := strings.TrimSpace(req.Run.AgentCLI); agent != "" {
 		return agent
+	}
+	if inferred := inferAgentFromModel(req.Run.Model); inferred != "" {
+		return inferred
 	}
 	if req.Run.Depth == 0 {
 		return store.DefaultRootAgent

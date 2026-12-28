@@ -226,12 +226,20 @@ func TestSwarmGatewayMsgInboxForcesNonAckReadOnly(t *testing.T) {
 
 func TestSwarmPostHookSettledPhaseAndCLIRoundTrip(t *testing.T) {
 	home := t.TempDir()
-	postCmd := `{"tool_name":"Bash","tool_input":{"command":"ensemble swarm-post --task \"补查 Docker\" \"漏查了 Docker，补查一下\""}}`
+	postCmd := `{"tool_name":"Bash","tool_input":{"command":"ensemble swarm-post --workers 1 --peers peer-2 --task \"补查 Docker\" \"漏查了 Docker，补查一下\""}}`
+	postAllCmd := `{"tool_name":"Bash","tool_input":{"command":"ensemble swarm-post --workers all \"全队广度补查\""}}`
+	badWorkersCmd := `{"tool_name":"Bash","tool_input":{"command":"ensemble swarm-post --workers 0 \"bad\""}}`
 	launchCmd := `{"tool_name":"Bash","tool_input":{"command":"ensemble swarm-launch --workers 2"}}`
 	writeCmd := `{"tool_name":"Bash","tool_input":{"command":"ensemble msg send peer-1 hi"}}`
 
 	if d := readDecision(t, home, "settled", postCmd); d["decision"] != "allow" {
 		t.Fatalf("settled phase swarm-post must be allowed: %+v", d)
+	}
+	if d := readDecision(t, home, "settled", postAllCmd); d["decision"] != "allow" {
+		t.Fatalf("settled phase swarm-post --workers all must be allowed: %+v", d)
+	}
+	if d := readDecision(t, home, "settled", badWorkersCmd); d["decision"] != "deny" {
+		t.Fatalf("settled phase swarm-post --workers 0 must be denied: %+v", d)
 	}
 	if d := readDecision(t, home, "observe", postCmd); d["decision"] != "deny" {
 		t.Fatalf("observe phase swarm-post must be denied: %+v", d)
@@ -271,11 +279,15 @@ func TestSwarmPostHookSettledPhaseAndCLIRoundTrip(t *testing.T) {
 		_ = st.UpdateRunStatus(ctx, w.ID, store.RunDone, "", "", "done", "", 0, 0)
 	}
 	_ = st.UpdateRunStatus(ctx, root.ID, store.RunRunning, "", "", "done", "", 0, 0)
+	// Single task with --peers peer-1 selectively reopens ONLY peer-1!
 	buf.Reset()
-	if err := runSwarmPost(ctx, st, []string{"--task", "补查 Docker", "漏查了 Docker，补查一下"}, &buf); err != nil {
+	if err := runSwarmPost(ctx, st, []string{"--workers", "1", "--peers", "peer-1", "--task", "补查 Docker", "漏查了 Docker，补查一下"}, &buf); err != nil {
 		t.Fatalf("runSwarmPost settled failed: %v", err)
 	}
-	if !strings.Contains(buf.String(), "reopened 2 warm worker(s)") || !strings.Contains(buf.String(), "prio=90") {
+	if !strings.Contains(buf.String(), "reopened 1 warm worker(s)") || !strings.Contains(buf.String(), workers[0].ID) || !strings.Contains(buf.String(), "prio=90") {
 		t.Fatalf("unexpected swarm-post output: %s", buf.String())
+	}
+	if got1, _ := st.GetRun(ctx, workers[1].ID); got1.Status != store.RunDone {
+		t.Fatalf("unselected peer-2 must stay done, got %s", got1.Status)
 	}
 }

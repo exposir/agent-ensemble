@@ -324,7 +324,8 @@ func TestSwarmSteerGatewayVsBlackboardSemantics(t *testing.T) {
 		t.Fatalf("default steer must not broadcast posts, got %d", len(posts))
 	}
 
-	// Explicit blackboard delivery writes task + broadcast and reopens the peer swarm.
+	// Explicit blackboard delivery with 1 task selectively reopens the hottest cleanly done worker
+	// (workers[2]) and suppresses sleeping failed/cancelled workers in delivered_to_json.
 	if err := st.UpdateRunStatus(ctx, root.ID, RunDone, "", "", "done", "", 0, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -336,6 +337,19 @@ func TestSwarmSteerGatewayVsBlackboardSemantics(t *testing.T) {
 	posts, _ := st.ListTeamPosts(ctx, root.ID)
 	if len(tasks) != 3 || tasks[0].Priority != 90 || len(posts) != 1 || posts[0].ToRun != "*" || posts[0].Ref != tasks[0].ID {
 		t.Fatalf("blackboard follow-up mismatch: tasks=%+v posts=%+v", tasks, posts)
+	}
+	if got2, _ := st.GetRun(ctx, workers[2].ID); got2.Status != RunIdle || got2.LastError != "" || got2.ClaimedBy != "" {
+		t.Fatalf("done worker %s should be selectively reopened: status=%s err=%q", workers[2].ID, got2.Status, got2.LastError)
+	}
+	if got0, _ := st.GetRun(ctx, workers[0].ID); got0.Status != RunFailed {
+		t.Fatalf("failed worker %s must stay asleep on 1-task selective wake, got %s", workers[0].ID, got0.Status)
+	}
+	if got1, _ := st.GetRun(ctx, workers[1].ID); got1.Status != RunCancelled {
+		t.Fatalf("cancelled worker %s must stay asleep on 1-task selective wake, got %s", workers[1].ID, got1.Status)
+	}
+	// Explicit wake_workers=-1 revives ALL remaining terminal workers cleanly.
+	if _, _, wokenAll, err := st.PostSwarmFollowupWaveWithOptions(ctx, root.ID, "human", "wake everyone", SwarmFollowupOptions{WakeWorkers: -1}); err != nil || len(wokenAll) != 2 {
+		t.Fatalf("explicit wake-all expected 2 remaining terminal workers reopened, got %d err=%v", len(wokenAll), err)
 	}
 	for _, w := range workers {
 		got, _ := st.GetRun(ctx, w.ID)

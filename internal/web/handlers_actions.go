@@ -312,8 +312,10 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"retried": len(woken), "runs": woken})
 	case "steer":
 		var req struct {
-			Message string `json:"message"`
-			Deliver string `json:"deliver"`
+			Message     string   `json:"message"`
+			Deliver     string   `json:"deliver"`
+			WakeWorkers int      `json:"wake_workers"`
+			TargetPeers []string `json:"target_peers"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -321,8 +323,9 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		}
 		deliver := strings.ToLower(strings.TrimSpace(req.Deliver))
 		var (
-			out    store.Run
-			queued bool
+			out        store.Run
+			queued     bool
+			wokenCount int
 		)
 		switch deliver {
 		case "", "gateway":
@@ -333,12 +336,20 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case "blackboard":
-			var err error
-			out, err = s.store.PostSwarmBlackboard(ctx, id, "human", req.Message)
+			var (
+				wokenRuns []store.Run
+				err       error
+			)
+			out, _, wokenRuns, err = s.store.PostSwarmFollowupWaveWithOptions(ctx, id, "human", req.Message, store.SwarmFollowupOptions{
+				RequireSettled: false,
+				WakeWorkers:    req.WakeWorkers,
+				TargetPeers:    req.TargetPeers,
+			})
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
+			wokenCount = len(wokenRuns)
 		default:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid deliver %q (expected gateway|blackboard)", req.Deliver)})
 			return
@@ -347,7 +358,11 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		evMsg := "Steered " + out.ID
 		switch {
 		case deliver == "blackboard":
-			evMsg = "Broadcast follow-up to swarm blackboard " + out.ID
+			if wokenCount > 0 {
+				evMsg = fmt.Sprintf("Posted follow-up to swarm blackboard %s (reopened %d worker(s))", out.ID, wokenCount)
+			} else {
+				evMsg = "Posted follow-up to swarm blackboard " + out.ID
+			}
 		case queued:
 			evMsg = "Queued follow-up to active Lead mailbox " + out.ID
 			w.Header().Set("X-Ensemble-Queued", "1")

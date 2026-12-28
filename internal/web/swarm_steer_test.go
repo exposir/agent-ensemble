@@ -112,7 +112,8 @@ func TestSwarmSteerGatewayDefaultVsBlackboardDeliver(t *testing.T) {
 		t.Fatalf("busy gateway steer posts = %+v, want single root mailbox message", posts)
 	}
 
-	// 3. deliver="blackboard" writes task + broadcast and revives workers.
+	// 3. deliver="blackboard" writes task + broadcast; default 1-task selectively revives done worker[1],
+	// while explicit wake_workers=-1 revives all remaining terminal workers including failed worker[0].
 	_ = st.UpdateRunStatus(ctx, root.ID, store.RunDone, "", "", "final", "", 0, 0)
 	_ = st.UpdateRunStatus(ctx, workers[0].ID, store.RunFailed, "", "", "", "boom", 0, 0)
 	_ = st.UpdateRunStatus(ctx, workers[1].ID, store.RunDone, "", "", "done", "", 0, 0)
@@ -136,10 +137,22 @@ func TestSwarmSteerGatewayDefaultVsBlackboardDeliver(t *testing.T) {
 	if len(allPosts) != 2 || allPosts[1].ToRun != "*" || allPosts[1].Ref != tasks[0].ID {
 		t.Fatalf("blackboard steer posts = %+v", allPosts)
 	}
+	if got1, _ := st.GetRun(ctx, workers[1].ID); got1.Status != store.RunIdle || got1.LastError != "" {
+		t.Fatalf("blackboard steer did not revive done worker %s: status=%s err=%q", workers[1].Label, got1.Status, got1.LastError)
+	}
+	if got0, _ := st.GetRun(ctx, workers[0].ID); got0.Status != store.RunFailed {
+		t.Fatalf("default 1-task blackboard steer should leave failed worker %s asleep, got %s", workers[0].Label, got0.Status)
+	}
+	bAllRes, err := postWithCSRF(ts.URL+"/api/runs/"+root.ID+"/steer", "application/json",
+		bytes.NewBufferString(`{"message":"Wake everyone","deliver":"blackboard","wake_workers":-1}`))
+	if err != nil || bAllRes.StatusCode != http.StatusOK {
+		t.Fatalf("blackboard wake-all steer failed: resp=%v err=%v", bAllRes, err)
+	}
+	bAllRes.Body.Close()
 	for _, w := range workers {
 		got, _ := st.GetRun(ctx, w.ID)
 		if got.Status != store.RunIdle || got.LastError != "" {
-			t.Fatalf("blackboard steer did not revive worker %s: status=%s err=%q", w.Label, got.Status, got.LastError)
+			t.Fatalf("blackboard wake-all did not revive worker %s: status=%s err=%q", w.Label, got.Status, got.LastError)
 		}
 	}
 

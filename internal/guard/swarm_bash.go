@@ -79,7 +79,17 @@ func validateSwarmGatewayEnsembleArgs(args []delegateShellToken, phase string) b
 	}
 }
 
-// validateSwarmPostArgs validates `ensemble swarm-post [--task "..."] "<follow-up>"`
+// validateSwarmPostWorkersValue checks --workers for `ensemble swarm-post`: "all" or integer 1..16.
+func validateSwarmPostWorkersValue(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if strings.EqualFold(s, "all") {
+		return true
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= 1 && n <= 16
+}
+
+// validateSwarmPostArgs validates `ensemble swarm-post [--workers <N|all>] [--peers <list>] [--task "..."] "<follow-up>"`
 // allowed ONLY in the `settled` phase when all workers are terminal.
 func validateSwarmPostArgs(args []delegateShellToken) bool {
 	if len(args) == 0 {
@@ -93,6 +103,26 @@ func validateSwarmPostArgs(args []delegateShellToken) bool {
 		}
 		v := a.value
 		switch {
+		case v == "--workers" || v == "-workers":
+			if i+1 >= len(args) || args[i+1].hasSubst || !validateSwarmPostWorkersValue(args[i+1].value) {
+				return false
+			}
+			i++
+		case strings.HasPrefix(v, "--workers=") || strings.HasPrefix(v, "-workers="):
+			raw := v[strings.IndexByte(v, '=')+1:]
+			if !validateSwarmPostWorkersValue(raw) {
+				return false
+			}
+		case v == "--peers" || v == "-peers":
+			if i+1 >= len(args) || args[i+1].hasSubst || strings.TrimSpace(args[i+1].value) == "" {
+				return false
+			}
+			i++
+		case strings.HasPrefix(v, "--peers=") || strings.HasPrefix(v, "-peers="):
+			raw := v[strings.IndexByte(v, '=')+1:]
+			if strings.TrimSpace(raw) == "" {
+				return false
+			}
 		case v == "--task" || v == "-task":
 			if i+1 >= len(args) || args[i+1].hasSubst {
 				return false

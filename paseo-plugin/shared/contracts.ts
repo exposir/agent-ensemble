@@ -301,6 +301,7 @@ export const steerRunRpc = defineRpc({
     id: z.string().min(1),
     message: z.string().min(1),
     deliver: z.enum(["gateway", "blackboard"]).optional(),
+    wakeWorkers: z.number().int().min(-1).max(16).optional(),
   }),
   output: z.object({
     ok: z.boolean(),
@@ -362,6 +363,7 @@ export const watchEventsSub = defineSubscription({
     kind: z.enum(["status", "delta", "heartbeat"]),
     online: z.boolean(),
     eventType: z.string().optional(),
+    runStatus: z.string().optional(),
     refId: z.string().optional(),
     projectId: z.string().optional(),
     message: z.string().optional(),

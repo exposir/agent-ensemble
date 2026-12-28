@@ -1,12 +1,15 @@
-// [INPUT]: 依赖同包 Store 写连接、runs.go 的 scanRun/runSelectCols、team_mail.go 的未读查询与唤醒源判定，以及标准库 context、strings、time
-// [OUTPUT]: 导出 WakeSwarmGatewayWithHumanMail 与 workerInheritedAgentModel，并提供蜂群种子任务解析 extractSwarmSeedTasks
-// [POS]: internal/store 的 Swarm Gateway 人源邮件唤醒器与异构分层工蜂继承规则，隔离根主控 agy 默认配置与高吞吐工蜂默认配置
+// [INPUT]: 依赖同包 Store 写连接、runs.go 的 scanRun/runSelectCols、team_mail.go 的未读查询与唤醒源判定，以及标准库 context、database/sql、errors、fmt、sort、strings、time
+// [OUTPUT]: 导出 WakeSwarmGatewayWithHumanMail、SwarmFollowupOptions、PostSwarmFollowupWaveWithOptions 与 workerInheritedAgentModel，并提供蜂群种子任务解析与定向唤醒选择
+// [POS]: internal/store 的 Swarm Gateway 人源邮件唤醒器、按需波次定向唤醒引擎与异构分层工蜂继承规则，隔离根主控 agy 默认配置与高吞吐工蜂默认配置
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -131,7 +134,7 @@ func (s *Store) WakeSwarmGatewayWithHumanMail(
 		priority = 95
 	}
 	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', last_error='', updated_at=?
+		UPDATE runs SET turns_json=?, status='pending', priority=?, claimed_by='', output='', last_error='', updated_at=?
 		WHERE id=? AND status='idle'`,
 		marshalJSON(r.Turns), priority, formatTime(now), rootRunID)
 	if err != nil {
@@ -205,4 +208,307 @@ func effectiveSwarmPeerLimit(p Run, baseMax int) int {
 		}
 	}
 	return baseMax
+}
+
+// SwarmFollowupOptions controls which warm workers a follow-up blackboard wave wakes.
+//   - WakeWorkers > 0: wake up to N best-matching terminal workers (done first, most recently updated first).
+//   - WakeWorkers < 0: wake ALL terminal workers (explicit full-swarm broadcast).
+//   - WakeWorkers == 0 (default):
+//       * If TargetPeers is non-empty: wake ONLY those named/ID peers.
+//       * If any worker is already non-terminal (mid-wave direct blackboard drop): wake 0 extra terminal workers.
+//       * Otherwise (settled): wake min(len(createdTasks), len(terminalWorkers)) (at least 1).
+type SwarmFollowupOptions struct {
+	ExtraTasks     []string
+	RequireSettled bool
+	WakeWorkers    int
+	TargetPeers    []string
+}
+
+type swarmWorkerCandidate struct {
+	ID        string
+	Label     string
+	Status    RunStatus
+	UpdatedAt time.Time
+}
+
+func matchSwarmPeerToken(w swarmWorkerCandidate, token string) bool {
+	tok := strings.ToLower(strings.TrimSpace(token))
+	if tok == "" {
+		return false
+	}
+	if strings.ToLower(strings.TrimSpace(w.ID)) == tok {
+		return true
+	}
+	label := strings.ToLower(strings.TrimSpace(w.Label))
+	if label == "" {
+		return false
+	}
+	if label == tok {
+		return true
+	}
+	// Allow matching short peer prefix like "peer-6" against "peer-6 · ..." or "peer-6 (run_...)".
+	for _, sep := range []string{" · ", " (", " - ", " "} {
+		if idx := strings.Index(label, sep); idx > 0 && strings.TrimSpace(label[:idx]) == tok {
+			return true
+		}
+	}
+	return false
+}
+
+// selectSwarmWakeTargetsTx resolves which terminal workers to reopen and which remaining terminal
+// workers must be suppressed in the followup post's delivered_to_json so they stay asleep and are
+// never haunted by stale wave broadcasts in future waves.
+func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, opts SwarmFollowupOptions, taskCount int) (wake []swarmWorkerCandidate, suppressIDs []string, err error) {
+	rows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE team_tree(id) AS (
+			SELECT ?
+			UNION ALL
+			SELECT r.id FROM runs r JOIN team_tree t ON r.parent_run_id = t.id
+		)
+		SELECT id, label, status, updated_at FROM runs
+		WHERE id IN (SELECT id FROM team_tree) AND id<>? AND depth>0
+		ORDER BY updated_at DESC, id ASC`, rootID, rootID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	var all, active, terminal []swarmWorkerCandidate
+	for rows.Next() {
+		var w swarmWorkerCandidate
+		var statusStr, updatedStr string
+		if err := rows.Scan(&w.ID, &w.Label, &statusStr, &updatedStr); err != nil {
+			return nil, nil, err
+		}
+		w.Status = RunStatus(statusStr)
+		w.UpdatedAt = parseTime(updatedStr)
+		all = append(all, w)
+		if w.Status.IsTerminal() {
+			terminal = append(terminal, w)
+		} else {
+			active = append(active, w)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	// Deterministic priority for auto-selection: cleanly completed ("done") before failed/cancelled,
+	// then most recently updated (hottest warm context), then ID ascending.
+	sort.SliceStable(terminal, func(i, j int) bool {
+		di := terminal[i].Status == RunDone
+		dj := terminal[j].Status == RunDone
+		if di != dj {
+			return di
+		}
+		if !terminal[i].UpdatedAt.Equal(terminal[j].UpdatedAt) {
+			return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
+		}
+		return terminal[i].ID < terminal[j].ID
+	})
+
+	selected := make(map[string]bool)
+	// Explicit peer targeting (--peers) is validated against all known swarm workers.
+	var targetTokens []string
+	for _, raw := range opts.TargetPeers {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				targetTokens = append(targetTokens, p)
+			}
+		}
+	}
+	for _, tok := range targetTokens {
+		matched := false
+		for _, w := range all {
+			if matchSwarmPeerToken(w, tok) {
+				matched = true
+				if w.Status.IsTerminal() && !selected[w.ID] {
+					selected[w.ID] = true
+					wake = append(wake, w)
+				}
+			}
+		}
+		if !matched {
+			return nil, nil, fmt.Errorf("unknown swarm peer %q", tok)
+		}
+	}
+
+	switch {
+	case opts.WakeWorkers < 0:
+		for _, w := range terminal {
+			if !selected[w.ID] {
+				selected[w.ID] = true
+				wake = append(wake, w)
+			}
+		}
+	case opts.WakeWorkers > 0:
+		for _, w := range terminal {
+			if len(wake) >= opts.WakeWorkers {
+				break
+			}
+			if !selected[w.ID] {
+				selected[w.ID] = true
+				wake = append(wake, w)
+			}
+		}
+	default: // WakeWorkers == 0 (auto)
+		if len(targetTokens) == 0 && len(active) == 0 {
+			want := taskCount
+			if want <= 0 {
+				want = 1
+			}
+			for _, w := range terminal {
+				if len(wake) >= want {
+					break
+				}
+				selected[w.ID] = true
+				wake = append(wake, w)
+			}
+		}
+	}
+
+	for _, w := range terminal {
+		if !selected[w.ID] {
+			suppressIDs = append(suppressIDs, w.ID)
+		}
+	}
+	return wake, suppressIDs, nil
+}
+
+// PostSwarmFollowupWaveWithOptions atomically posts high-priority (90) follow-up task(s) + a
+// blackboard broadcast (`tag=followup`) and selectively reopens the evaluated subset of warm
+// terminal workers to `idle` (pre-marking unselected sleeping workers in delivered_to_json so they
+// remain asleep at 0 tokens and are never spuriously woken in future waves).
+func (s *Store) PostSwarmFollowupWaveWithOptions(ctx context.Context, id, actor, message string, opts SwarmFollowupOptions) (Run, []TeamTask, []Run, error) {
+	message = strings.TrimSpace(message)
+	cleanTasks := extractSwarmSeedTasks("", opts.ExtraTasks)
+	if message == "" && len(cleanTasks) > 0 {
+		message = strings.Join(cleanTasks, "\n")
+	}
+	if message == "" {
+		return Run{}, nil, nil, errors.New("steer message is required")
+	}
+	if strings.TrimSpace(actor) == "" {
+		actor = "human"
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return Run{}, nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rootID, err := resolveRootRunIDTx(ctx, tx, id)
+	if err != nil {
+		return Run{}, nil, nil, err
+	}
+	root, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, rootID))
+	if err != nil {
+		return Run{}, nil, nil, err
+	}
+	if root.Depth != 0 || root.Mode != RunModeSwarm {
+		return Run{}, nil, nil, fmt.Errorf("run %s is not a swarm root", rootID)
+	}
+	var workerCnt int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE parent_run_id=? AND depth>0`, root.ID).Scan(&workerCnt); err != nil {
+		return Run{}, nil, nil, err
+	}
+	if opts.RequireSettled {
+		if workerCnt == 0 {
+			return Run{}, nil, nil, ErrSwarmNoWorkers
+		}
+		var nonTerminalWorkers int
+		if err := tx.QueryRowContext(ctx, `
+			WITH RECURSIVE team_tree(id) AS (
+				SELECT ?
+				UNION ALL
+				SELECT r.id FROM runs r JOIN team_tree t ON r.parent_run_id = t.id
+			)
+			SELECT COUNT(*) FROM runs
+			WHERE id IN (SELECT id FROM team_tree) AND id<>? AND status NOT IN ('done','failed','cancelled')`,
+			root.ID, root.ID).Scan(&nonTerminalWorkers); err != nil {
+			return Run{}, nil, nil, err
+		}
+		var unfinishedTasks int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_tasks WHERE root_run_id=? AND status IN ('open','in_progress')`, root.ID).Scan(&unfinishedTasks); err != nil {
+			return Run{}, nil, nil, err
+		}
+		if nonTerminalWorkers > 0 || unfinishedTasks > 0 {
+			return Run{}, nil, nil, fmt.Errorf("%w: non_terminal_workers=%d unfinished_tasks=%d", ErrSwarmWorkersActive, nonTerminalWorkers, unfinishedTasks)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		WITH RECURSIVE family(id) AS (
+			SELECT ?
+			UNION ALL
+			SELECT r.id FROM runs r JOIN family f ON r.parent_run_id = f.id
+		)
+		UPDATE runs SET archived_at='' WHERE id IN (SELECT id FROM family) AND archived_at <> ''`, root.ID); err != nil {
+		return Run{}, nil, nil, err
+	}
+	root.ArchivedAt = nil
+	if workerCnt == 0 {
+		var updated Run
+		if root.Status == RunIdle || root.Status.IsTerminal() {
+			updated, err = steerRunTx(ctx, tx, root, actor, message)
+			if err != nil {
+				return Run{}, nil, nil, err
+			}
+		} else {
+			if err := queueUrgentLeadMailTx(ctx, tx, root, actor, message); err != nil {
+				return Run{}, nil, nil, err
+			}
+			updated = root
+		}
+		if err := tx.Commit(); err != nil {
+			return Run{}, nil, nil, err
+		}
+		return updated, nil, nil, nil
+	}
+
+	// Predict how many tasks will be created so auto wake count matches task cardinality.
+	plannedTasks := cleanTasks
+	if len(plannedTasks) == 0 {
+		if bullets := extractSwarmSeedTasks(message, nil); len(bullets) >= 2 {
+			plannedTasks = bullets
+		} else {
+			plannedTasks = []string{message}
+		}
+	}
+	wakeTargets, suppressIDs, err := selectSwarmWakeTargetsTx(ctx, tx, root.ID, opts, len(plannedTasks))
+	if err != nil {
+		return Run{}, nil, nil, err
+	}
+	createdTasks, err := insertSwarmBlackboardTaskTx(ctx, tx, root, actor, message, cleanTasks, 90, "followup", suppressIDs)
+	if err != nil {
+		return Run{}, nil, nil, err
+	}
+	nowStr := formatTime(time.Now().UTC())
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
+		WHERE id=? AND status IN ('done','failed','cancelled')`, nowStr, root.ID); err != nil {
+		return Run{}, nil, nil, err
+	}
+	wokenRuns := make([]Run, 0, len(wakeTargets))
+	for _, target := range wakeTargets {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
+			WHERE id=? AND status IN ('done','failed','cancelled')`, nowStr, target.ID)
+		if err != nil {
+			return Run{}, nil, nil, err
+		}
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			w, rerr := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, target.ID))
+			if rerr == nil {
+				wokenRuns = append(wokenRuns, w)
+			}
+		}
+	}
+	updated, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, root.ID))
+	if err != nil {
+		return Run{}, nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Run{}, nil, nil, err
+	}
+	return updated, createdTasks, wokenRuns, nil
 }

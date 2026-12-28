@@ -126,8 +126,7 @@ export function contribute(server: PluginServerContext) {
       const data = await client.fetchOverviewSlim();
       return { online: true, baseUrl, data };
     } catch (err) {
-      const online = err instanceof EnsembleClientError && err.code === "invalid_response";
-      return { online, baseUrl, error: errorMessage(err) };
+      return { online: false, baseUrl, error: errorMessage(err) };
     }
   });
 
@@ -151,9 +150,9 @@ export function contribute(server: PluginServerContext) {
     return client.createRun(input);
   });
 
-  server.handle(steerRunRpc, async ({ id, message, deliver }) => {
+  server.handle(steerRunRpc, async ({ id, message, deliver, wakeWorkers }) => {
     await ready;
-    return client.steerRun(id, message, deliver);
+    return client.steerRun(id, message, deliver, wakeWorkers);
   });
 
   server.handle(runActionRpc, async ({ id, action, message }) => {

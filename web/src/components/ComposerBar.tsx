@@ -31,6 +31,7 @@ import {
   COMPOSER_SANDBOX_OPTIONS,
   COMPOSER_WORKER_OPTIONS,
   SWARM_DELIVER_MODES,
+  SWARM_WAKE_OPTIONS,
   getSwarmDeliverCopy,
 } from "../lib/composer-options";
 import { cn, resolveRootRun } from "../lib/utils";
@@ -95,6 +96,7 @@ export function ComposerBar({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [swarmDeliver, setSwarmDeliver] = useState<SteerDeliver>("gateway");
+  const [swarmWakeWorkers, setSwarmWakeWorkers] = useState<number>(1);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSeqRef = useRef(0);
@@ -133,6 +135,7 @@ export function ComposerBar({
   // Any switch to another session must fall back to read-only gateway queries before paint so a stray Enter can't wake workers.
   useLayoutEffect(() => {
     setSwarmDeliver("gateway");
+    setSwarmWakeWorkers(1);
   }, [swarmSessionRunId]);
   const readyAttachments = useMemo(
     () =>
@@ -279,7 +282,12 @@ export function ComposerBar({
     try {
       if ((isIntervenePeer || isSessionLead) && targetLeadRun) {
         if (isSwarmSession) {
-          await api.steerRun(targetLeadRun.id, text, swarmDeliver);
+          await api.steerRun(
+            targetLeadRun.id,
+            text,
+            swarmDeliver,
+            swarmDeliver === "blackboard" && isSwarmSettled ? swarmWakeWorkers : undefined,
+          );
         } else {
           await api.steerRun(targetLeadRun.id, text);
         }
@@ -429,6 +437,27 @@ export function ComposerBar({
                       </button>
                     );
                   })}
+                </div>
+              )}
+              {isSwarmBlackboard && isSwarmSettled && (
+                <div role="group" aria-label="黑板唤醒名额" className="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[10.5px]">
+                  {SWARM_WAKE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      data-testid={`composer-swarm-wake-${opt.value === -1 ? "all" : opt.value}`}
+                      aria-pressed={swarmWakeWorkers === opt.value}
+                      onClick={() => setSwarmWakeWorkers(opt.value)}
+                      className={cn(
+                        "cursor-pointer rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
+                        swarmWakeWorkers === opt.value
+                          ? "bg-[var(--amber-bg)] text-[var(--amber)]"
+                          : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
               )}
               {isChildView && !isIntervenePeer && (
@@ -590,8 +619,8 @@ export function ComposerBar({
           )}
         </AnimatePresence>
 
-        <div className="mt-1.5 flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-1 items-center gap-0.5">
+        <div className="mt-1.5 flex items-end justify-between gap-2">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-0.5 gap-y-1">
             <button
               type="button"
               data-testid="composer-attach-btn"
@@ -607,7 +636,7 @@ export function ComposerBar({
               <Paperclip className="h-3.5 w-3.5" />
             </button>
             {isSessionLead || isIntervenePeer ? (
-              <span className={cn("truncate px-0.5 text-[11px]", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--subtle-foreground)]")}>
+              <span className={cn("min-w-0 flex-1 truncate px-0.5 text-[11px]", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--subtle-foreground)]")}>
                 {isIntervenePeer
                   ? "定向插话子成员 · Enter 发送"
                   : isSwarmSession
@@ -618,6 +647,7 @@ export function ComposerBar({
               <>
                 <NovaSelect
                   variant="ghost"
+                  className="min-w-0 shrink"
                   value={normalizedRunMode}
                   options={modeOptions}
                   onChange={(v) => {
@@ -637,6 +667,7 @@ export function ComposerBar({
                 {normalizedRunMode === "swarm" && (
                   <NovaSelect
                     variant="ghost"
+                    className="min-w-0 shrink"
                     value={String(swarmWorkers)}
                     options={workerOptions}
                     onChange={(v) => {
@@ -647,10 +678,11 @@ export function ComposerBar({
                   />
                 )}
 
-                <span className="mx-0.5 h-3 w-px shrink-0 bg-[var(--border)]" />
+                <span className="mx-0.5 hidden h-3 w-px shrink-0 bg-[var(--border)] xl:inline-block" />
 
                 <NovaSelect
                   variant="ghost"
+                  className="min-w-0 shrink"
                   value={agentCli}
                   options={agentOptions}
                   onChange={(v) => {
@@ -668,6 +700,7 @@ export function ComposerBar({
 
                 <NovaSelect
                   variant="ghost"
+                  className="min-w-0 shrink"
                   value={model}
                   options={modelOptions}
                   onChange={(v) => setModel(v)}
@@ -675,10 +708,11 @@ export function ComposerBar({
                   title="推理模型"
                 />
 
-                <span className="mx-0.5 h-3 w-px shrink-0 bg-[var(--border)]" />
+                <span className="mx-0.5 hidden h-3 w-px shrink-0 bg-[var(--border)] xl:inline-block" />
 
                 <NovaSelect
                   variant="ghost"
+                  className="min-w-0 shrink"
                   value={sandboxMode}
                   options={sandboxOptions}
                   onChange={(v) => setSandboxMode(v as SandboxMode)}

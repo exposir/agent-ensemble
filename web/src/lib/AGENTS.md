@@ -12,5 +12,6 @@ members:
   topology-layout.ts: 拓扑引擎门面与时序泳道布局器，导出图构建、视口拟合、贝塞尔路径几何与「隐藏已完成」接入
   topology-types.ts: 拓扑引擎数据结构、尺寸常量、轮次标签构造器与团队家族树聚合函数
   topology-visibility.ts: 空间拓扑与时序泳道共用的「隐藏已完成」纯函数可见性裁剪与隐藏计数聚合
+  turn-prompts.ts: 多轮 Prompt 系统唤醒判定、字节摘要与忙时入箱人类消息拆壳纯函数库
   utils.ts: 样式合并、状态色标映射、耗时/Token 格式化、按运行深度回落的分层 Agent/模型展示标签、递归团队成员收集与归档家族范围合并纯函数库
 protocol: 变更时更新此头部，然后检查 AGENTS.md

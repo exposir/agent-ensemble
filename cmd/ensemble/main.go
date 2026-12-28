@@ -160,7 +160,7 @@ Live Runtime Levers (usable by both humans and live agents in shell):
   chief|ask [--project P] "<message>"         Route message to the workspace's single standing Chief Coordinator (auto-creates/wakes/queues)
   team|goal|spawn [--project P] "<goal>"      Queue an autonomous run (root defaults to flat peer-to-peer team; spawn is async by default)
   swarm --project P [--workers N] "<mission>" Start a leaderless swarm (0 = auto Swarm Gateway decides N; 2..16 = direct launch)
-  swarm-post [--task "..."] "<follow-up>"     [Settled Swarm Gateway] Post high-priority follow-up to blackboard & wake all warm workers
+  swarm-post [--workers N|all] [--peers P] [--task "..."] "<follow-up>" [Settled Swarm Gateway] Post follow-up to blackboard & selectively wake warm workers
   swarm-launch --workers N [--task "..."]  One-shot gateway command: spawn N equal peer workers for the current swarm root
   spawn --each "a,b,c" "...{{item}}..."       Homogeneous shard fan-out (expands {{item}} into N distinct parallel runs)
   peers [--root RUN] [--json]                 List live team roster (lead + persistent teammates & statuses)

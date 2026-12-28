@@ -569,8 +569,9 @@ func TestSwarmGatewayTurnCapFallsBackWithoutDeadlock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Push root to the configured 2-turn cap while staying idle.
-	if _, err := st.SteerRunByActor(ctx, root.ID, "human", "second turn"); err != nil {
+	// Push root to the configured 2-turn autonomous cap while staying idle (autonomous mailbox wake,
+	// not a settled human follow-up answer that must be preserved verbatim).
+	if _, err := st.SteerRunByActor(ctx, root.ID, "mailbox", "second autonomous turn"); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.UpdateRunStatus(ctx, root.ID, store.RunIdle, "", "", "turn 2 done", "", 0, 0); err != nil {
@@ -691,7 +692,10 @@ func TestSwarmGatewayTwoWaveSettledFollowupRaceClaimAndResynthesis(t *testing.T)
 				}
 				return runner.Response{Output: "Launched 2 workers for wave 1"}, nil
 			case "settled":
-				if _, _, _, err := st.PostSwarmFollowupWave(rctx, req.Run.ID, req.Run.ID, "漏查了模块 C，请补查", nil, true); err != nil {
+				if _, _, _, err := st.PostSwarmFollowupWaveWithOptions(rctx, req.Run.ID, req.Run.ID, "漏查了模块 C，请补查", store.SwarmFollowupOptions{
+					RequireSettled: true,
+					WakeWorkers:    -1, // explicit --workers all for full-cohort race test
+				}); err != nil {
 					return runner.Response{}, err
 				}
 				return runner.Response{Output: "已把模块 C 补查写入黑板并唤醒全部热工蜂"}, nil
@@ -775,5 +779,184 @@ func TestSwarmGatewayTwoWaveSettledFollowupRaceClaimAndResynthesis(t *testing.T)
 	}
 	if winner == "" {
 		t.Fatal("expected exactly one worker to win the atomic follow-up task lock")
+	}
+}
+
+func TestSwarmGatewaySettledHumanFollowupFailurePreservesErrorAndDoesNotOverwriteWithHostSummary(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	st, proj := newSwarmTestStore(t, "gw-human-fail", t.TempDir(), store.SandboxNone)
+
+	root, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID:   proj.ID,
+		Goal:        "Analyze topic X",
+		Workers:     2,
+		Tasks:       []string{"Part A", "Part B"},
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth == 0 {
+			last := req.Run.Turns[len(req.Run.Turns)-1]
+			if last.CreatedBy == "team-quiesced" {
+				return runner.Response{Output: "WAVE 1 FINAL SYNTHESIS"}, nil
+			}
+			// Human follow-up "/cf-page" fails upstream!
+			return runner.Response{}, fmt.Errorf("peer: 话题绑定失败")
+		}
+		if claimed, cerr := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, ""); cerr == nil && claimed != nil {
+			_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "done "+claimed.Title)
+			return runner.Response{Output: "completed " + claimed.Title}, nil
+		}
+		return runner.Response{Output: "idle"}, nil
+	}}
+	d := New(st, r, Config{PollInterval: 15 * time.Millisecond, MaxGlobal: 6, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(ctx) }()
+	d.Notify()
+
+	waitSwarmCondition(t, 6*time.Second, "wave 1 settled", func() bool {
+		cur, gerr := st.GetRun(ctx, root.ID)
+		return gerr == nil && cur.Status == store.RunDone && cur.Output == "WAVE 1 FINAL SYNTHESIS"
+	})
+
+	// Now user sends a direct human follow-up "/cf-page" on the settled swarm, which fails.
+	if _, _, serr := st.SteerOrQueueRun(ctx, root.ID, "human", "/cf-page"); serr != nil {
+		t.Fatal(serr)
+	}
+	d.Notify()
+
+	waitSwarmCondition(t, 6*time.Second, "failed human follow-up recorded cleanly", func() bool {
+		cur, gerr := st.GetRun(ctx, root.ID)
+		return gerr == nil && cur.Status == store.RunFailed
+	})
+	finalRoot, _ := st.GetRun(ctx, root.ID)
+	if !strings.Contains(finalRoot.LastError, "话题绑定失败") {
+		t.Fatalf("expected real failure error preserved, got %q", finalRoot.LastError)
+	}
+	if strings.Contains(finalRoot.Output, "无组长蜂群自动汇总") {
+		t.Fatalf("human follow-up failure must NEVER be overwritten with host fallback summary: %q", finalRoot.Output)
+	}
+	lastTurn := finalRoot.Turns[len(finalRoot.Turns)-1]
+	if lastTurn.Prompt != "/cf-page" || !strings.Contains(lastTurn.Error, "话题绑定失败") || strings.Contains(lastTurn.Output, "无组长蜂群自动汇总") {
+		t.Fatalf("unexpected failed human turn: %+v", lastTurn)
+	}
+}
+
+func TestSwarmGatewaySelectiveFollowupWakeOnlyRunsSelectedPeersAndPreventsStaleWake(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	st, proj := newSwarmTestStore(t, "gw-selective-wake", t.TempDir(), store.SandboxNone)
+
+	var (
+		mu         sync.Mutex
+		wave2Peers = map[string]int{}
+		wave3Peers = map[string]int{}
+		wave       = 1
+	)
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth == 0 {
+			if req.SwarmPhase == "settled" {
+				mu.Lock()
+				curWave := wave
+				mu.Unlock()
+				if curWave == 2 {
+					if _, _, _, err := st.PostSwarmFollowupWaveWithOptions(rctx, req.Run.ID, req.Run.ID, "单点定向补查 peer-2", store.SwarmFollowupOptions{
+						RequireSettled: true,
+						TargetPeers:    []string{"peer-2"},
+					}); err != nil {
+						return runner.Response{}, err
+					}
+					return runner.Response{Output: "仅唤醒 peer-2 处理单点补查"}, nil
+				}
+				if _, _, _, err := st.PostSwarmFollowupWaveWithOptions(rctx, req.Run.ID, req.Run.ID, "第三波仅唤醒 peer-1", store.SwarmFollowupOptions{
+					RequireSettled: true,
+					TargetPeers:    []string{"peer-1"},
+				}); err != nil {
+					return runner.Response{}, err
+				}
+				return runner.Response{Output: "仅唤醒 peer-1 处理第三波"}, nil
+			}
+			tasks, _ := st.ListTeamTasks(rctx, req.Run.ID)
+			return runner.Response{Output: fmt.Sprintf("SYNTHESIS tasks=%d", len(tasks))}, nil
+		}
+		mu.Lock()
+		curWave := wave
+		if curWave == 2 {
+			wave2Peers[req.Run.Label]++
+		} else if curWave == 3 {
+			wave3Peers[req.Run.Label]++
+		}
+		mu.Unlock()
+		if claimed, cerr := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, ""); cerr == nil && claimed != nil {
+			_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "done by "+req.Run.Label)
+			return runner.Response{Output: "completed " + claimed.Title}, nil
+		}
+		return runner.Response{Output: "idle"}, nil
+	}}
+	d := New(st, r, Config{PollInterval: 15 * time.Millisecond, MaxGlobal: 6, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(ctx) }()
+
+	root, workers, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID:   proj.ID,
+		Goal:        "Wave 1 parallel",
+		Workers:     3,
+		Tasks:       []string{"W1-A", "W1-B", "W1-C"},
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Notify()
+	waitSwarmCondition(t, 6*time.Second, "wave 1 settled", func() bool {
+		cur, _ := st.GetRun(ctx, root.ID)
+		return cur.Status == store.RunDone && strings.Contains(cur.Output, "tasks=3")
+	})
+
+	// Wave 2: wake ONLY peer-2.
+	mu.Lock()
+	wave = 2
+	mu.Unlock()
+	if _, _, err := st.SteerOrQueueRun(ctx, root.ID, "human", "只让 peer-2 补查一处"); err != nil {
+		t.Fatal(err)
+	}
+	d.Notify()
+	waitSwarmCondition(t, 6*time.Second, "wave 2 settled", func() bool {
+		cur, _ := st.GetRun(ctx, root.ID)
+		return cur.Status == store.RunDone && strings.Contains(cur.Output, "tasks=4")
+	})
+	mu.Lock()
+	w2 := len(wave2Peers)
+	w2Peer2 := wave2Peers["peer-2"]
+	mu.Unlock()
+	if w2 != 1 || w2Peer2 != 1 {
+		t.Fatalf("wave 2 must wake ONLY peer-2 once, got %v", wave2Peers)
+	}
+
+	// Wave 3: wake ONLY peer-1 and verify peer-1 runs ONCE (not haunted by Wave 2's suppressed broadcast).
+	mu.Lock()
+	wave = 3
+	mu.Unlock()
+	if _, _, err := st.SteerOrQueueRun(ctx, root.ID, "human", "只让 peer-1 查另一处"); err != nil {
+		t.Fatal(err)
+	}
+	d.Notify()
+	waitSwarmCondition(t, 6*time.Second, "wave 3 settled", func() bool {
+		cur, _ := st.GetRun(ctx, root.ID)
+		return cur.Status == store.RunDone && strings.Contains(cur.Output, "tasks=5")
+	})
+	mu.Lock()
+	w3 := len(wave3Peers)
+	w3Peer1 := wave3Peers["peer-1"]
+	mu.Unlock()
+	if w3 != 1 || w3Peer1 != 1 {
+		t.Fatalf("wave 3 must wake ONLY peer-1 once (zero stale wave-2 spillover), got %v", wave3Peers)
+	}
+	// Verify peer-3 stayed completely untouched since Wave 1 (still only 1 turn).
+	p3, _ := st.GetRun(ctx, workers[2].ID)
+	if len(p3.Turns) != 1 || p3.Status != store.RunDone {
+		t.Fatalf("peer-3 must stay completely asleep at 1 turn across waves 2 & 3, got turns=%d status=%s", len(p3.Turns), p3.Status)
 	}
 }

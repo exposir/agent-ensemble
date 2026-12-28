@@ -1129,6 +1129,52 @@ test("SSE bridge dedupe memory keeps the most recent 200 keys", async (t) => {
   assert.equal(sent.length, 202, "keys still inside the 200-window stay deduped");
 });
 
+test("SSE bridge notifies on second follow-up wave completion and on root run.failed", async (t) => {
+  const fake = new FakeEnsembleServer();
+  await fake.start();
+  const sent: Array<{ title: string; key?: string }> = [];
+  const bridge = new EnsembleEventBridge({
+    baseUrl: fake.url,
+    backoffMs: [20],
+    heartbeatMs: 0,
+    getNotifySettings: () => ({ notifyOnDone: true, notifyOnApproval: true }),
+    sendNotification: async (input) => {
+      sent.push({ title: input.title, key: input.key });
+      return { status: "sent", notificationId: "n" };
+    },
+  });
+  bridge.start();
+  t.after(async () => {
+    bridge.stop();
+    await fake.close();
+  });
+
+  await fake.waitForSseConnection(1);
+  await waitFor(() => bridge.isOnline(), 2_000, "bridge online");
+
+  fake.emitEvent({
+    type: "run.done",
+    ref_id: "run_swarm_root",
+    run: { id: "run_swarm_root", depth: 0, status: "done", label: "Swarm", updated_at: "2026-12-28T10:00:00Z" },
+  });
+  fake.emitEvent({
+    type: "run.done",
+    ref_id: "run_swarm_root",
+    run: { id: "run_swarm_root", depth: 0, status: "done", label: "Swarm", updated_at: "2026-12-28T15:00:00Z" },
+  });
+  fake.emitEvent({
+    type: "run.failed",
+    ref_id: "run_broken_root",
+    message: "verify failed",
+    run: { id: "run_broken_root", depth: 0, status: "failed", label: "Broken", last_error: "exit 1", updated_at: "2026-12-28T15:05:00Z" },
+  });
+
+  await waitFor(() => sent.length === 3, 2_000, "both waves and failed root notify");
+  assert.ok(sent[0].title.includes("已完成"));
+  assert.ok(sent[1].title.includes("已完成"));
+  assert.ok(sent[2].title.includes("失败"));
+});
+
 test("startDaemonRpc handles online, non-macOS, launchctl success and failure", async (t) => {
   const servers: FakeEnsembleServer[] = [];
   const track = (server: FakeEnsembleServer): FakeEnsembleServer => {

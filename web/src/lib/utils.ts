@@ -12,21 +12,33 @@ export function cn(...inputs: ClassValue[]) {
 }
 
 export function runAgentLabel(
-  run: Pick<Run, "agent_cli" | "depth"> | null | undefined,
+  run: Pick<Run, "agent_cli" | "model" | "depth"> | null | undefined,
 ): string {
   if (!run) return "agy";
   const explicit = (run.agent_cli || "").trim();
   if (explicit) return explicit;
+  const lm = (run.model || "").trim().toLowerCase();
+  if (
+    lm.startsWith("group/deepseek") ||
+    lm === "deepseek1214" ||
+    lm === "deepseek-flash-1214" ||
+    lm.startsWith("claude-")
+  ) {
+    return "claude";
+  }
+  if (lm.startsWith("gpt-")) return "codex";
   return run.depth > 0 ? "claude" : "agy";
 }
 
 export function runModelLabel(
-  run: Pick<Run, "model" | "depth"> | null | undefined,
+  run: Pick<Run, "agent_cli" | "model" | "depth"> | null | undefined,
 ): string {
   if (!run) return "gemini-4-neon-high";
   const explicit = (run.model || "").trim();
   if (explicit) return explicit;
-  return run.depth > 0 ? "group/deepseek1214" : "gemini-4-neon-high";
+  const agent = runAgentLabel(run);
+  if (agent === "agy") return "gemini-4-neon-high";
+  return "group/deepseek1214";
 }
 
 export function isSwarmGatewayRun(

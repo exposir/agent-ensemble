@@ -235,13 +235,15 @@ function layoutSwimlaneCluster(fam: TeamFamily): RawCluster {
     }
 
     if (item.chip.trigger === "mailbox") {
-      const candidates = posts.filter(
-        (p) =>
-          p.from_run !== item.run.id &&
-          p.from_run !== "human" &&
-          (p.to_run === item.run.id || p.to_run === "*") &&
-          createdMs(p.created_at) <= item.ts + 2000,
-      );
+      const candidates = posts
+        .filter(
+          (p) =>
+            p.from_run !== item.run.id &&
+            p.from_run !== "human" &&
+            (p.to_run === item.run.id || p.to_run === "*") &&
+            createdMs(p.created_at) <= item.ts + 2000,
+        )
+        .sort((a, b) => createdMs(a.created_at) - createdMs(b.created_at) || a.seq - b.seq);
       const triggerPost = candidates[candidates.length - 1];
       if (triggerPost) {
         const senderTurns = turnsByRun.get(triggerPost.from_run) || [];

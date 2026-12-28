@@ -43,7 +43,7 @@ var (
 	ErrSwarmNoWorkers = errors.New("swarm has no workers to wake")
 )
 
-func insertSwarmBlackboardTaskTx(ctx context.Context, tx *sql.Tx, root Run, actor, message string, extraTasks []string, priority int, tag string) ([]TeamTask, error) {
+func insertSwarmBlackboardTaskTx(ctx context.Context, tx *sql.Tx, root Run, actor, message string, extraTasks []string, priority int, tag string, suppressRunIDs []string) ([]TeamTask, error) {
 	now := time.Now().UTC()
 	nowStr := formatTime(now)
 	if priority <= 0 {
@@ -96,8 +96,17 @@ func insertSwarmBlackboardTaskTx(ctx context.Context, tx *sql.Tx, root Run, acto
 		broadcastBody = strings.Join(items, "\n")
 	}
 	delivered := []string{actor}
-	if actor != root.ID {
+	seenDelivered := map[string]bool{actor: true}
+	if !seenDelivered[root.ID] {
 		delivered = append(delivered, root.ID)
+		seenDelivered[root.ID] = true
+	}
+	for _, sid := range suppressRunIDs {
+		sid = strings.TrimSpace(sid)
+		if sid != "" && !seenDelivered[sid] {
+			delivered = append(delivered, sid)
+			seenDelivered[sid] = true
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO posts(project_id, root_run_id, channel, from_run, to_run, kind, tag, ref, body, no_wake, delivered_to_json, created_at)
@@ -135,136 +144,26 @@ func steerOrQueueTx(ctx context.Context, tx *sql.Tx, r Run, actor, message strin
 	return Run{}, false, fmt.Errorf("cannot steer run %s while status is %s (wait or cancel first)", r.ID, r.Status)
 }
 
-// PostSwarmBlackboard explicitly writes a follow-up task + broadcast onto a swarm's shared blackboard
-// and reopens terminal workers so a new wave can run.
+// PostSwarmBlackboard explicitly writes a follow-up task + broadcast onto a swarm's shared blackboard.
+// When workers are already active mid-wave, no sleeping workers are reopened; when settled, auto-wakes
+// min(taskCount, workerCount) hottest warm workers instead of waking the entire cohort indiscriminately.
 func (s *Store) PostSwarmBlackboard(ctx context.Context, id, actor, message string) (Run, error) {
-	updated, _, _, err := s.PostSwarmFollowupWave(ctx, id, actor, message, nil, false)
+	updated, _, _, err := s.PostSwarmFollowupWaveWithOptions(ctx, id, actor, message, SwarmFollowupOptions{
+		RequireSettled: false,
+		WakeWorkers:    0,
+	})
 	return updated, err
 }
 
 // PostSwarmFollowupWave atomically posts high-priority (90) follow-up task(s) + a blackboard
-// broadcast (`tag=followup`) and reopens all terminal warm workers to `idle` so the scheduler
-// wakes the entire swarm to compete for atomic locks or self-split orthogonal angles.
-// When requireSettled is true (Gateway `ensemble swarm-post`), the transaction strictly rejects
-// the call if any worker is still non-terminal or any task is open/in_progress — making it
-// physically impossible to interrupt a running swarm and naturally one-shot per settled wave.
+// broadcast (`tag=followup`) and wakes warm workers scaled to the created task cardinality.
 func (s *Store) PostSwarmFollowupWave(ctx context.Context, id, actor, message string, extraTasks []string, requireSettled bool) (Run, []TeamTask, int, error) {
-	message = strings.TrimSpace(message)
-	cleanTasks := extractSwarmSeedTasks("", extraTasks)
-	if message == "" && len(cleanTasks) > 0 {
-		message = strings.Join(cleanTasks, "\n")
-	}
-	if message == "" {
-		return Run{}, nil, 0, errors.New("steer message is required")
-	}
-	if strings.TrimSpace(actor) == "" {
-		actor = "human"
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Run{}, nil, 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	rootID, err := resolveRootRunIDTx(ctx, tx, id)
-	if err != nil {
-		return Run{}, nil, 0, err
-	}
-	root, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, rootID))
-	if err != nil {
-		return Run{}, nil, 0, err
-	}
-	if root.Depth != 0 || root.Mode != RunModeSwarm {
-		return Run{}, nil, 0, fmt.Errorf("run %s is not a swarm root", rootID)
-	}
-	var workerCnt int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM runs WHERE parent_run_id=? AND depth>0`, root.ID).Scan(&workerCnt); err != nil {
-		return Run{}, nil, 0, err
-	}
-	if requireSettled {
-		if workerCnt == 0 {
-			return Run{}, nil, 0, ErrSwarmNoWorkers
-		}
-		var nonTerminalWorkers int
-		if err := tx.QueryRowContext(ctx, `
-			WITH RECURSIVE team_tree(id) AS (
-				SELECT ?
-				UNION ALL
-				SELECT r.id FROM runs r JOIN team_tree t ON r.parent_run_id = t.id
-			)
-			SELECT COUNT(*) FROM runs
-			WHERE id IN (SELECT id FROM team_tree) AND id<>? AND status NOT IN ('done','failed','cancelled')`,
-			root.ID, root.ID).Scan(&nonTerminalWorkers); err != nil {
-			return Run{}, nil, 0, err
-		}
-		var unfinishedTasks int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_tasks WHERE root_run_id=? AND status IN ('open','in_progress')`, root.ID).Scan(&unfinishedTasks); err != nil {
-			return Run{}, nil, 0, err
-		}
-		if nonTerminalWorkers > 0 || unfinishedTasks > 0 {
-			return Run{}, nil, 0, fmt.Errorf("%w: non_terminal_workers=%d unfinished_tasks=%d", ErrSwarmWorkersActive, nonTerminalWorkers, unfinishedTasks)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `
-		WITH RECURSIVE family(id) AS (
-			SELECT ?
-			UNION ALL
-			SELECT r.id FROM runs r JOIN family f ON r.parent_run_id = f.id
-		)
-		UPDATE runs SET archived_at='' WHERE id IN (SELECT id FROM family) AND archived_at <> ''`, root.ID); err != nil {
-		return Run{}, nil, 0, err
-	}
-	root.ArchivedAt = nil
-	if workerCnt == 0 {
-		// Workerless swarm (e.g. auto direct-answer): route the new work to Gateway launch
-		// instead of stranding an unclaimable open task that would fail the root.
-		var updated Run
-		if root.Status == RunIdle || root.Status.IsTerminal() {
-			updated, err = steerRunTx(ctx, tx, root, actor, message)
-			if err != nil {
-				return Run{}, nil, 0, err
-			}
-		} else {
-			if err := queueUrgentLeadMailTx(ctx, tx, root, actor, message); err != nil {
-				return Run{}, nil, 0, err
-			}
-			updated = root
-		}
-		if err := tx.Commit(); err != nil {
-			return Run{}, nil, 0, err
-		}
-		return updated, nil, 0, nil
-	}
-	tag := "followup"
-	if !requireSettled && actor == "human" {
-		tag = "followup"
-	}
-	createdTasks, err := insertSwarmBlackboardTaskTx(ctx, tx, root, actor, message, cleanTasks, 90, tag)
-	if err != nil {
-		return Run{}, nil, 0, err
-	}
-	now := time.Now().UTC()
-	nowStr := formatTime(now)
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
-		WHERE id=? AND status IN ('done','failed','cancelled')`, nowStr, root.ID); err != nil {
-		return Run{}, nil, 0, err
-	}
-	res, err := tx.ExecContext(ctx, `
-		UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
-		WHERE parent_run_id=? AND depth>0 AND status IN ('done','failed','cancelled')`, nowStr, root.ID)
-	if err != nil {
-		return Run{}, nil, 0, err
-	}
-	reopenedWorkers, _ := res.RowsAffected()
-	updated, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, root.ID))
-	if err != nil {
-		return Run{}, nil, 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return Run{}, nil, 0, err
-	}
-	return updated, createdTasks, int(reopenedWorkers), nil
+	updated, tasks, woken, err := s.PostSwarmFollowupWaveWithOptions(ctx, id, actor, message, SwarmFollowupOptions{
+		ExtraTasks:     extraTasks,
+		RequireSettled: requireSettled,
+		WakeWorkers:    0,
+	})
+	return updated, tasks, len(woken), err
 }
 
 // SwarmRequest defines the launch specification for a leaderless peer swarm (Anthropic 16-Claude pattern).
