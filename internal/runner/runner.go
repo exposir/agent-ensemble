@@ -195,7 +195,7 @@ func delegateClaudeArgs(req Request) []string {
 	if !IsDelegateLead(req.Run) && !swarmGateway {
 		return nil
 	}
-	args := []string{"--tools", "Bash,Read"}
+	args := []string{"--tools", "Bash,Read,Skill"}
 	if sp := delegateSettingsFor(req); sp != "" {
 		args = append(args, "--settings", sp)
 	}

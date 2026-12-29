@@ -1,12 +1,17 @@
 // [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils、../ApprovalCard 与 ../ui 基础组件
-// [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件（含 Swarm Gateway / Team Lead 角色与沙盒标签）
-// [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、任务依赖、审批审计与信箱报文，纵向详情区收口横向溢流
+// [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件（支持拖拽/一键加宽、无嵌套小框整栏滚动、Turn 运行/报错态与 Swarm Gateway 角色标签）
+// [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、任务依赖、审批审计与信箱报文，消除嵌套小框截断与下方死白
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
-import type { FormEvent } from "react";
+import { type FormEvent, type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
   ListTodo,
+  LoaderCircle,
   Mail,
+  Maximize2,
+  Minimize2,
   Send,
   ShieldCheck,
   X,
@@ -49,16 +54,85 @@ export function TopologyInspectorDrawer({
   onClose: () => void;
   onRefresh: () => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const [customWidth, setCustomWidth] = useState<number | null>(null);
+  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [outputExpanded, setOutputExpanded] = useState(false);
+  const [expandedPostSeqs, setExpandedPostSeqs] = useState<Record<number, boolean>>({});
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  const inspectKey = inspectedEdge
+    ? `edge:${inspectedEdge.id}`
+    : inspectedNode
+      ? `node:${inspectedNode.kind}:${inspectedNode.id}:${inspectedNode.turn?.seq ?? ""}`
+      : "";
+
+  useEffect(() => {
+    setPromptExpanded(false);
+    setOutputExpanded(false);
+    setExpandedPostSeqs({});
+  }, [inspectKey]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
   if (!inspectedNode && !inspectedEdge) return null;
+
+  const handleResizeStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragCleanupRef.current?.();
+    const startX = e.clientX;
+    const asideEl = e.currentTarget.parentElement;
+    const startWidth = asideEl ? asideEl.getBoundingClientRect().width : 480;
+    const maxWidth = Math.max(480, Math.min(860, Math.floor(window.innerWidth * 0.72)));
+
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.round(
+        Math.min(maxWidth, Math.max(360, startWidth + (startX - ev.clientX))),
+      );
+      setExpanded(false);
+      setCustomWidth(next);
+    };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      dragCleanupRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    dragCleanupRef.current = cleanup;
+  };
+
+  const drawerWidthStyle = customWidth
+    ? { width: `${customWidth}px` }
+    : expanded
+      ? { width: "min(760px, 64vw)" }
+      : { width: "clamp(440px, 38vw, 540px)" };
 
   return (
     <aside
       data-topo-interactive
       data-topo-drawer-scroll
       data-testid="topology-inspector-drawer"
+      data-drawer-expanded={expanded ? "true" : "false"}
+      style={drawerWidthStyle}
       onPointerDown={(e) => e.stopPropagation()}
-      className="absolute top-14 right-3.5 bottom-14 z-30 flex w-[368px] flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 shadow-[0_16px_48px_rgba(0,0,0,0.48)] backdrop-blur-xl"
+      className="absolute top-14 right-3.5 bottom-14 z-30 flex max-w-[calc(100%-28px)] flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-elevated)]/96 shadow-[0_16px_48px_rgba(0,0,0,0.48)] backdrop-blur-xl"
     >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖拽调整详情抽屉宽度"
+        data-testid="topology-drawer-resize"
+        onPointerDown={handleResizeStart}
+        className="absolute top-0 bottom-0 left-0 z-10 w-1.5 cursor-col-resize transition-colors hover:bg-[var(--blue)]/40"
+      />
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1.5">
@@ -130,6 +204,23 @@ export function TopologyInspectorDrawer({
           )}
           <button
             type="button"
+            aria-label={expanded ? "还原抽屉宽度" : "加宽抽屉"}
+            title={expanded ? "还原抽屉宽度" : "加宽抽屉"}
+            data-testid="topology-drawer-expand"
+            onClick={() => {
+              setCustomWidth(null);
+              setExpanded((prev) => !prev);
+            }}
+            className="cursor-pointer rounded p-1 text-[var(--subtle-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+          >
+            {expanded ? (
+              <Minimize2 className="h-3.5 w-3.5" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
             aria-label="关闭节点详情"
             onClick={onClose}
             className="cursor-pointer rounded p-1 text-[var(--subtle-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
@@ -199,29 +290,101 @@ export function TopologyInspectorDrawer({
           </div>
         )}
 
-        {inspectedNode?.kind === "turn" && inspectedNode.turn && (
-          <div className="space-y-2.5">
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
-                <Zap className="h-3 w-3 text-[var(--purple)]" />
-                唤醒触发原因与输入 ({inspectedNode.turn.created_by || "human"})
+        {inspectedNode?.kind === "turn" && inspectedNode.turn && (() => {
+          const turn = inspectedNode.turn;
+          const hasOutput = Boolean(turn.output && turn.output.trim());
+          const hasError = Boolean(turn.error && turn.error.trim());
+          const isTurnRunning =
+            !hasOutput &&
+            !hasError &&
+            Boolean(
+              inspectedNode.run &&
+                (inspectedNode.run.status === "running" ||
+                  inspectedNode.run.status === "pending") &&
+                (inspectedNode.run.turns?.length || 0) === turn.seq,
+            );
+          // Only fold long prompts when an output already exists below; otherwise let the prompt fill the drawer naturally.
+          const shouldFoldPrompt =
+            hasOutput && turn.prompt.length > 600 && !promptExpanded;
+          const visiblePrompt = shouldFoldPrompt
+            ? `${turn.prompt.slice(0, 600)}…`
+            : turn.prompt;
+
+          return (
+            <div className="space-y-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
+                    <Zap className="h-3 w-3 text-[var(--purple)]" />
+                    唤醒触发原因与输入 ({turn.created_by || "human"})
+                  </div>
+                  {hasOutput && turn.prompt.length > 600 && (
+                    <button
+                      type="button"
+                      data-testid="topology-turn-prompt-toggle"
+                      onClick={() => setPromptExpanded((v) => !v)}
+                      className="inline-flex cursor-pointer items-center gap-0.5 text-[10.5px] font-medium text-[var(--blue)] hover:underline"
+                    >
+                      {promptExpanded ? (
+                        <>
+                          收起输入
+                          <ChevronUp className="h-3 w-3" />
+                        </>
+                      ) : (
+                        <>
+                          展开完整输入 ({turn.prompt.length} 字)
+                          <ChevronDown className="h-3 w-3" />
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <div
+                  data-testid="topology-turn-prompt"
+                  className="whitespace-pre-wrap break-words rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--muted-foreground)]"
+                >
+                  {visiblePrompt}
+                </div>
               </div>
-              <div className="max-h-40 overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-[var(--border)] bg-[var(--code-bg)] p-2.5 font-mono text-[10.5px] text-[var(--muted-foreground)]">
-                {inspectedNode.turn.prompt}
-              </div>
+
+              {hasError && (
+                <div className="space-y-1.5">
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--red)]">
+                    本轮错误
+                  </div>
+                  <div
+                    data-testid="topology-turn-error"
+                    className="whitespace-pre-wrap break-words rounded-md border border-[var(--red)]/35 bg-[var(--red-bg)] p-3 font-mono text-[11px] leading-relaxed text-[var(--red)]"
+                  >
+                    {turn.error}
+                  </div>
+                </div>
+              )}
+
+              {hasOutput ? (
+                <div className="space-y-1.5">
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
+                    本轮产出
+                  </div>
+                  <div
+                    data-testid="topology-turn-output"
+                    className="rounded-md border border-[var(--border)] bg-[var(--surface)] p-3"
+                  >
+                    <MarkdownView content={turn.output!} />
+                  </div>
+                </div>
+              ) : isTurnRunning ? (
+                <div
+                  data-testid="topology-turn-running"
+                  className="flex items-center gap-2 rounded-md border border-[var(--green)]/30 bg-[var(--green-bg)]/50 px-3 py-2.5 text-[11.5px] text-[var(--green)]"
+                >
+                  <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  <span>本轮正在执行中，产出生成后将自动刷新；可点击右上角「工作台对话」查看实时日志。</span>
+                </div>
+              ) : null}
             </div>
-            {inspectedNode.turn.output && (
-              <div className="space-y-1">
-                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
-                  本轮产出
-                </div>
-                <div className="max-h-64 overflow-x-hidden overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5">
-                  <MarkdownView content={inspectedNode.turn.output} />
-                </div>
-              </div>
-            )}
-          </div>
-        )}
+          );
+        })()}
 
         {inspectedNode &&
           inspectedNode.kind !== "turn" &&
@@ -367,9 +530,33 @@ export function TopologyInspectorDrawer({
                           </>
                         )}
                       </div>
-                      <div className="line-clamp-4 whitespace-pre-wrap break-words text-[var(--muted-foreground)]">
-                        {p.body}
-                      </div>
+                      {(() => {
+                        const isLong = p.body.length > 280;
+                        const isPostOpen = Boolean(expandedPostSeqs[p.seq]);
+                        return (
+                          <>
+                            <div className="whitespace-pre-wrap break-words text-[var(--muted-foreground)]">
+                              {isLong && !isPostOpen
+                                ? `${p.body.slice(0, 280)}…`
+                                : p.body}
+                            </div>
+                            {isLong && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedPostSeqs((prev) => ({
+                                    ...prev,
+                                    [p.seq]: !prev[p.seq],
+                                  }))
+                                }
+                                className="mt-1 inline-flex cursor-pointer items-center gap-0.5 text-[10px] font-medium text-[var(--blue)] hover:underline"
+                              >
+                                {isPostOpen ? "收起" : `展开全文 (${p.body.length} 字)`}
+                              </button>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>
@@ -379,16 +566,41 @@ export function TopologyInspectorDrawer({
 
         {inspectedNode &&
           (inspectedNode.kind === "lead" || inspectedNode.kind === "peer") &&
-          inspectedNode.run?.output && (
-            <div className="space-y-1.5">
-              <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
-                最新输出摘要
+          inspectedNode.run?.output && (() => {
+            const fullOutput = inspectedNode.run!.output!;
+            const isLongOutput = fullOutput.length > 4000;
+            const visibleOutput =
+              isLongOutput && !outputExpanded
+                ? `${fullOutput.slice(0, 4000)}\n\n…`
+                : fullOutput;
+            return (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
+                    最新输出摘要
+                  </div>
+                  {isLongOutput && (
+                    <button
+                      type="button"
+                      data-testid="topology-node-output-toggle"
+                      onClick={() => setOutputExpanded((v) => !v)}
+                      className="inline-flex cursor-pointer items-center gap-0.5 text-[10.5px] font-medium text-[var(--blue)] hover:underline"
+                    >
+                      {outputExpanded
+                        ? "收起长文"
+                        : `展开全部 (${fullOutput.length} 字)`}
+                    </button>
+                  )}
+                </div>
+                <div
+                  data-testid="topology-node-output"
+                  className="rounded-md border border-[var(--border)] bg-[var(--surface)] p-3"
+                >
+                  <MarkdownView content={visibleOutput} />
+                </div>
               </div>
-              <div className="max-h-56 overflow-x-hidden overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--surface)] p-2.5">
-                <MarkdownView content={inspectedNode.run.output.slice(0, 2400)} />
-              </div>
-            </div>
-          )}
+            );
+          })()}
       </div>
 
       {inspectedNode?.run && (

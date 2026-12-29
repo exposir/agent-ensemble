@@ -9,6 +9,7 @@ import {
   isSystemWakeActor,
   summarizeSystemWakePrompt,
 } from "./components/CenterWorkspace";
+import { TopologyInspectorDrawer } from "./components/topology/TopologyInspectorDrawer";
 import { useEnsembleStore } from "./store/use-ensemble-store";
 import { useToastStore } from "./store/use-toast-store";
 
@@ -3818,5 +3819,130 @@ describe("Agent Ensemble Nova UI", () => {
     ).toBeTruthy();
     // Legacy depth-0 deepseek run displays claude / group/deepseek1214 (not agy)
     expect(t2Meta).toHaveTextContent("claude / group/deepseek1214");
+  });
+
+  it("TopologyInspectorDrawer renders full running turn prompt without nested max-h clipping, supports expand toggle, and shows turn error", () => {
+    const longPrompt = `${"详细唤醒输入段落 ".repeat(85)}TAIL_SENTINEL_12345`;
+    const run = {
+      id: "run_peer5",
+      project_id: "proj_1",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-5",
+      goal: "child rehab",
+      status: "running" as const,
+      priority: 50,
+      sandbox_mode: "worktree" as const,
+      cost_usd: 1,
+      input_tokens: 100,
+      output_tokens: 10,
+      duration_ms: 1000,
+      created_by: "human",
+      created_at: "2026-12-28T16:00:00Z",
+      updated_at: "2026-12-28T16:01:00Z",
+      turns: [
+        {
+          seq: 1,
+          prompt: longPrompt,
+          created_by: "followup-wave",
+          created_at: "2026-12-28T16:00:00Z",
+        },
+      ],
+    };
+    const runningNode = {
+      id: "run_peer5:t1",
+      kind: "turn" as const,
+      clusterId: "run_root",
+      projectName: "ai-home",
+      x: 0,
+      y: 0,
+      width: 200,
+      height: 80,
+      depth: 1,
+      run,
+      turn: run.turns[0],
+      claimedTasks: [],
+      clusterTasks: [],
+      clusterPosts: [],
+      approvals: [],
+      rollup: {
+        projectName: "ai-home",
+        totalAgents: 1,
+        runningAgents: 1,
+        idleAgents: 0,
+        pendingAgents: 0,
+        doneAgents: 0,
+        failedAgents: 0,
+        totalTurns: 1,
+        totalTokens: 110,
+        totalCostUsd: 1,
+        postsCount: 0,
+        peerMailCount: 0,
+        noWakeCount: 0,
+        hasDecision: false,
+        approvalsCount: 0,
+        deniedApprovalsCount: 0,
+        tasksTotal: 0,
+        tasksDone: 0,
+        effectiveStatus: "running" as const,
+      },
+    };
+
+    const { rerender } = render(
+      <TopologyInspectorDrawer
+        inspectedNode={runningNode}
+        inspectedEdge={null}
+        posts={[]}
+        runLabelMap={new Map([["run_peer5", "peer-5"]])}
+        quickMessage=""
+        sendingQuick={false}
+        onChangeQuickMessage={() => {}}
+        onQuickSend={(e) => e.preventDefault()}
+        onOpenInWorkspace={() => {}}
+        onClose={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+
+    const drawer = screen.getByTestId("topology-inspector-drawer");
+    expect(drawer).toHaveAttribute("data-drawer-expanded", "false");
+    const promptBox = screen.getByTestId("topology-turn-prompt");
+    // No output yet -> full prompt rendered without truncation or max-h-40 clipping
+    expect(promptBox).toHaveTextContent("TAIL_SENTINEL_12345");
+    expect(promptBox.className).not.toContain("max-h-40");
+    expect(screen.getByTestId("topology-turn-running")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("topology-drawer-expand"));
+    expect(drawer).toHaveAttribute("data-drawer-expanded", "true");
+
+    // Failed turn with output shows error block and allows toggling long prompt
+    const failedTurn = {
+      seq: 1,
+      prompt: longPrompt,
+      output: "已完成部分核验",
+      error: "upstream timeout",
+      created_by: "followup-wave",
+      created_at: "2026-12-28T16:00:00Z",
+    };
+    rerender(
+      <TopologyInspectorDrawer
+        inspectedNode={{ ...runningNode, turn: failedTurn, run: { ...run, status: "failed", turns: [failedTurn] } }}
+        inspectedEdge={null}
+        posts={[]}
+        runLabelMap={new Map([["run_peer5", "peer-5"]])}
+        quickMessage=""
+        sendingQuick={false}
+        onChangeQuickMessage={() => {}}
+        onQuickSend={(e) => e.preventDefault()}
+        onOpenInWorkspace={() => {}}
+        onClose={() => {}}
+        onRefresh={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("topology-turn-error")).toHaveTextContent("upstream timeout");
+    expect(screen.getByTestId("topology-turn-output")).toHaveTextContent("已完成部分核验");
+    expect(screen.getByTestId("topology-turn-prompt")).not.toHaveTextContent("TAIL_SENTINEL_12345");
+    fireEvent.click(screen.getByTestId("topology-turn-prompt-toggle"));
+    expect(screen.getByTestId("topology-turn-prompt")).toHaveTextContent("TAIL_SENTINEL_12345");
   });
 });

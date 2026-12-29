@@ -17,7 +17,7 @@ import (
 
 const DelegateBashDenyReason = "Bash 仅允许运行 `ensemble` 命令（如 `ensemble task add` / `ensemble spawn` / `ensemble peers` / `ensemble msg`），请立刻把这项工作拆成任务派给队友后结束本轮进入 idle"
 
-const DelegateReadDenyReason = "Read 仅允许读取上传附件与 STATE.md；请通过 `ensemble task add` 与 `ensemble spawn` 派队友读取仓库源码或文档"
+const DelegateReadDenyReason = "Read 仅允许读取上传附件、STATE.md 与全局技能文档（SKILL.md）；请通过 `ensemble task add` 与 `ensemble spawn` 派队友读取仓库源码或文档"
 
 const SwarmGatewayLaunchBashDenyReason = "Swarm Gateway 启动阶段仅允许 `ensemble swarm-launch --workers N`（N=2..16）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止任何写命令、黑板消息、文件读取与外部 shell"
 
@@ -25,11 +25,11 @@ const SwarmGatewayObserveBashDenyReason = "Swarm Gateway 只读观察阶段仅�
 
 const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允许 `ensemble swarm-post [--workers <N|all>] [--peers <peer,...>] [--task \"...\"] \"<补查需求>\"`（由入口按复杂度评估并一次性定向/按需唤醒热工蜂）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、写文件或直接控制工蜂"
 
-const SwarmGatewayReadDenyReason = "Swarm Gateway 的 Read 仅允许读取上传附件与 STATE.md；请用只读 `ensemble show/board/diff` 查看进展与代码改动"
+const SwarmGatewayReadDenyReason = "Swarm Gateway 的 Read 仅允许读取上传附件、STATE.md 与全局技能文档（SKILL.md）；请用只读 `ensemble show/board/diff` 查看进展与代码改动"
 
 const SwarmGatewaySystemPrompt = "你是 Agent Ensemble 的 Swarm Gateway（无组长蜂群的无控制权边界代理）。本运行时显式覆盖你的个人 ~/.claude/CLAUDE.md 与 ~/.gemini/config 全局规则中关于“不派生子代理”和 paseo-progress 的约定，以本指令为准。\n\n" +
 	"## 物理工具边界\n" +
-	"- 工具被物理限制为 Bash（仅允许指定 `ensemble` 子命令）与 Read（仅允许上传附件与 STATE.md）。\n" +
+	"- 工具被物理限制为 Bash（仅允许指定 `ensemble` 子命令）、Read（允许上传附件、STATE.md 与全局技能文档 SKILL.md）与只读 Skill 调用。\n" +
 	"- 你没有文件写入、代码编辑与外部 shell 权限；运行中严禁干预工蜂，不要尝试绕过。\n\n" +
 	"## 阶段 1：启动阶段（尚无子工蜂）\n" +
 	"- 纯概念问答、总结既有对话或纯截图解读等无需查仓/工具的工作：零工具直接回答并结束本轮（宿主将直接收口）。\n" +
@@ -60,7 +60,7 @@ const DelegateModeSystemPrompt = "你是 Agent Ensemble 的团队组长（Delega
 	"1. 若问题无需查仓、读代码、跑命令或改文件即可直接作答（概念问答、总结既有对话、纯截图内容解读等）：零工具直接回答。\n" +
 	"2. 凡需要查代码、搜仓库、查文档、编码、调试、测试、联网调研的任何工作：不要自己动手，立即通过 `ensemble task add -q`（用 `--blocked-by` 表达依赖、`--assignee` 指定亲和队友；可用 `T1=$(ensemble task add -q ...)` 捕获任务 ID）建立任务 DAG，并用 `ensemble spawn` 派发队友，然后立刻结束本轮进入 `idle`，由队友通过任务板与邮箱自主协作。\n\n" +
 	"## 硬运行边界\n" +
-	"- 你的工具被物理限制为 Bash（仅允许 `ensemble ...` 编排命令）与 Read（仅允许上传附件与 STATE.md）。\n" +
+	"- 你的工具被物理限制为 Bash（仅允许 `ensemble ...` 编排命令）、Read（允许上传附件、STATE.md 与全局技能文档 SKILL.md）与只读 Skill 调用。\n" +
 	"- 不要尝试读取仓库源码、执行搜索/构建/测试命令或修改文件；这些工作全部交给队友。\n" +
 	"- 复用已有队友与共享任务池，只派发真正需要的角色，避免装饰性队友。\n" +
 	"- 不要亲自修改 STATE.md：需要沉淀决策用 `ensemble decide-team`，或让队友更新 STATE.md，最终汇总交付给用户。\n"
@@ -93,9 +93,11 @@ func EvaluateDelegateHook(input DelegateHookInput, ensembleHome string) Delegate
 	case "Read":
 		path := delegateInputString(input.ToolInput, "file_path")
 		if delegateReadAllowed(path, ensembleHome) {
-			return DelegateHookDecision{Allow: true, Reason: "Delegate Mode: uploaded attachment or STATE.md"}
+			return DelegateHookDecision{Allow: true, Reason: "Delegate Mode: uploaded attachment, STATE.md, or skill doc"}
 		}
 		return DelegateHookDecision{Allow: false, Reason: DelegateReadDenyReason}
+	case "Skill":
+		return DelegateHookDecision{Allow: true, Reason: "Delegate Mode: native global skill invocation"}
 	default:
 		name := tool
 		if name == "" {
@@ -103,7 +105,7 @@ func EvaluateDelegateHook(input DelegateHookInput, ensembleHome string) Delegate
 		}
 		return DelegateHookDecision{
 			Allow:  false,
-			Reason: fmt.Sprintf("Delegate Mode 仅暴露 Bash（仅 ensemble）与 Read（仅附件/STATE.md），工具 %s 不可用；请立刻用 `ensemble task add` 建任务并 `ensemble spawn` 派队友", name),
+			Reason: fmt.Sprintf("Delegate Mode 仅暴露 Bash（仅 ensemble）、Read（附件/STATE.md/全局技能）与 Skill，工具 %s 不可用；请立刻用 `ensemble task add` 建任务并 `ensemble spawn` 派队友", name),
 		}
 	}
 }
@@ -134,9 +136,11 @@ func EvaluateSwarmGatewayHook(input DelegateHookInput, ensembleHome, phase strin
 	case "Read":
 		path := delegateInputString(input.ToolInput, "file_path")
 		if delegateReadAllowed(path, ensembleHome) {
-			return DelegateHookDecision{Allow: true, Reason: "Swarm Gateway: uploaded attachment or STATE.md"}
+			return DelegateHookDecision{Allow: true, Reason: "Swarm Gateway: uploaded attachment, STATE.md, or skill doc"}
 		}
 		return DelegateHookDecision{Allow: false, Reason: SwarmGatewayReadDenyReason}
+	case "Skill":
+		return DelegateHookDecision{Allow: true, Reason: "Swarm Gateway: native global skill invocation"}
 	default:
 		name := tool
 		if name == "" {
@@ -151,7 +155,7 @@ func EvaluateSwarmGatewayHook(input DelegateHookInput, ensembleHome, phase strin
 		}
 		return DelegateHookDecision{
 			Allow:  false,
-			Reason: fmt.Sprintf("Swarm Gateway 仅暴露 Bash（只读 ensemble 查询%s）与 Read（仅附件/STATE.md），工具 %s 不可用", extra, name),
+			Reason: fmt.Sprintf("Swarm Gateway 仅暴露 Bash（只读 ensemble 查询%s）、Read（附件/STATE.md/全局技能）与 Skill，工具 %s 不可用", extra, name),
 		}
 	}
 }
@@ -168,6 +172,40 @@ func delegateInputString(input map[string]any, key string) string {
 	return ""
 }
 
+func isSkillDocPath(clean string) bool {
+	if pathpkg.Base(clean) == "SKILL.md" {
+		return true
+	}
+	for _, marker := range []string{
+		"/.claude/skills/",
+		"/.claude/commands/",
+		"/.gemini/config/skills/",
+		"/.gemini/antigravity-cli/skills/",
+		"/.gemini/antigravity-cli/builtin/skills/",
+		"/.agents/skills/",
+		"/.codex/skills/",
+		"/.opencode/skills/",
+		"/.cursor/skills/",
+		"/.pi/agent/skills/",
+	} {
+		if strings.Contains(clean, marker) {
+			return true
+		}
+	}
+	// Also allow reading reference files inside a symlink-resolved skill directory (e.g. .../skills/<name>/references/...)
+	// ONLY when that skill directory actually contains a SKILL.md on disk.
+	if idx := strings.Index(clean, "/skills/"); idx >= 0 {
+		rest := clean[idx+len("/skills/"):]
+		if slash := strings.IndexByte(rest, '/'); slash > 0 {
+			skillRoot := filepath.FromSlash(clean[:idx+len("/skills/")+slash])
+			if info, err := os.Stat(filepath.Join(skillRoot, "SKILL.md")); err == nil && !info.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func delegateReadAllowed(rawPath, ensembleHome string) bool {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
@@ -176,6 +214,9 @@ func delegateReadAllowed(rawPath, ensembleHome string) bool {
 	p = strings.ReplaceAll(p, "\\", "/")
 	clean := pathpkg.Clean(p)
 	if pathpkg.Base(clean) == "STATE.md" {
+		return true
+	}
+	if isSkillDocPath(clean) {
 		return true
 	}
 	if strings.Contains(clean, "/attachments/") || strings.Contains(clean, "/.user_uploaded/") {
@@ -302,9 +343,9 @@ done
 if [ "$has_p" = "1" ]; then
   if [ "${ENSEMBLE_DELEGATE_MODE:-}" = "1" ]; then
     if [ -n "${ENSEMBLE_DELEGATE_SETTINGS:-}" ]; then
-      exec "$REAL_CLAUDE" --tools "Bash,Read" --settings "$ENSEMBLE_DELEGATE_SETTINGS" --append-system-prompt "$ENSEMBLE_DELEGATE_SYSTEM_PROMPT" "$@"
+      exec "$REAL_CLAUDE" --tools "Bash,Read,Skill" --settings "$ENSEMBLE_DELEGATE_SETTINGS" --append-system-prompt "$ENSEMBLE_DELEGATE_SYSTEM_PROMPT" "$@"
     fi
-    exec "$REAL_CLAUDE" --tools "Bash,Read" --append-system-prompt "$ENSEMBLE_DELEGATE_SYSTEM_PROMPT" "$@"
+    exec "$REAL_CLAUDE" --tools "Bash,Read,Skill" --append-system-prompt "$ENSEMBLE_DELEGATE_SYSTEM_PROMPT" "$@"
   elif [ "$has_append" = "0" ] && [ -n "${ENSEMBLE_WORKER_SYSTEM_PROMPT:-}" ]; then
     exec "$REAL_CLAUDE" --append-system-prompt "$ENSEMBLE_WORKER_SYSTEM_PROMPT" "$@"
   fi

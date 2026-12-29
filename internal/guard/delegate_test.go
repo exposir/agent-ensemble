@@ -170,7 +170,7 @@ func TestEvaluateDelegateHookReadBoundary(t *testing.T) {
 		if d.Allow {
 			t.Fatalf("expected Read deny for %q, got allow", p)
 		}
-		if !strings.Contains(d.Reason, "Read 仅允许读取上传附件与 STATE.md") {
+		if !strings.Contains(d.Reason, "SKILL.md") {
 			t.Fatalf("unexpected Read deny reason for %q: %s", p, d.Reason)
 		}
 	}
@@ -302,7 +302,7 @@ func TestClaudeDelegateShimInjectsOnlyForLeadPrintMode(t *testing.T) {
 	}
 	got := runShim(delegateEnv, "-p", "--output-format", "json", "hello")
 	want := []string{
-		"--tools", "Bash,Read",
+		"--tools", "Bash,Read,Skill",
 		"--settings", "/tmp/delegate settings.json",
 		"--append-system-prompt", "delegate prompt",
 		"-p", "--output-format", "json", "hello",
@@ -626,20 +626,45 @@ func TestEvaluateSwarmGatewayHookReadAndToolBoundary(t *testing.T) {
 		"/tmp/.user_uploaded/upload.png",
 		"/Users/expo/.ensemble/projects/demo/STATE.md",
 		"STATE.md",
+		"/Users/expo/.claude/skills/no-black/SKILL.md",
+		"/Users/expo/.gemini/config/skills/no-black/SKILL.md",
+		"/Users/expo/.agents/skills/douyin-open-cli/SKILL.md",
+		"/Users/expo/.claude/commands/git-acp.md",
+		"/tmp/custom/skills/demo/SKILL.md",
 	} {
 		d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": p}}, home, "observe")
 		if !d.Allow {
 			t.Fatalf("expected Read allow for %q, got deny: %s", p, d.Reason)
 		}
 	}
+	for _, phase := range []string{"launch", "observe", "settled"} {
+		if d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Skill", ToolInput: map[string]any{"skill": "no-black"}}, home, phase); !d.Allow {
+			t.Fatalf("expected Skill allow in swarm phase %q, got deny: %s", phase, d.Reason)
+		}
+	}
+	if d := EvaluateDelegateHook(DelegateHookInput{ToolName: "Skill", ToolInput: map[string]any{"skill": "no-black"}}, home); !d.Allow {
+		t.Fatalf("expected Skill allow in delegate mode, got deny: %s", d.Reason)
+	}
+	// Reference file inside a resolved skill directory is allowed ONLY when SKILL.md exists alongside it.
+	skillDir := filepath.Join(t.TempDir(), "skills", "no-black")
+	refDir := filepath.Join(skillDir, "references")
+	_ = os.MkdirAll(refDir, 0o755)
+	_ = os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: no-black\n---\n"), 0o644)
+	refFile := filepath.Join(refDir, "rules.md")
+	_ = os.WriteFile(refFile, []byte("rule"), 0o644)
+	if d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": refFile}}, home, "settled"); !d.Allow {
+		t.Fatalf("expected skill reference Read allow for %q, got deny: %s", refFile, d.Reason)
+	}
 	for _, p := range []string{
 		"",
 		"/Users/expo/ai-home/repos/agent-ensemble/internal/guard/guard.go",
 		"/tmp/attachments/../secret.go",
+		"/Users/expo/.claude/skills/../../secret.go",
+		"/Users/expo/.gemini/config/skills/../../../etc/passwd",
 		"/Users/expo/.ensemble/projects/demo/STATE.md.bak",
 	} {
 		d := EvaluateSwarmGatewayHook(DelegateHookInput{ToolName: "Read", ToolInput: map[string]any{"file_path": p}}, home, "launch")
-		if d.Allow || !strings.Contains(d.Reason, "Read 仅允许读取上传附件与 STATE.md") {
+		if d.Allow || !strings.Contains(d.Reason, "SKILL.md") {
 			t.Fatalf("expected Read deny for %q, got allow=%v reason=%s", p, d.Allow, d.Reason)
 		}
 	}

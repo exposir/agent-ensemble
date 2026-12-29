@@ -160,6 +160,12 @@ func TestAgyPreToolUsesSwarmGatewayThreeStateBoundaries(t *testing.T) {
 	if d := eval("observe", `{"toolCall":{"name":"write_to_file","args":{}}}`); d.Allow {
 		t.Fatalf("write_to_file must always deny in swarm gateway")
 	}
+	if d := eval("settled", `{"toolCall":{"name":"read_file","args":{"Path":"/Users/expo/.gemini/config/skills/no-black/SKILL.md"}}}`); !d.Allow {
+		t.Fatalf("agy read_file on global SKILL.md must allow in swarm gateway, got %+v", d)
+	}
+	if d := eval("settled", `{"toolCall":{"name":"read_file","args":{"Path":"/Users/expo/.gemini/config/skills/../../secret.go"}}}`); d.Allow {
+		t.Fatalf("agy read_file path traversal must deny, got %+v", d)
+	}
 	if d := eval("bogus", observeRead); d.Allow {
 		t.Fatalf("invalid phase must fail closed")
 	}

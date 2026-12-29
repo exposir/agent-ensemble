@@ -394,7 +394,7 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 
 	leadFlags := delegateClaudeArgs(leadReq)
 	if strings.Join(leadFlags, "|") != strings.Join([]string{
-		"--tools", "Bash,Read",
+		"--tools", "Bash,Read,Skill",
 		"--settings", settingsPath,
 		"--append-system-prompt", leadEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"],
 	}, "|") {
@@ -405,7 +405,7 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	}
 	swarmFlags := delegateClaudeArgs(swarmReq)
 	if strings.Join(swarmFlags, "|") != strings.Join([]string{
-		"--tools", "Bash,Read",
+		"--tools", "Bash,Read,Skill",
 		"--settings", settingsPath,
 		"--append-system-prompt", swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"],
 	}, "|") {
