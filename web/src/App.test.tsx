@@ -10,6 +10,7 @@ import {
   summarizeSystemWakePrompt,
 } from "./components/CenterWorkspace";
 import { TopologyInspectorDrawer } from "./components/topology/TopologyInspectorDrawer";
+import { MarkdownView } from "./components/ui/MarkdownView";
 import { useEnsembleStore } from "./store/use-ensemble-store";
 import { useToastStore } from "./store/use-toast-store";
 
@@ -943,6 +944,7 @@ describe("Agent Ensemble Nova UI", () => {
                   title: "Execute host migration check",
                   context: "Needs manual confirmation",
                   exec_cmd: "echo migration-ok",
+                  exec_dir: "/tmp/approval-workdir",
                   status: "pending",
                   recommended: "A",
                   created_at: now,
@@ -981,6 +983,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(
       (await screen.findAllByText("Execute host migration check")).length,
     ).toBeGreaterThan(0);
+    expect(screen.getAllByText(/HOST DIR: \/tmp\/approval-workdir/).length).toBeGreaterThan(0);
 
     // 1. Approve pending manual approval with note
     const noteInputs = screen.getAllByPlaceholderText("可选审批备注...");
@@ -3944,5 +3947,22 @@ describe("Agent Ensemble Nova UI", () => {
     expect(screen.getByTestId("topology-turn-prompt")).not.toHaveTextContent("TAIL_SENTINEL_12345");
     fireEvent.click(screen.getByTestId("topology-turn-prompt-toggle"));
     expect(screen.getByTestId("topology-turn-prompt")).toHaveTextContent("TAIL_SENTINEL_12345");
+  });
+
+  it("wraps long hashes inside GFM table cells without overflowing the card", () => {
+    const hash = "a".repeat(64);
+    const { container } = render(
+      <MarkdownView
+        content={`| file | sha256 |\n| --- | --- |\n| lock.bin | \`${hash}\` |`}
+      />,
+    );
+    const table = container.querySelector("table");
+    expect(table).not.toBeNull();
+    const scroller = table!.parentElement as HTMLElement;
+    expect(scroller).toHaveClass("overflow-x-auto");
+    const cellCode = container.querySelector("td code");
+    expect(cellCode).not.toBeNull();
+    expect(cellCode).toHaveClass("break-all");
+    expect(cellCode).toHaveTextContent(hash);
   });
 });

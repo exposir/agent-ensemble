@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Store（db/rdb 双池）与 types.go 中的 Post、Approval、Schedule、Meter、OverviewStats
-// [OUTPUT]: 导出黑板消息（PostMessage/ListPosts）、审批门禁（ApprovalMode/CreateApproval/ClaimApproval/FinalizeApproval/DecideApproval）、定时调度与单查询聚合（GetMeter/Stats）
+// [OUTPUT]: 导出黑板消息（PostMessage/ListPosts）、审批门禁（ApprovalMode/CreateApproval/ClaimApproval/FinalizeApproval/DecideApproval/PostApprovalBoardTrace）、定时调度与单查询聚合（GetMeter/Stats）
 // [POS]: internal/store 的协作通信、安全审批与全局计量存储层，利用无锁 WAL 读池提供高并发标量统计
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
@@ -278,10 +278,14 @@ func (s *Store) ClaimApproval(ctx context.Context, id string, status ApprovalSta
 	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UTC()
+	nowStr := formatTime(now)
 	res, err := tx.ExecContext(ctx, `
-		UPDATE approvals SET status=?, decision=?, decision_note=?, decided_at=?, exec_output=''
+		UPDATE approvals
+		SET status=?, decision=?, decision_note=?,
+		    decided_at=CASE WHEN ?='approved' AND TRIM(exec_cmd)<>'' THEN '' ELSE ? END,
+		    exec_output=''
 		WHERE id=? AND status='pending'`,
-		string(status), decision, note, formatTime(now), id)
+		string(status), decision, note, string(status), nowStr, id)
 	if err != nil {
 		return Approval{}, err
 	}
@@ -325,8 +329,14 @@ func (s *Store) FinalizeApproval(ctx context.Context, id, execOutput string) (Ap
 	}
 	now := time.Now().UTC()
 	nowStr := formatTime(now)
-	if _, err := tx.ExecContext(ctx, `UPDATE approvals SET exec_output=? WHERE id=?`, execOutput, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE approvals
+		SET exec_output=?, decided_at=CASE WHEN decided_at='' THEN ? ELSE decided_at END
+		WHERE id=?`, execOutput, nowStr, id); err != nil {
 		return Approval{}, err
+	}
+	if apr.DecidedAt == nil {
+		apr.DecidedAt = &now
 	}
 	if apr.RunID != "" {
 		_, _ = tx.ExecContext(ctx, `
@@ -357,6 +367,64 @@ func (s *Store) DecideApproval(ctx context.Context, id string, status ApprovalSt
 		return Approval{}, err
 	}
 	return s.FinalizeApproval(ctx, id, execOutput)
+}
+
+const approvalTraceOutputMaxRunes = 1600
+
+func truncateApprovalTraceOutput(s string) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) <= approvalTraceOutputMaxRunes {
+		return s
+	}
+	return string(runes[:approvalTraceOutputMaxRunes-1]) + "…"
+}
+
+// PostApprovalBoardTrace appends a no-wake decision audit entry onto the root run's shared
+// blackboard so team history preserves the human verdict, host command and truncated output.
+func (s *Store) PostApprovalBoardTrace(ctx context.Context, apr Approval) (Post, error) {
+	runID := strings.TrimSpace(apr.RunID)
+	if runID == "" {
+		return Post{}, nil
+	}
+	decision := strings.TrimSpace(apr.Decision)
+	execCmd := strings.TrimSpace(apr.ExecCmd)
+	if execCmd == "" && decision == "" && apr.Status == "" {
+		return Post{}, nil
+	}
+	rootID := s.ResolveRootRunID(ctx, runID)
+	if strings.TrimSpace(rootID) == "" {
+		return Post{}, nil
+	}
+	if decision == "" {
+		decision = string(apr.Status)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Approval %s: %s -> %s (decision: %s)", apr.ID, apr.Title, apr.Status, decision)
+	if note := strings.TrimSpace(apr.DecisionNote); note != "" {
+		fmt.Fprintf(&b, "\nNote: %s", note)
+	}
+	if execCmd != "" {
+		fmt.Fprintf(&b, "\nExec: %s", execCmd)
+		if dir := strings.TrimSpace(apr.ExecDir); dir != "" {
+			fmt.Fprintf(&b, " (dir: %s)", dir)
+		}
+	}
+	if out := truncateApprovalTraceOutput(apr.ExecOutput); out != "" {
+		fmt.Fprintf(&b, "\nOutput:\n%s", out)
+	}
+	return s.PostMessage(ctx, Post{
+		ProjectID: apr.ProjectID,
+		RootRunID: rootID,
+		Channel:   "team:" + rootID,
+		FromRun:   "human",
+		ToRun:     "*",
+		Kind:      "decision",
+		Tag:       "approval",
+		Ref:       apr.ID,
+		Body:      b.String(),
+		NoWake:    true,
+	})
 }
 
 const scheduleSelectCols = `id, project_id, name, interval_sec, label, sandbox_mode, trigger_mode, last_seen_sha, target_mode, daily_budget_usd, goal, verify_cmd, enabled, last_run_at, next_run_at, created_at`

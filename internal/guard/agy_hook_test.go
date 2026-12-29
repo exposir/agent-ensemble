@@ -98,6 +98,14 @@ func TestAgyPreToolUsesClaudeDelegateBoundaries(t *testing.T) {
 	if d := EvaluateDelegateHook(allowInput, home); !d.Allow {
 		t.Fatalf("expected ensemble orchestration command allowed, got %+v", d)
 	}
+	approveExecRaw := `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"ensemble approve --category external_write --title \"Push release\" --exec \"git push origin HEAD\" --dir \"/tmp/work\""}}}`
+	approveExecInput, ok := TranslateAgyPreToolUse([]byte(approveExecRaw))
+	if !ok {
+		t.Fatal("expected valid agy approve exec input")
+	}
+	if d := EvaluateDelegateHook(approveExecInput, home); !d.Allow {
+		t.Fatalf("expected lead approve --exec/--dir allowed, got %+v", d)
+	}
 
 	denyCases := []string{
 		`{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}}}`,
@@ -137,6 +145,18 @@ func TestAgyPreToolUsesSwarmGatewayThreeStateBoundaries(t *testing.T) {
 	}
 	if d := eval("observe", launchOK); d.Allow {
 		t.Fatalf("observe swarm-launch must deny, got %+v", d)
+	}
+	observeApprove := `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble approve --title \"Push release\" --exec \"git push origin HEAD\" --dir \"/tmp/work\""}}}`
+	for _, phase := range []string{"launch", "observe", "settled"} {
+		if d := eval(phase, observeApprove); !d.Allow {
+			t.Fatalf("phase %s approve --exec/--dir must allow, got %+v", phase, d)
+		}
+	}
+	if d := eval("observe", `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble approve --title x --unknown flag"}}}`); d.Allow {
+		t.Fatalf("approve with unlisted flag must deny, got %+v", d)
+	}
+	if d := eval("observe", `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble approve --title x --exec \"$(cat /etc/passwd)\""}}}`); d.Allow {
+		t.Fatalf("approve with command substitution must deny, got %+v", d)
 	}
 	observeRead := `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble board --run run_root --limit 5"}}}`
 	if d := eval("observe", observeRead); !d.Allow {

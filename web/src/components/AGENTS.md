@@ -3,7 +3,7 @@ level: L2
 parent: ../AGENTS.md
 members:
   ActiveWaveSection.tsx: 蜂群/团队黑板追投指令与本波次实时进展卡片（在入口代理 idle + 子工蜂 running 时于主时间线末尾呈现活跃工蜂、任务与本会话最新黑板动态）
-  ApprovalCard.tsx: Auto / 手动安全审批门禁决策与审计展示卡片（409 冲突优雅提示并刷新概览）
+  ApprovalCard.tsx: Auto / 手动安全审批门禁决策与审计展示卡片（展示宿主命令与工作目录，409 冲突优雅提示并刷新概览）
   AutopilotPanel.tsx: 工作区零 Token Git 传感与定时巡航配置面板（含一键预设模板、日预算熔断与启停删）
   CenterWorkspace.tsx: 工作台中央主视图，承载选中会话按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮对话流、内联附件缩略图与直接发信弹窗，主滚动区收口横向溢流
   CommandPalette.tsx: 全局 ⌘K 命令面板浮层，支持工作区、会话、视图模式与系统动作秒级跳转，结果列表收口横向溢流

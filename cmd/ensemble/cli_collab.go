@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store、internal/daemon、internal/guard、internal/runner、internal/sandbox、internal/web 与信号监听库
-// [OUTPUT]: 提供黑板通信、Auto/手动审批网关（沙盒拒绝 --exec 且 Auto 不执行宿主命令）、STATE.md、定时与信号巡航调度及守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
+// [OUTPUT]: 提供黑板通信、Auto/手动审批网关（仅 depth-0 根组长/入口可提交 --exec/--dir，Auto 绝不执行宿主命令，决定后黑板留痕）、STATE.md、定时与信号巡航调度及守护进程启动 CLI 子命令（post、board、approve、config、inbox、decide、state、schedule、daemon、status）
 // [POS]: cmd/ensemble 的协作治理与宿主服务入口，负责启动 HTTP/SSE 控制平面与后台 Daemon 主循环
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -157,17 +157,23 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 	contextStr := fs.String("context", "", "concise context for human decision")
 	options := fs.String("options", "", "pipe-separated options (e.g. 'A (Recommended): ...|B: ...')")
 	recommend := fs.String("recommend", "A", "single recommended option")
-	execCmd := fs.String("exec", "", "optional command for the HOST to execute upon human approval")
+	execCmd := fs.String("exec", "", "optional command for the HOST daemon to execute outside sandboxes")
 	execDir := fs.String("dir", "", "working dir for --exec (defaults to current directory)")
-	waitFlag := fs.Bool("wait", false, "block until human decides and return JSON result")
+	confirmFlag := fs.Bool("confirm", false, "require explicit human confirmation in UI/Paseo even in Auto mode")
+	waitFlag := fs.Bool("wait", false, "block until decided (and host execution finishes) and return JSON result")
 	timeout := fs.Duration("timeout", 24*time.Hour, "wait timeout")
 	_ = fs.Parse(args)
 
 	if *title == "" && fs.NArg() > 0 {
 		*title = strings.Join(fs.Args(), " ")
 	}
-	if reason := approveExecBlockedReason(*execCmd, *execDir, st.HomeDir()); reason != "" {
-		fatal("approve --exec/--dir is blocked inside agent sandboxes (%s); submit a plain approval and let a human run `ensemble decide`", reason)
+	runID := os.Getenv("ENSEMBLE_RUN_ID")
+	if reason := approveExecBlockedReason(ctx, st, runID, *execCmd, *execDir, st.HomeDir()); reason != "" {
+		fatal("approve --exec/--dir is blocked (%s)", reason)
+	}
+	cat := *category
+	if *confirmFlag {
+		cat = guard.CategoryConfirmRequired
 	}
 	var pid string
 	if *projName != "" {
@@ -188,8 +194,8 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 	}
 	apr, err := st.CreateApproval(ctx, store.Approval{
 		ProjectID:   pid,
-		RunID:       os.Getenv("ENSEMBLE_RUN_ID"),
-		Category:    *category,
+		RunID:       runID,
+		Category:    cat,
 		Title:       *title,
 		Context:     *contextStr,
 		Options:     optList,
@@ -200,11 +206,21 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
-	if st.GetApprovalMode(ctx) == store.ApprovalModeAuto {
-		dec := guard.EvaluateAutoApproval(apr)
+	daemon.NotifyDaemonSocket(st.HomeDir())
+	// Host-exec approvals MUST be adjudicated & executed by the un-sandboxed daemon (or human
+	// operator), never finalized inside a sandboxed CLI subprocess. Only plain non-exec approvals
+	// can be settled inline when Auto mode applies.
+	if st.GetApprovalMode(ctx) == store.ApprovalModeAuto && strings.TrimSpace(apr.ExecCmd) == "" {
+		isPrivilegedRoot := false
+		if strings.TrimSpace(runID) != "" {
+			if r, rerr := st.GetRun(ctx, runID); rerr == nil && r.Depth == 0 {
+				isPrivilegedRoot = true
+			}
+		}
+		dec := guard.EvaluateAutoApprovalWithPrivilege(apr, isPrivilegedRoot)
 		if dec.Decision != guard.DecisionRequiresHuman {
 			status := store.ApprovalRejected
-			if dec.Allow && apr.ExecCmd == "" {
+			if dec.Allow {
 				status = store.ApprovalApproved
 			}
 			if claimed, cerr := st.ClaimApproval(ctx, apr.ID, status, dec.Decision, dec.Reason); cerr == nil {
@@ -223,7 +239,9 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 		if err != nil {
 			fatal("%v", err)
 		}
-		if cur.Status != store.ApprovalPending {
+		settled := cur.Status != store.ApprovalPending &&
+			(cur.Status != store.ApprovalApproved || strings.TrimSpace(cur.ExecCmd) == "" || cur.DecidedAt != nil)
+		if settled {
 			b, _ := json.MarshalIndent(cur, "", "  ")
 			fmt.Println(string(b))
 			if cur.Status == store.ApprovalRejected {
@@ -234,7 +252,7 @@ func cmdApprove(ctx context.Context, st *store.Store, args []string) {
 		if time.Now().After(deadline) {
 			fatal("timed out waiting for approval %s", apr.ID)
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 
@@ -338,6 +356,7 @@ func cmdDecide(ctx context.Context, st *store.Store, args []string) {
 	if err != nil {
 		fatal("%v", err)
 	}
+	_, _ = st.PostApprovalBoardTrace(ctx, out)
 	daemon.NotifyDaemonSocket(st.HomeDir())
 	fmt.Printf("Approval %s -> %s (%s)\n", out.ID, out.Status, out.Decision)
 	if out.ExecOutput != "" {

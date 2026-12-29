@@ -1,10 +1,11 @@
-// [INPUT]: 依赖 internal/store（DefaultHomeDir）、标准库 os、os/exec、path/filepath、strconv、strings 与 fmt
-// [OUTPUT]: 提供 agentSandboxReason、humanOperatorViolation 与 requireHumanOperator 权限边界判定器
-// [POS]: cmd/ensemble 的人类操作者身份校验层，覆盖环境变量、托管 worktree 路径、daemon.pid 与祖先进程链检测
+// [INPUT]: 依赖 internal/store（DefaultHomeDir、GetRun 与 Run 状态模型）、标准库 context、os、os/exec、path/filepath、strconv、strings 与 fmt
+// [OUTPUT]: 提供 agentSandboxReason、humanOperatorViolation、requireHumanOperator 与 approveExecBlockedReason 权限边界判定器
+// [POS]: cmd/ensemble 的人类操作者身份校验层，覆盖环境变量、托管 worktree 路径、daemon.pid、祖先进程链检测与 depth-0 根组长 --exec/--dir 审批资格核验
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -184,11 +185,34 @@ func agentSandboxReason(homeDir string) string {
 	return ""
 }
 
-func approveExecBlockedReason(execCmd, execDir, homeDir string) string {
+// approveExecBlockedReason decides whether the caller may attach --exec/--dir to an approval.
+// Humans outside agent sandboxes always pass. Inside a sandbox only a verified depth-0,
+// non-terminal root run (team lead or swarm gateway) read from SQLite is allowed; child
+// workers, missing ENSEMBLE_RUN_ID and terminal roots stay hard-blocked.
+func approveExecBlockedReason(ctx context.Context, st *store.Store, runID, execCmd, execDir, homeDir string) string {
 	if strings.TrimSpace(execCmd) == "" && strings.TrimSpace(execDir) == "" {
 		return ""
 	}
-	return agentSandboxReason(homeDir)
+	sandbox := agentSandboxReason(homeDir)
+	if sandbox == "" {
+		return ""
+	}
+	const callerHint = "only a human operator or a verified depth-0 root lead/swarm gateway (non-terminal run) may submit --exec/--dir; workers must report prepared scripts, commands and verification evidence to the lead/gateway for review（子工蜂请将准备好的脚本、命令与验证证据上报组长或蜂群入口）"
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return sandbox + "; missing ENSEMBLE_RUN_ID root identity: " + callerHint
+	}
+	if st == nil {
+		return fmt.Sprintf("%s; cannot verify ENSEMBLE_RUN_ID=%s without store: %s", sandbox, runID, callerHint)
+	}
+	run, err := st.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Sprintf("%s; ENSEMBLE_RUN_ID=%s not found: %s", sandbox, runID, callerHint)
+	}
+	if run.Depth == 0 && !run.Status.IsTerminal() {
+		return ""
+	}
+	return fmt.Sprintf("%s; ENSEMBLE_RUN_ID=%s (depth=%d status=%s): %s", sandbox, runID, run.Depth, run.Status, callerHint)
 }
 
 func humanOperatorViolation(cmdName, homeDir string) string {

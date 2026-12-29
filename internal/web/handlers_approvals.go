@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Server、internal/store、internal/daemon、internal/sandbox 与标准库 encoding/json、net/http、strings
-// [OUTPUT]: 提供审批列表（GET /api/approvals）、CAS 幂等裁决（POST /api/approvals/{id}/decide）与审批模式切换路由
+// [OUTPUT]: 提供审批列表（GET /api/approvals）、CAS 幂等裁决（POST /api/approvals/{id}/decide，宿主代执行并回写团队黑板留痕）与审批模式切换路由
 // [POS]: internal/web 的审批网关路由层，以单次宿主命令执行与 409 冲突响应阻断重复裁决
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -89,6 +89,7 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	_, _ = s.store.PostApprovalBoardTrace(r.Context(), out)
 	s.publishEvent(daemon.Event{
 		Type:      "approval.decided",
 		ProjectID: out.ProjectID,

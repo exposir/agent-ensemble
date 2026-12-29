@@ -171,6 +171,7 @@ export const ApprovalSchema = z
     title: z.string(),
     context: nullishString(""),
     exec_cmd: nullishOptString(),
+    exec_dir: nullishOptString(),
     status: z.string(),
     decision: nullishOptString(),
     created_at: nullishString(""),

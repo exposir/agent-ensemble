@@ -475,22 +475,36 @@ export function EnsembleConsole({
                   </Text>
                 ) : null}
                 {approval.exec_cmd ? (
-                  <Text
-                    numberOfLines={2}
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: textSize(theme, "code"),
-                      fontFamily: monoFontFamily(),
-                    }}
-                  >
-                    {approval.exec_cmd}
-                  </Text>
+                  <View style={{ gap: 2 }}>
+                    <Text
+                      numberOfLines={2}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: textSize(theme, "code"),
+                        fontFamily: monoFontFamily(),
+                      }}
+                    >
+                      {approval.exec_cmd}
+                    </Text>
+                    {approval.exec_dir ? (
+                      <Text
+                        numberOfLines={2}
+                        style={{
+                          color: theme.colors.foregroundMuted,
+                          fontSize: textSize(theme, "code"),
+                          fontFamily: monoFontFamily(),
+                        }}
+                      >
+                        {`DIR: ${approval.exec_dir}`}
+                      </Text>
+                    ) : null}
+                  </View>
                 ) : null}
                 <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
                   <ConsoleButton
                     theme={theme}
                     compact={compact}
-                    label="批准"
+                    label={approval.exec_cmd ? "批准并在宿主执行" : "批准"}
                     icon="Check"
                     tone="success"
                     busy={approving}

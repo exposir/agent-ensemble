@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/exposir/agent-ensemble/internal/guard"
 	"github.com/exposir/agent-ensemble/internal/runner"
 	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
@@ -580,6 +581,8 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 	}
 
 	d := New(st, runner.NewShellRunner(), Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	events := d.Broker().Subscribe()
+	defer d.Broker().Unsubscribe(events)
 	workDir := t.TempDir()
 
 	safeApr, err := st.CreateApproval(ctx, store.Approval{
@@ -607,9 +610,17 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dangerApr, err := st.CreateApproval(ctx, store.Approval{
+		Category: "external_write",
+		Title:    "Wipe disk",
+		ExecCmd:  "rm -rf /",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// Single Tick under default Auto Mode resolves safe non-exec approval and rejects push,
-	// while leaving host-exec approvals pending for a human and never executing ExecCmd.
+	// Single Tick under default Auto Mode resolves safe non-exec approval and auto-denies
+	// catastrophic commands, while host-exec / push approvals stay pending for a human.
 	d.Tick(ctx)
 
 	gotSafe, _ := st.GetApproval(ctx, safeApr.ID)
@@ -624,11 +635,39 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 		t.Fatalf("expected safe non-exec approval auto-approved, got %+v", gotNoExec)
 	}
 	gotPush, _ := st.GetApproval(ctx, pushApr.ID)
-	if gotPush.Status != store.ApprovalRejected || gotPush.Decision != "auto-denied" {
-		t.Fatalf("expected git push auto-denied under Auto Mode, got %+v", gotPush)
+	if gotPush.Status != store.ApprovalPending || gotPush.Decision != "" {
+		t.Fatalf("expected git push to stay pending for human instead of auto-denied, got %+v", gotPush)
+	}
+	gotDanger, _ := st.GetApproval(ctx, dangerApr.ID)
+	if gotDanger.Status != store.ApprovalRejected || gotDanger.Decision != "auto-denied" {
+		t.Fatalf("expected catastrophic rm -rf / auto-denied, got %+v", gotDanger)
+	}
+	tickEvents := drainBrokerEvents(events)
+	createdFor := map[string]int{}
+	decidedFor := map[string]int{}
+	for _, ev := range tickEvents {
+		switch ev.Type {
+		case "approval.created":
+			createdFor[ev.RefID]++
+		case "approval.decided":
+			decidedFor[ev.RefID]++
+		}
+	}
+	if createdFor[safeApr.ID] != 1 || createdFor[pushApr.ID] != 1 || createdFor[safeNoExec.ID] != 0 || createdFor[dangerApr.ID] != 0 {
+		t.Fatalf("unexpected approval.created fanout: %+v events=%+v", createdFor, tickEvents)
+	}
+	if decidedFor[safeNoExec.ID] != 1 || decidedFor[dangerApr.ID] != 1 {
+		t.Fatalf("expected approval.decided for auto-resolved approvals: %+v", decidedFor)
 	}
 
-	// Switching to manual preserves pending approvals without auto-resolving.
+	// Second tick must not duplicate approval.created for still-pending approvals.
+	d.Tick(ctx)
+	if dup := drainBrokerEvents(events); len(dup) != 0 {
+		t.Fatalf("expected no duplicate approval events on second tick, got %+v", dup)
+	}
+
+	// Switching to manual preserves pending approvals without auto-resolving and pushes
+	// approval.created once for the newly created pending card.
 	if err := st.SetApprovalMode(ctx, store.ApprovalModeManual); err != nil {
 		t.Fatal(err)
 	}
@@ -637,6 +676,192 @@ func TestAutoModeApprovalClassifierInDaemon(t *testing.T) {
 	gotMan, _ := st.GetApproval(ctx, manApr.ID)
 	if gotMan.Status != store.ApprovalPending {
 		t.Fatalf("expected manual mode to leave approval pending, got %+v", gotMan)
+	}
+	manEvents := drainBrokerEvents(events)
+	manCreated := 0
+	for _, ev := range manEvents {
+		if ev.Type == "approval.created" && ev.RefID == manApr.ID {
+			if ev.Approval == nil || ev.Approval.ID != manApr.ID || ev.Approval.Title != "Needs human" || ev.Message != "Needs human" {
+				t.Fatalf("unexpected manual approval.created payload: %+v", ev)
+			}
+			manCreated++
+		}
+	}
+	if manCreated != 1 {
+		t.Fatalf("expected exactly one approval.created for manual pending approval, got %d (%+v)", manCreated, manEvents)
+	}
+	d.Tick(ctx)
+	if dup := drainBrokerEvents(events); len(dup) != 0 {
+		t.Fatalf("expected manual pending approval.created dedup on next tick, got %+v", dup)
+	}
+}
+
+func drainBrokerEvents(ch chan Event) []Event {
+	var out []Event
+	for {
+		select {
+		case ev := <-ch:
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func TestPendingApprovalNotifiedSetPrunesDecidedEntries(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SetApprovalMode(ctx, store.ApprovalModeManual); err != nil {
+		t.Fatal(err)
+	}
+	d := New(st, runner.NewShellRunner(), Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	events := d.Broker().Subscribe()
+	defer d.Broker().Unsubscribe(events)
+
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		Category: "external_write",
+		Title:    "Push release",
+		ExecCmd:  "git push origin HEAD",
+		ExecDir:  t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessAutoApprovals(ctx)
+	created := drainBrokerEvents(events)
+	if len(created) != 1 || created[0].Type != "approval.created" || created[0].RefID != apr.ID || created[0].Approval == nil || created[0].Approval.Status != store.ApprovalPending {
+		t.Fatalf("expected one approval.created event, got %+v", created)
+	}
+	if _, err := st.ClaimApproval(ctx, apr.ID, store.ApprovalApproved, "A", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FinalizeApproval(ctx, apr.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessAutoApprovals(ctx)
+	d.approvalMu.Lock()
+	remaining := len(d.notifiedPendingApprovals)
+	d.approvalMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected notified pending approval map pruned after decision, got %d entries", remaining)
+	}
+}
+
+func TestDaemonAutoExecutesDepth0HostApprovalAndRespectsConfirmAndManualMode(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "priv-host-exec", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Depth: 0, Mode: store.RunModeSwarm, Goal: "gw", Status: store.RunRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSwarm, Goal: "w1", Status: store.RunRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetApprovalMode(ctx, store.ApprovalModeAuto); err != nil {
+		t.Fatal(err)
+	}
+	d := New(st, runner.NewShellRunner(), Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	events := d.Broker().Subscribe()
+	defer d.Broker().Unsubscribe(events)
+
+	// 1. Depth-0 root host-exec in Auto mode -> auto-approved & executed on host by daemon + board trace!
+	rootApr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		RunID:     root.ID,
+		Category:  "external_write",
+		Title:     "Publish /cf-page",
+		ExecCmd:   "echo DEPTH0_HOST_OK",
+		ExecDir:   proj.Path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2. Depth-0 root with --confirm (CategoryConfirmRequired) -> stays pending for human!
+	confirmApr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		RunID:     root.ID,
+		Category:  guard.CategoryConfirmRequired,
+		Title:     "Confirm destructive reset",
+		ExecCmd:   "echo SHOULD_WAIT_HUMAN",
+		ExecDir:   proj.Path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 3. Depth-1 worker with ExecCmd -> fails closed to pending (never auto-executed)!
+	workerApr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		RunID:     worker.ID,
+		Category:  "external_write",
+		Title:     "Worker exec attempt",
+		ExecCmd:   "echo WORKER_NO_AUTO",
+		ExecDir:   proj.Path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d.ProcessAutoApprovals(ctx)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, gerr := st.GetApproval(ctx, rootApr.ID)
+		if gerr == nil && cur.Status == store.ApprovalApproved && cur.DecidedAt != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	gotRoot, err := st.GetApproval(ctx, rootApr.ID)
+	if err != nil || gotRoot.Status != store.ApprovalApproved || gotRoot.DecidedAt == nil || !strings.Contains(gotRoot.ExecOutput, "DEPTH0_HOST_OK") {
+		t.Fatalf("expected depth-0 host exec auto-approved & executed, got %+v err=%v", gotRoot, err)
+	}
+	posts, _ := st.ListTeamPosts(ctx, root.ID)
+	foundTrace := false
+	for _, p := range posts {
+		if p.Ref == rootApr.ID && p.Tag == "approval" && strings.Contains(p.Body, "DEPTH0_HOST_OK") {
+			foundTrace = true
+		}
+	}
+	if !foundTrace {
+		t.Fatalf("expected blackboard approval trace containing DEPTH0_HOST_OK, got %+v", posts)
+	}
+	if gotConfirm, _ := st.GetApproval(ctx, confirmApr.ID); gotConfirm.Status != store.ApprovalPending {
+		t.Fatalf("--confirm approval must remain pending in Auto mode, got %+v", gotConfirm)
+	}
+	if gotWorker, _ := st.GetApproval(ctx, workerApr.ID); gotWorker.Status != store.ApprovalPending {
+		t.Fatalf("depth-1 worker approval must fail closed to pending, got %+v", gotWorker)
+	}
+
+	// 4. Manual mode holds depth-0 root host-exec pending too.
+	if err := st.SetApprovalMode(ctx, store.ApprovalModeManual); err != nil {
+		t.Fatal(err)
+	}
+	manualApr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		RunID:     root.ID,
+		Category:  "external_write",
+		Title:     "Manual mode push",
+		ExecCmd:   "echo MANUAL_HOLD",
+		ExecDir:   proj.Path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ProcessAutoApprovals(ctx)
+	if gotManual, _ := st.GetApproval(ctx, manualApr.ID); gotManual.Status != store.ApprovalPending {
+		t.Fatalf("Manual mode must hold depth-0 host-exec pending, got %+v", gotManual)
 	}
 }
 

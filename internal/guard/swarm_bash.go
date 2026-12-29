@@ -1,6 +1,6 @@
 // [INPUT]: 依赖标准库 strconv、strings 与同包 delegateShellToken、validateBashWithPolicy、validatePipeFilterSegment
-// [OUTPUT]: 提供 validateSwarmGatewayBash、validateSwarmGatewaySegment、validateSwarmGatewayEnsembleArgs 与 validateSwarmLaunchArgs
-// [POS]: internal/guard 的 Swarm Gateway 两阶段物理 Bash 白名单校验器，仅放行 launch 阶段 swarm-launch 与只读 ensemble 查询
+// [OUTPUT]: 提供 validateSwarmGatewayBash、validateSwarmGatewaySegment、validateSwarmGatewayEnsembleArgs、validateSwarmApproveArgs 与 validateSwarmLaunchArgs
+// [POS]: internal/guard 的 Swarm Gateway 三阶段物理 Bash 白名单校验器，放行阶段内 swarm-launch/swarm-post、严格白名单 approve 宿主审批与只读 ensemble 查询
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -74,9 +74,83 @@ func validateSwarmGatewayEnsembleArgs(args []delegateShellToken, phase string) b
 			return false
 		}
 		return validateSwarmPostArgs(rest)
+	case "approve":
+		return validateSwarmApproveArgs(rest)
 	default:
 		return false
 	}
+}
+
+func splitSwarmApproveFlag(v string) (name, val string, hasEq, ok bool) {
+	if !strings.HasPrefix(v, "-") || v == "-" || v == "--" {
+		return "", "", false, false
+	}
+	trimmed := strings.TrimPrefix(v, "--")
+	if trimmed == v {
+		trimmed = strings.TrimPrefix(v, "-")
+	}
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") {
+		return "", "", false, false
+	}
+	if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+		return trimmed[:eq], trimmed[eq+1:], true, true
+	}
+	return trimmed, "", false, true
+}
+
+// validateSwarmApproveArgs strictly allowlists `ensemble approve` in every Swarm Gateway phase:
+// only project/category/title/context/options/recommend/exec/dir/wait/timeout flags plus
+// positional title are accepted, with non-empty title/value and no command substitution.
+func validateSwarmApproveArgs(args []delegateShellToken) bool {
+	if len(args) == 0 {
+		return false
+	}
+	valueFlags := map[string]bool{
+		"project": true, "category": true, "title": true, "context": true,
+		"options": true, "recommend": true, "exec": true, "dir": true, "timeout": true,
+	}
+	hasTitle := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.hasSubst {
+			return false
+		}
+		v := a.value
+		if !strings.HasPrefix(v, "-") {
+			if strings.TrimSpace(v) == "" {
+				return false
+			}
+			hasTitle = true
+			continue
+		}
+		name, val, hasEq, ok := splitSwarmApproveFlag(v)
+		if !ok {
+			return false
+		}
+		if name == "wait" || name == "confirm" {
+			if hasEq && val != "true" && val != "false" {
+				return false
+			}
+			continue
+		}
+		if !valueFlags[name] {
+			return false
+		}
+		if hasEq {
+			if strings.TrimSpace(val) == "" {
+				return false
+			}
+		} else {
+			if i+1 >= len(args) || args[i+1].hasSubst || strings.TrimSpace(args[i+1].value) == "" {
+				return false
+			}
+			i++
+		}
+		if name == "title" {
+			hasTitle = true
+		}
+	}
+	return hasTitle
 }
 
 // validateSwarmPostWorkersValue checks --workers for `ensemble swarm-post`: "all" or integer 1..16.

@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 internal/store、internal/runner、internal/sandbox、internal/guard、internal/verifier 与 Unix Domain Socket
 // [OUTPUT]: 导出 Daemon、Config、Event、NotifyDaemonSocket 与守护进程主事件循环 Run
-// [POS]: internal/daemon 的零轮询事件驱动调度核心，统筹任务抢占、沙盒建立、验收回滚、Auto 安全裁决、Claude Session ID 落库与 SSE 广播
+// [POS]: internal/daemon 的零轮询事件驱动调度核心，统筹任务抢占、沙盒建立、验收回滚、外部取消同步、活跃流增量尾随与 SSE 广播；审批裁决与推送在同包 approvals.go
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
@@ -67,6 +67,9 @@ type Daemon struct {
 	mu               sync.Mutex
 	active           map[string]context.CancelFunc
 	leadClosePending map[string]bool
+
+	approvalMu               sync.Mutex
+	notifiedPendingApprovals map[string]bool
 }
 
 func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daemon {
@@ -84,17 +87,18 @@ func New(st *store.Store, r runner.Runner, cfg Config, logger *log.Logger) *Daem
 		homeDir = st.HomeDir()
 	}
 	return &Daemon{
-		store:   st,
-		runner:  r,
-		broker:  NewBroker(),
-		cfg:     cfg,
-		sem:     make(chan struct{}, cfg.MaxGlobal),
-		wakeCh:  make(chan struct{}, 1),
-		logger:  logger,
-		tails:   newLiveTailTracker(homeDir),
-		limiter: newAIMDLimiter(cfg),
-		active:           make(map[string]context.CancelFunc),
-		leadClosePending: make(map[string]bool),
+		store:                    st,
+		runner:                   r,
+		broker:                   NewBroker(),
+		cfg:                      cfg,
+		sem:                      make(chan struct{}, cfg.MaxGlobal),
+		wakeCh:                   make(chan struct{}, 1),
+		logger:                   logger,
+		tails:                    newLiveTailTracker(homeDir),
+		limiter:                  newAIMDLimiter(cfg),
+		active:                   make(map[string]context.CancelFunc),
+		leadClosePending:         make(map[string]bool),
+		notifiedPendingApprovals: make(map[string]bool),
 	}
 }
 
@@ -335,45 +339,6 @@ func (d *Daemon) Tick(ctx context.Context) {
 	d.dispatchPendingRuns(ctx)
 }
 
-// ProcessAutoApprovals evaluates any pending approvals under Claude-Code-style Auto Mode
-// (default enabled): safe local actions auto-approve and execute immediately; hard bottom lines
-// (git push, main mutation, deploy/publish, protected paths, budget ceilings) auto-deny cleanly
-// so autonomous teams never stall waiting on a human click.
-func (d *Daemon) ProcessAutoApprovals(ctx context.Context) {
-	if d.store.GetApprovalMode(ctx) != store.ApprovalModeAuto {
-		return
-	}
-	pending, err := d.store.ListApprovals(ctx, store.ApprovalPending, 50)
-	if err != nil || len(pending) == 0 {
-		return
-	}
-	for _, apr := range pending {
-		dec := guard.EvaluateAutoApproval(apr)
-		if dec.Decision == guard.DecisionRequiresHuman {
-			continue
-		}
-		status := store.ApprovalRejected
-		if dec.Allow && apr.ExecCmd == "" {
-			status = store.ApprovalApproved
-		}
-		if _, cerr := d.store.ClaimApproval(ctx, apr.ID, status, dec.Decision, dec.Reason); cerr != nil {
-			continue
-		}
-		out, derr := d.store.FinalizeApproval(ctx, apr.ID, "")
-		if derr != nil {
-			continue
-		}
-		aprCopy := out
-		d.broker.Publish(Event{
-			Type:      "approval.decided",
-			ProjectID: out.ProjectID,
-			RefID:     out.ID,
-			Message:   fmt.Sprintf("Auto-mode %s -> %s (%s)", out.ID, out.Status, dec.Reason),
-			Approval:  &aprCopy,
-		})
-	}
-}
-
 func (d *Daemon) WaitIdle() { d.wg.Wait() }
 
 func (d *Daemon) processDueSchedules(ctx context.Context) {
@@ -542,7 +507,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		sessionSpend := d.store.TeamSpendUSD(ctx, run.ID)
 		if err := policy.CheckBudget(sessionSpend); err != nil {
 			_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, "", "", "", err.Error(), 0, 0)
-			_, _ = d.store.CreateApproval(ctx, store.Approval{
+			if apr, aerr := d.store.CreateApproval(ctx, store.Approval{
 				ProjectID:   proj.ID,
 				RunID:       run.ID,
 				Category:    "budget_limit",
@@ -550,8 +515,9 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 				Context:     fmt.Sprintf("Run %s paused before launch: %v", run.ID, err),
 				Options:     []string{"A (Recommended): Keep paused and review spend", "B: Increase or disable project per-session max_budget"},
 				Recommended: "A",
-			})
-			d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: err.Error()})
+			}); aerr == nil {
+				d.notifyApprovalCreated(apr, err.Error())
+			}
 			return
 		}
 	}
@@ -763,7 +729,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 				Options:     []string{"A (Recommended): Reject and discard worktree", "B: Inspect changes manually"},
 				Recommended: "A",
 			}); aerr == nil {
-				d.broker.Publish(Event{Type: "approval.created", ProjectID: proj.ID, RefID: run.ID, Message: vres.Output, Approval: &apr})
+				d.notifyApprovalCreated(apr, vres.Output)
 			}
 		}
 		return

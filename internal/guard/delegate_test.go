@@ -55,6 +55,11 @@ func TestEvaluateDelegateHookBashAllowlist(t *testing.T) {
 		"ensemble spawn --label researcher --sandbox readonly \"Investigate repo:\n1. Check tag table\n2. Verify whitelist\"",
 		"ensemble task add --title \"Multi-line\" 'Step 1: inspect\nStep 2: summarize'",
 		`ensemble approve --title "Need human decision" --recommend A`,
+		`ensemble approve --category external_write --title "Push release" --context "verified by lead" --exec "git push origin HEAD" --dir "/tmp/work"`,
+		`ensemble approve -exec "make publish" -dir /tmp/work --title "Publish"`,
+		`ensemble approve --title "Escalate" --exec="id"`,
+		`ensemble approve --dir /tmp --title "Escalate"`,
+		`ensemble --home /tmp/ens approve --title "Escalate" --exec id`,
 		`ensemble task add --title "approve --exec wording must stay safe" "body"`,
 	}
 	for _, cmd := range allowed {
@@ -118,10 +123,12 @@ func TestEvaluateDelegateHookBashDeniesSearchExecAndInjection(t *testing.T) {
 		`ensemble task add "oops`,
 		`ensemble peers | head -n`,
 		`ensemble peers | tail -n +2 /etc/passwd`,
-		`ensemble approve --title "Escalate" --exec "git push origin HEAD"`,
-		`ensemble approve --title "Escalate" --exec="id"`,
-		`ensemble approve --dir /tmp --title "Escalate"`,
-		`ensemble --home /tmp/ens approve --title "Escalate" --exec id`,
+		`ensemble approve --title "Escalate" --exec`,
+		`ensemble approve --title "Escalate" --exec ""`,
+		`ensemble approve --title "Escalate" --exec=`,
+		`ensemble approve --title "Escalate" --dir ""`,
+		`ensemble approve --title "Escalate" --exec "$(ensemble peers)"`,
+		`ensemble approve --title "Escalate" --exec="$(ensemble peers)"`,
 	}
 	for _, cmd := range denied {
 		d := runDelegateBash(t, cmd)
@@ -200,9 +207,18 @@ func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
 		"ensemble spawn",
 		"idle",
 		"STATE.md",
+		"ensemble approve",
+		"--category external_write",
+		"--exec",
+		"--dir",
 	} {
 		if !strings.Contains(DelegateModeSystemPrompt, want) {
 			t.Fatalf("system prompt missing %q", want)
+		}
+	}
+	for _, want := range []string{"上报", "ensemble approve", "--exec", "--dir", "组长或蜂群入口", "验证证据"} {
+		if !strings.Contains(WorkerAutonomySystemPrompt, want) {
+			t.Fatalf("WorkerAutonomySystemPrompt missing %q", want)
 		}
 	}
 }
@@ -375,8 +391,7 @@ func TestDelegateBlocksVerifyFlagAcrossEnsembleSubcommands(t *testing.T) {
 		`ensemble spawn --verify=id "hi"`,
 		`ensemble chief -verify "touch /tmp/pwn" "hi"`,
 		`ensemble schedule add --name x --verify "id" "hi"`,
-		`ensemble approve --title x --exec "id"`,
-		`ensemble approve --title x --dir=/tmp`,
+		`ensemble approve --title x --verify "id"`,
 	}
 	for _, cmd := range blocked {
 		if validateDelegateBash(cmd, 0) {
@@ -423,6 +438,10 @@ func TestEvaluateSwarmGatewayHookLaunchPhaseAllowlist(t *testing.T) {
 		`ensemble swarm-launch --workers 3 --task "A" --task "B"`,
 		`ensemble swarm-launch --workers 4 --task "Check > and ; inside double quotes"`,
 		`ensemble swarm-launch --workers 2 --task 'check $(cat /etc/passwd); rm -rf /'`,
+		`ensemble approve --category external_write --title "Push release" --context "verified" --exec "git push origin HEAD" --dir "/tmp/work"`,
+		`ensemble approve --project demo --title=Push --options "A: yes|B: no" --recommend A --wait --timeout 30m --exec="npm publish" --dir=/tmp/work`,
+		`ensemble approve --exec "git push origin HEAD" --dir /tmp/work "Push release"`,
+		`ensemble approve "Escalate decision"`,
 		`ensemble meter`,
 		`ensemble peers --json`,
 		`ensemble status`,
@@ -485,8 +504,6 @@ func TestEvaluateSwarmGatewayHookLaunchPhaseDeniesWritesAndBadLaunch(t *testing.
 		`ensemble team retry-failed`,
 		`ensemble decide-team --chosen x`,
 		`ensemble cancel run_1`,
-		`ensemble approve --title x`,
-		`ensemble approve --title x --exec id`,
 		`ensemble land run_1`,
 		`ensemble clean run_1`,
 		`ensemble post "hi"`,
@@ -543,7 +560,6 @@ func TestEvaluateSwarmGatewayHookObservePhaseOnlyReadOnly(t *testing.T) {
 		`ensemble msg inbox --ack true`,
 		`ensemble team close`,
 		`ensemble decide-team --chosen x`,
-		`ensemble approve --title x`,
 		`ensemble land root_1`,
 		`ensemble clean root_1`,
 		`head -n 5 README.md`,
@@ -683,9 +699,46 @@ func TestEvaluateSwarmGatewayHookReadAndToolBoundary(t *testing.T) {
 }
 
 func TestSwarmGatewaySystemPromptCoversPhasesAndBoundaries(t *testing.T) {
-	for _, want := range []string{"Swarm Gateway", "swarm-launch", "swarm-post", "--workers", "--peers", "workers", "2..16", "idle", "只读", "ensemble show", "STATE.md", "paseo-progress"} {
+	for _, want := range []string{"Swarm Gateway", "swarm-launch", "swarm-post", "--workers", "--peers", "workers", "2..16", "idle", "只读", "ensemble show", "STATE.md", "paseo-progress", "ensemble approve", "--category external_write", "--exec", "--dir"} {
 		if !strings.Contains(SwarmGatewaySystemPrompt, want) {
 			t.Fatalf("SwarmGatewaySystemPrompt missing %q", want)
+		}
+	}
+}
+
+func TestEvaluateSwarmGatewayHookApproveWhitelistAllPhases(t *testing.T) {
+	allowed := []string{
+		`ensemble approve --category external_write --title "Push release" --context "verified by lead" --exec "git push origin HEAD" --dir "/tmp/work"`,
+		`ensemble approve --project demo --title=Push --options "A: yes|B: no" --recommend A --wait --timeout 30m --exec="npm publish" --dir=/tmp/work`,
+		`ensemble approve --exec "git push origin HEAD" --dir /tmp/work "Push release"`,
+		`ensemble approve "Escalate decision"`,
+		`ensemble approve --title "Review deploy" --wait=false`,
+	}
+	denied := []string{
+		`ensemble approve`,
+		`ensemble approve --title ""`,
+		`ensemble approve --title`,
+		`ensemble approve --title x --exec`,
+		`ensemble approve --title x --exec ""`,
+		`ensemble approve --title x --exec=`,
+		`ensemble approve --title x --dir ""`,
+		`ensemble approve --title x --unknown value`,
+		`ensemble approve --title x --verify id`,
+		`ensemble approve --title x --wait=maybe`,
+		`ensemble approve --title x --exec "$(cat /etc/passwd)"`,
+		`ensemble approve --title x --exec "$(ensemble peers)"`,
+		`ensemble approve --`,
+	}
+	for _, phase := range []string{"launch", "observe", "settled"} {
+		for _, cmd := range allowed {
+			if d := runSwarmBash(t, phase, cmd); !d.Allow {
+				t.Fatalf("phase=%s expected approve allow for %q, got deny: %s", phase, cmd, d.Reason)
+			}
+		}
+		for _, cmd := range denied {
+			if d := runSwarmBash(t, phase, cmd); d.Allow {
+				t.Fatalf("phase=%s expected approve deny for %q, got allow", phase, cmd)
+			}
 		}
 	}
 }

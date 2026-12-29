@@ -992,3 +992,20 @@ test("resolveFamilyStatus, sortTasksForProgress, and extractLatestWavePosts surf
   // Explicit agent_cli="claude" with empty model shows DeepSeek default (not agy Neon High)
   assert.equal(runDisplayModel(makeRun({ id: "r-cl", depth: 0, agent_cli: "claude", model: "" })), "group/deepseek1214");
 });
+
+test("approval contract keeps exec_dir and Paseo card surfaces host dir plus execute label", () => {
+  const parsed = contracts.ApprovalSchema.parse({
+    id: "apr_exec_1",
+    title: "Push release",
+    status: "pending",
+    exec_cmd: "git push origin HEAD",
+    exec_dir: "/tmp/release-workdir",
+  });
+  assert.equal(parsed.exec_cmd, "git push origin HEAD");
+  assert.equal(parsed.exec_dir, "/tmp/release-workdir");
+
+  const source = readFileSync(join(CLIENT_DIR, "console-screen.tsx"), "utf8");
+  assert.match(source, /approval\.exec_dir/);
+  assert.match(source, /DIR: \$\{approval\.exec_dir\}/);
+  assert.match(source, /批准并在宿主执行/);
+});

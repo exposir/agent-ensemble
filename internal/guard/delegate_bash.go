@@ -1,6 +1,6 @@
 // [INPUT]: 依赖标准库 regexp 与 strings，实现 Delegate Mode 纯 Go shell 词法与命令白名单校验
-// [OUTPUT]: 提供 validateDelegateBash、ensemble approve 参数校验器与 ensemble 管道提取器参数校验器
-// [POS]: internal/guard 的 Delegate Mode Bash 解析层，仅放行纯 ensemble 编排命令并拒绝 approve --exec/--dir 与无文件参数的安全 stdout 提取管道；Swarm Gateway 白名单在同包 swarm_bash.go
+// [OUTPUT]: 提供 validateDelegateBash、approve --exec/--dir 参数校验器与 ensemble 管道提取器参数校验器
+// [POS]: internal/guard 的 Delegate Mode Bash 解析层，仅放行纯 ensemble 编排命令（含组长/入口 approve 宿主外发审批）与无文件参数的安全 stdout 提取管道；Swarm Gateway 白名单在同包 swarm_bash.go
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -503,6 +503,7 @@ func validateDelegateSegment(seg []delegateShellToken, pipeStage int) bool {
 
 func validateDelegateEnsembleArgs(args []delegateShellToken) bool {
 	sub := ""
+	subIdx := -1
 	for i := 0; i < len(args); i++ {
 		v := args[i].value
 		if v == "--home" {
@@ -513,6 +514,7 @@ func validateDelegateEnsembleArgs(args []delegateShellToken) bool {
 			continue
 		}
 		sub = v
+		subIdx = i
 		break
 	}
 	for _, a := range args {
@@ -521,11 +523,36 @@ func validateDelegateEnsembleArgs(args []delegateShellToken) bool {
 			strings.HasPrefix(v, "--verify=") || strings.HasPrefix(v, "-verify=") {
 			return false
 		}
-		if sub == "approve" && (v == "--exec" || v == "-exec" || v == "--dir" || v == "-dir" ||
-			strings.HasPrefix(v, "--exec=") || strings.HasPrefix(v, "-exec=") ||
-			strings.HasPrefix(v, "--dir=") || strings.HasPrefix(v, "-dir=")) {
+	}
+	if sub == "approve" && subIdx >= 0 {
+		return validateDelegateApproveArgs(args[subIdx+1:])
+	}
+	return true
+}
+
+// validateDelegateApproveArgs allows Team Lead / Swarm Gateway `ensemble approve --exec/--dir`
+// host-exec cards while requiring non-empty values and banning command substitution.
+func validateDelegateApproveArgs(args []delegateShellToken) bool {
+	for i := 0; i < len(args); i++ {
+		a, v := args[i], args[i].value
+		needsValue := v == "--exec" || v == "-exec" || v == "--dir" || v == "-dir"
+		eqPrefix := strings.HasPrefix(v, "--exec=") || strings.HasPrefix(v, "-exec=") || strings.HasPrefix(v, "--dir=") || strings.HasPrefix(v, "-dir=")
+		if !needsValue && !eqPrefix {
+			continue
+		}
+		if a.hasSubst {
 			return false
 		}
+		if eqPrefix {
+			if strings.TrimSpace(v[strings.IndexByte(v, '=')+1:]) == "" {
+				return false
+			}
+			continue
+		}
+		if i+1 >= len(args) || args[i+1].hasSubst || strings.TrimSpace(args[i+1].value) == "" {
+			return false
+		}
+		i++
 	}
 	return true
 }

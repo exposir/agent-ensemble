@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 react、lucide-react、../lib/api、../types、../store/use-toast-store 与 ./ui/primitives
-// [OUTPUT]: 导出 ApprovalCard 审批门禁决策卡片组件（支持完整态与抽屉紧凑态，并优雅应对 409 冲突）
+// [OUTPUT]: 导出 ApprovalCard 审批门禁决策卡片组件（展示宿主命令与工作目录，支持完整态与抽屉紧凑态，并优雅应对 409 冲突）
 // [POS]: web/src/components 的安全审批交互单元，供 CenterWorkspace、RightInspector 与 TopologyInspectorDrawer 复用
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useState } from "react";
@@ -102,9 +102,14 @@ export function ApprovalCard({
       {approval.exec_cmd && (
         <div className="mb-2.5 flex items-start gap-2 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--code-bg)] px-2.5 py-2 font-mono text-[11.5px] text-[var(--amber)]">
           <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0 break-all">
-            HOST EXEC: {approval.exec_cmd}
-          </span>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="break-all">HOST EXEC: {approval.exec_cmd}</div>
+            {approval.exec_dir && (
+              <div className="break-all text-[11px] text-[var(--muted-foreground)]">
+                HOST DIR: {approval.exec_dir}
+              </div>
+            )}
+          </div>
         </div>
       )}
 

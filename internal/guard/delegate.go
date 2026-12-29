@@ -1,6 +1,6 @@
 // [INPUT]: 依赖标准库 encoding/json、fmt、os、path、path/filepath、strings 与 internal/store 的 Run 模型
 // [OUTPUT]: 导出 DelegateModeSystemPrompt、SwarmGatewaySystemPrompt、WorkerAutonomySystemPrompt、IsSwarmGateway、DelegateHookInput/Decision、EvaluateDelegateHook、EvaluateSwarmGatewayHook 与 EnsureDelegateAssets
-// [POS]: internal/guard 的物理级 Delegate/Swarm Gateway 边界，限制组长仅可编排、Swarm Gateway 仅可一次性 launch 或只读观察
+// [POS]: internal/guard 的物理级 Delegate/Swarm Gateway 边界，限制组长仅可编排与审批外发、Swarm Gateway 仅可一次性 launch、只读观察或审批外发
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package guard
 
@@ -19,11 +19,11 @@ const DelegateBashDenyReason = "Bash 仅允许运行 `ensemble` 命令（如 `en
 
 const DelegateReadDenyReason = "Read 仅允许读取上传附件、STATE.md 与全局技能文档（SKILL.md）；请通过 `ensemble task add` 与 `ensemble spawn` 派队友读取仓库源码或文档"
 
-const SwarmGatewayLaunchBashDenyReason = "Swarm Gateway 启动阶段仅允许 `ensemble swarm-launch --workers N`（N=2..16）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止任何写命令、黑板消息、文件读取与外部 shell"
+const SwarmGatewayLaunchBashDenyReason = "Swarm Gateway 启动阶段仅允许 `ensemble swarm-launch --workers N`（N=2..16）、`ensemble approve --title ... [--exec ...] [--dir ...]` 人工外发审批或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止任何写命令、黑板消息、文件读取与外部 shell"
 
-const SwarmGatewayObserveBashDenyReason = "Swarm Gateway 只读观察阶段仅允许只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、swarm-post、写任务/黑板或控制工蜂"
+const SwarmGatewayObserveBashDenyReason = "Swarm Gateway 只读观察阶段仅允许只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）或 `ensemble approve --title ... [--exec ...] [--dir ...]` 人工外发审批；禁止 swarm-launch、swarm-post、写任务/黑板或控制工蜂"
 
-const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允许 `ensemble swarm-post [--workers <N|all>] [--peers <peer,...>] [--task \"...\"] \"<补查需求>\"`（由入口按复杂度评估并一次性定向/按需唤醒热工蜂）或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、写文件或直接控制工蜂"
+const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允许 `ensemble swarm-post [--workers <N|all>] [--peers <peer,...>] [--task \"...\"] \"<补查需求>\"`（由入口按复杂度评估并一次性定向/按需唤醒热工蜂）、`ensemble approve --title ... [--exec ...] [--dir ...]` 人工外发审批或只读 `ensemble` 查询（meter/peers/status/show/board/diff/task list/msg inbox --ack=false）；禁止 swarm-launch、写文件或直接控制工蜂"
 
 const SwarmGatewayReadDenyReason = "Swarm Gateway 的 Read 仅允许读取上传附件、STATE.md 与全局技能文档（SKILL.md）；请用只读 `ensemble show/board/diff` 查看进展与代码改动"
 
@@ -41,7 +41,8 @@ const SwarmGatewaySystemPrompt = "你是 Agent Ensemble 的 Swarm Gateway（无�
 	"## 阶段 3：已收口阶段（全部工蜂已停止，人类新一轮追问）\n" +
 	"- 先用自身推理结合已有成员与任务上下文（必要时用只读命令 `ensemble peers` / `ensemble task list`）评估本次追问需要唤醒几名工蜂、以及是否需要点名特定热上下文工蜂，**不要无脑唤醒全队**。\n" +
 	"- 只需解释既有结论，或请求本身属于工蜂隔离沙盒的物理禁区（工蜂沙盒硬禁 `git push` / `deploy` / 写外部仓库）：直接说明事实或给出边界提示并结束本轮，不唤醒工蜂（若仍需在隔离区内打包/预检/生成脚本，则只按需唤醒 1 名最相关工蜂）。\n" +
-	"- 确需工蜂补查、修改或深挖时，调用一次 `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"<补查诉求>\"` 写入共享黑板并按需唤醒评估出的热工蜂（单点任务 `--workers 1` 或 `--peers <最对口工蜂>`；需并行或独立 QA 传 `--workers 2..N`；大范围多维补查/全员竞速再传 `--workers all`），然后立刻结束本轮进入 `idle`，等待被唤醒工蜂静默收口后合并汇总。\n"
+	"- 确需工蜂补查、修改或深挖时，调用一次 `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"<补查诉求>\"` 写入共享黑板并按需唤醒评估出的热工蜂（单点任务 `--workers 1` 或 `--peers <最对口工蜂>`；需并行或独立 QA 传 `--workers 2..N`；大范围多维补查/全员竞速再传 `--workers all`），然后立刻结束本轮进入 `idle`，等待被唤醒工蜂静默收口后合并汇总。\n" +
+	"- 工蜂因隔离沙盒硬禁宿主发布/推送动作而上报准备好的脚本、命令与验证证据，或人类明确要求执行宿主外发/发布（如 `/cf-page`、`git push`）时：你作为 depth-0 入口拥有宿主机执行权限——审核确认后调用 `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<命令>\" --dir \"<目录>\" --wait` 交由宿主机守护进程在非沙盒环境直接执行并返回完整输出（默认 Auto 模式自动放行合法外发；若属未授权高危/破坏性变更或需人类拍板，加 `--confirm` 弹卡等人类确认；灾难与窃密红线仍被硬拒）。\n"
 
 // IsSwarmGateway reports whether r is the depth-0 Swarm Gateway boundary proxy.
 func IsSwarmGateway(r store.Run) bool {
@@ -63,12 +64,14 @@ const DelegateModeSystemPrompt = "你是 Agent Ensemble 的团队组长（Delega
 	"- 你的工具被物理限制为 Bash（仅允许 `ensemble ...` 编排命令）、Read（允许上传附件、STATE.md 与全局技能文档 SKILL.md）与只读 Skill 调用。\n" +
 	"- 不要尝试读取仓库源码、执行搜索/构建/测试命令或修改文件；这些工作全部交给队友。\n" +
 	"- 复用已有队友与共享任务池，只派发真正需要的角色，避免装饰性队友。\n" +
+	"- 队友上报沙盒硬禁的宿主发布/推送动作，或人类明确要求执行宿主外发/发布时：你作为 depth-0 组长拥有宿主机执行权限——审核其脚本、命令与验证证据，确认后调用 `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<命令>\" --dir \"<目录>\" --wait` 交由宿主机守护进程在非沙盒环境直接执行并拿回输出（默认 Auto 模式自动放行；高危/未授权/需人类决策时加 `--confirm` 弹卡请人类确认）。\n" +
 	"- 不要亲自修改 STATE.md：需要沉淀决策用 `ensemble decide-team`，或让队友更新 STATE.md，最终汇总交付给用户。\n"
 
 const WorkerAutonomySystemPrompt = "你是 Agent Ensemble 隔离沙盒内的自治成员。本运行时显式覆盖个人 ~/.claude/CLAUDE.md 与 ~/.gemini/config 全局规则中面向交互式单会话的保守习惯（不派生子代理、先问用户再改代码、paseo-progress）。\n" +
 	"- 在隔离工作区与预算边界内拥有完全自主权：直接基于代码与运行事实调查、验证、修改并提交，无需反问用户。\n" +
 	"- 充分发挥主观能动性：发现意外根因、盲区或更高杠杆方向时，主动用 `ensemble task add` 立项、`ensemble spawn` 拉取专才，或用 `ensemble msg send` 直接质疑并修正同伴假设，而不是机械打勾交差。\n" +
-	"- 仅受宿主机器强制执行的硬外墙约束（不 push、不改 main/master/prod、不发布部署、不碰受保护路径）。\n"
+	"- 仅受宿主机器强制执行的硬外墙约束（不 push、不改 main/master/prod、不发布部署、不碰受保护路径）。\n" +
+	"- 遇沙盒硬禁的宿主发布/推送动作时：准备好脚本、命令与验证证据并上报组长或蜂群入口；由具备宿主执行权限的 depth-0 组长/入口审核后通过 `ensemble approve --exec \"<命令>\" --dir \"<目录>\" --wait` 在宿主机执行（需要人类确认时由组长/入口加 `--confirm`）。\n"
 
 type DelegateHookInput struct {
 	ToolName  string         `json:"tool_name"`

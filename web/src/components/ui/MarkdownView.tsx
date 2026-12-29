@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、../../lib/utils 与 ./CopyButton
 // [OUTPUT]: 导出 MarkdownView 零重型第三方依赖的确定性 GFM Markdown 渲染组件
-// [POS]: web/src/components/ui 的结构化富文本渲染器，解析标题、代码块、表格、引用与列表并防范 XSS
+// [POS]: web/src/components/ui 的结构化富文本渲染器，解析标题、代码块、表格、引用与列表，表格长 inline code 以 break-all 收口并防范 XSS
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useMemo } from "react";
 
@@ -156,7 +156,10 @@ function parseMarkdownBlocks(raw: string): Block[] {
 const INLINE_SOURCE =
   "(`[^`\\n]+`|\\*\\*[^*\\n]+\\*\\*|~~[^~\\n]+~~|\\[[^\\]\\n]+\\]\\(https?:\\/\\/[^)\\s]+\\)|\\*[^*\\n]+\\*)";
 
-function renderInline(text: string): React.ReactNode[] {
+function renderInline(
+  text: string,
+  opts?: { breakCode?: boolean },
+): React.ReactNode[] {
   const regex = new RegExp(INLINE_SOURCE, "g");
   const parts: React.ReactNode[] = [];
   let last = 0;
@@ -172,7 +175,10 @@ function renderInline(text: string): React.ReactNode[] {
       parts.push(
         <code
           key={key}
-          className="rounded-[4px] border border-[var(--border)] bg-[var(--code-bg)] px-1.5 py-[1px] font-mono text-[11.5px] text-[var(--foreground)]"
+          className={cn(
+            "rounded-[4px] border border-[var(--border)] bg-[var(--code-bg)] px-1.5 py-[1px] font-mono text-[11.5px] text-[var(--foreground)]",
+            opts?.breakCode && "break-all",
+          )}
         >
           {token.slice(1, -1)}
         </code>,
@@ -180,7 +186,7 @@ function renderInline(text: string): React.ReactNode[] {
     } else if (token.startsWith("**")) {
       parts.push(
         <strong key={key} className="font-semibold text-[var(--foreground)]">
-          {renderInline(token.slice(2, -2))}
+          {renderInline(token.slice(2, -2), opts)}
         </strong>,
       );
     } else if (token.startsWith("~~")) {
@@ -295,7 +301,7 @@ export function MarkdownView({
             return (
               <div
                 key={idx}
-                className="overflow-x-auto rounded-[var(--radius-md)] border border-[var(--border)]"
+                className="max-w-full overflow-x-auto rounded-[var(--radius-md)] border border-[var(--border)]"
               >
                 <table className="w-full border-collapse text-left text-[12px]">
                   <thead className="bg-[var(--surface-elevated)] text-[11px] font-semibold text-[var(--muted-foreground)]">
@@ -303,9 +309,9 @@ export function MarkdownView({
                       {b.headers.map((h, hi) => (
                         <th
                           key={hi}
-                          className="border-b border-[var(--border)] px-2.5 py-1.5"
+                          className="break-words border-b border-[var(--border)] px-2.5 py-1.5"
                         >
-                          {renderInline(h)}
+                          {renderInline(h, { breakCode: true })}
                         </th>
                       ))}
                     </tr>
@@ -317,8 +323,11 @@ export function MarkdownView({
                         className="hover:bg-[var(--surface-hover)]"
                       >
                         {r.map((cell, ci) => (
-                          <td key={ci} className="px-2.5 py-1.5 align-top">
-                            {renderInline(cell)}
+                          <td
+                            key={ci}
+                            className="break-words px-2.5 py-1.5 align-top"
+                          >
+                            {renderInline(cell, { breakCode: true })}
                           </td>
                         ))}
                       </tr>

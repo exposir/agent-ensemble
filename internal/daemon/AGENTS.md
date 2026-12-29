@@ -2,10 +2,11 @@ module: internal/daemon/
 level: L2
 parent: ../../AGENTS.md
 members:
+  approvals.go: Auto 审批裁决与待人工审批的 pending 卡片 approval.created 去重推送及已决条目清理
   broker.go: 256 帧订阅缓冲 + 512 帧环形回放的 SSE Broker，提供单调事件 ID、Last-Event-ID 补发与溢出 resync 帧
   broker_pid_test.go: Broker 环形回放、溢出 resync、Session ID 持久化与 daemon.pid 原子写入单测套件
-  daemon.go: 零轮询事件驱动守护进程主循环、并发槽位调度、沙盒验收编排、Auto 安全裁决与活跃运行排除
-  daemon_test.go: 守护进程调度、崩溃恢复、Auto 审批、唤醒防风暴与团队静默收敛测试套件
+  daemon.go: 零轮询事件驱动守护进程主循环、并发槽位调度、沙盒验收编排与活跃运行排除
+  daemon_test.go: 守护进程调度、崩溃恢复、Auto 审批与 approval.created 去重、唤醒防风暴与团队静默收敛测试套件
   live_tail.go: 活跃流日志偏移游标增量读取器 LiveTailTracker 与本地 Unix 唤醒套接字收发器
   live_tail_test.go: LiveTailTracker 隔离 peer 目录优先命中、旧 ~/.peer 回落与显式 PEER_HOME 单测套件
   peercore_integration_test.go: peercore 共享 AIMD 限流防抖与组长紧急唤醒策略同构回归单测

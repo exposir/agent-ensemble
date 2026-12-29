@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -84,15 +85,190 @@ func TestOperatorGuardBlocksWorkerContexts(t *testing.T) {
 		t.Fatalf("peer worker ancestor reason missing: %q", msg)
 	}
 	_ = os.Remove(filepath.Join(home, "daemon.pid"))
+	withProcChain(t, func() []procAncestor { return nil })
 
-	if reason := approveExecBlockedReason("", "", home); reason != "" {
+	ctx := context.Background()
+	st, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if reason := approveExecBlockedReason(ctx, st, "", "", "", home); reason != "" {
 		t.Fatalf("plain approval without exec should not be blocked, got %q", reason)
 	}
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	if reason := approveExecBlockedReason(ctx, st, "", "id", "/tmp", home); reason != "" {
+		t.Fatalf("human operator outside sandbox should pass, got %q", reason)
+	}
 	t.Setenv("ENSEMBLE_RUN_ID", "run_worker")
-	if reason := approveExecBlockedReason("id", "/tmp", home); reason == "" {
+	if reason := approveExecBlockedReason(ctx, st, "run_worker", "id", "/tmp", home); reason == "" {
 		t.Fatal("worker approve --exec must be blocked")
 	}
 	t.Setenv("ENSEMBLE_RUN_ID", "")
+}
+
+func TestApproveExecAllowsOnlyVerifiedDepthZeroNonTerminalRoot(t *testing.T) {
+	ctx := context.Background()
+	withProcChain(t, func() []procAncestor { return nil })
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	t.Setenv("ENSEMBLE_DEPTH", "")
+	home := t.TempDir()
+	st, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "approve-root", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSolo, Goal: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalRoot, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "done lead", Status: store.RunDone})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ENSEMBLE_RUN_ID", root.ID)
+	if reason := approveExecBlockedReason(ctx, st, root.ID, "id", "/tmp", home); reason != "" {
+		t.Fatalf("non-terminal depth-0 root must be allowed to submit --exec/--dir, got %q", reason)
+	}
+
+	// Spoofed ENSEMBLE_DEPTH=0 on a depth>0 child must still be hard-blocked.
+	t.Setenv("ENSEMBLE_RUN_ID", child.ID)
+	t.Setenv("ENSEMBLE_DEPTH", "0")
+	if reason := approveExecBlockedReason(ctx, st, child.ID, "id", "/tmp", home); reason == "" || !strings.Contains(reason, "report prepared scripts") {
+		t.Fatalf("child worker must be blocked with escalation hint, got %q", reason)
+	}
+
+	t.Setenv("ENSEMBLE_RUN_ID", terminalRoot.ID)
+	if reason := approveExecBlockedReason(ctx, st, terminalRoot.ID, "id", "/tmp", home); reason == "" {
+		t.Fatal("terminal root run must be blocked from --exec/--dir")
+	}
+
+	// Inside a managed worktree without ENSEMBLE_RUN_ID identity must stay blocked.
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	wt := filepath.Join(home, "worktrees", "run_wt")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldCwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(wt); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(oldCwd) }()
+	if reason := approveExecBlockedReason(ctx, st, "", "id", "/tmp", home); reason == "" || !strings.Contains(reason, "missing ENSEMBLE_RUN_ID") {
+		t.Fatalf("sandbox without ENSEMBLE_RUN_ID must be blocked, got %q", reason)
+	}
+}
+
+func TestCLIApproveRootExecNotifyAndBoardTrace(t *testing.T) {
+	ctx := context.Background()
+	withProcChain(t, func() []procAncestor { return nil })
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	home := t.TempDir()
+	st, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "approve-trace", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+
+	sock := daemon.WakeSocketPath(home)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	woke := make(chan struct{}, 1)
+	go func() {
+		conn, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		buf := make([]byte, 1)
+		_, _ = conn.Read(buf)
+		_ = conn.Close()
+		select {
+		case woke <- struct{}{}:
+		default:
+		}
+	}()
+
+	t.Setenv("ENSEMBLE_RUN_ID", root.ID)
+	raw := captureStdout(t, func() {
+		cmdApprove(ctx, st, []string{
+			"--project", proj.Name,
+			"--title", "Push release",
+			"--context", "lead reviewed worker script",
+			"--exec", "printf trace-ok",
+			"--dir", workDir,
+		})
+	})
+	aprID := strings.TrimSpace(raw)
+	if aprID == "" {
+		t.Fatalf("cmdApprove returned empty id: %q", raw)
+	}
+	select {
+	case <-woke:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cmdApprove did not notify daemon wake socket")
+	}
+	apr, err := st.GetApproval(ctx, aprID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if apr.Status != store.ApprovalPending || apr.RunID != root.ID || apr.ExecCmd != "printf trace-ok" || apr.ExecDir != workDir {
+		t.Fatalf("unexpected pending approval created by root: %+v", apr)
+	}
+
+	// Auto mode must not disallow/execute this host exec approval; human decides via CLI.
+	t.Setenv("ENSEMBLE_RUN_ID", "")
+	_ = captureStdout(t, func() {
+		cmdDecide(ctx, st, []string{aprID, "--approve", "--note", "approved by human"})
+	})
+	decided, err := st.GetApproval(ctx, aprID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decided.Status != store.ApprovalApproved || decided.ExecOutput != "trace-ok" {
+		t.Fatalf("expected host exec output trace-ok, got %+v", decided)
+	}
+	posts, err := st.ListTeamPosts(ctx, root.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, p := range posts {
+		if p.Kind != "decision" || p.FromRun != "human" || p.ToRun != "*" || p.Tag != "approval" || p.Ref != aprID || !p.NoWake {
+			continue
+		}
+		if strings.Contains(p.Body, "Push release") && strings.Contains(p.Body, "approved") &&
+			strings.Contains(p.Body, "printf trace-ok") && strings.Contains(p.Body, "trace-ok") &&
+			strings.Contains(p.Body, "approved by human") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected approval decision board trace on root blackboard, posts=%+v", posts)
+	}
 }
 
 func captureStdout(t *testing.T, fn func()) string {

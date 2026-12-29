@@ -428,3 +428,87 @@ func TestListenAndServeEnforcesSecurityMiddlewareOnRealListener(t *testing.T) {
 		t.Fatalf("ListenAndServe shutdown error: %v", err)
 	}
 }
+
+func TestWebAPIApprovalDecideWritesTeamBlackboardTraceAndTruncatesOutput(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "traceweb", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam, Goal: "root"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSolo, Goal: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	const execCmd = `head -c 2000 /dev/zero | tr '\0' 'Q'`
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID:   proj.ID,
+		RunID:       worker.ID,
+		Category:    "external_write",
+		Title:       "Push release",
+		Context:     "Lead reviewed prepared deploy script",
+		ExecCmd:     execCmd,
+		ExecDir:     workDir,
+		Recommended: "A",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(st, nil)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := postWithCSRF(ts.URL+"/api/approvals/"+apr.ID+"/decide", "application/json", strings.NewReader(`{"status":"approved","decision":"A","note":"ship it"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("decide approval failed: resp=%v err=%v", resp, err)
+	}
+	var decided store.Approval
+	if err := json.NewDecoder(resp.Body).Decode(&decided); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if decided.Status != store.ApprovalApproved || len(decided.ExecOutput) != 2000 {
+		t.Fatalf("expected 2000-char host exec output, got status=%s len=%d", decided.Status, len(decided.ExecOutput))
+	}
+
+	posts, err := st.ListTeamPosts(ctx, root.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var trace *store.Post
+	for i := range posts {
+		if posts[i].Ref == apr.ID && posts[i].Kind == "decision" {
+			trace = &posts[i]
+			break
+		}
+	}
+	if trace == nil {
+		t.Fatalf("expected approval decision trace on root team board %s, posts=%+v", root.ID, posts)
+	}
+	if trace.FromRun != "human" || trace.ToRun != "*" || trace.Tag != "approval" || !trace.NoWake || trace.RootRunID != root.ID || trace.Channel != "team:"+root.ID {
+		t.Fatalf("unexpected approval trace metadata: %+v", trace)
+	}
+	for _, want := range []string{"Push release", "A", "ship it", execCmd} {
+		if !strings.Contains(trace.Body, want) {
+			t.Fatalf("approval trace body missing %q: %s", want, trace.Body)
+		}
+	}
+	const outputPrefix = "\nOutput:\n"
+	idx := strings.Index(trace.Body, outputPrefix)
+	if idx < 0 {
+		t.Fatalf("approval trace body missing exec output section: %s", trace.Body)
+	}
+	outPart := trace.Body[idx+len(outputPrefix):]
+	if runes := []rune(outPart); len(runes) != 1600 || !strings.HasSuffix(outPart, "…") {
+		t.Fatalf("expected exec output truncated to 1600 runes with ellipsis, got runes=%d tail=%q", len([]rune(outPart)), outPart[max(0, len(outPart)-10):])
+	}
+}
