@@ -6,6 +6,8 @@ members:
   claude_stream_test.go: stream-json 解析、Session ID 续传与 --continue 保守回落单测套件
   model_tier.go: 异构分层解析（根主控 agy/gemini-4-neon-high、工蜂 claude/group/deepseek1214）与 agy stream-json 实时尾解析器
   model_tier_test.go: 异构分层默认、agy 模型透传与 agy 流式尾解析单测套件
+  peer_home.go: peer 数据目录隔离解析器，新话题落盘 <ensembleHome>/peer、旧话题回落 ~/.peer 并继承 config
+  peer_home_test.go: 新话题隔离、config 继承、旧话题绑定回落与显式 PEER_HOME 优先级单测套件
   prompt.go: 运行时提示词与常驻总管三态调度契约构造器（FormatMeter、BuildRuntimeCard、BuildSteerPrompt）
   runner.go: 智能体运行器适配层（PeerRunner/ClaudeRunner/ShellRunner）、429 分类器、角色分层推理器与实时日志读取器
   runner_test.go: 运行器契约注入、429 真值表、流式日志提取与角色分层推理单测套件

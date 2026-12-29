@@ -1,6 +1,6 @@
 // [INPUT]: 依赖标准库 os（ReadAt 文件偏移读取）、encoding/json、sync 与 unix 套接字系统调用
 // [OUTPUT]: 导出 LiveTailTracker 增量日志游标追踪器、WakeSocketPath 与 NotifyDaemonSocket 唤醒客户端
-// [POS]: internal/daemon 的低开销 I/O 加速层，以 O(Δbytes) 增量解析活跃流日志并提供跨进程亚毫秒唤醒通道
+// [POS]: internal/daemon 的低开销 I/O 加速层，以 O(Δbytes) 增量解析活跃流日志（优先隔离 peer 目录，回落旧 ~/.peer）并提供跨进程亚毫秒唤醒通道
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
@@ -121,25 +121,42 @@ func (lt *LiveTailTracker) Drop(runID string) {
 	lt.mu.Unlock()
 }
 
-func (lt *LiveTailTracker) resolveActiveLogFile(runID string) string {
-	if lt.peerHome != "" {
-		rawDir := filepath.Join(lt.peerHome, "topics", "ens-"+runID, "raw")
-		if entries, err := os.ReadDir(rawDir); err == nil && len(entries) > 0 {
-			var logs []string
-			for _, e := range entries {
-				name := e.Name()
-				if !e.IsDir() && strings.HasSuffix(name, ".log") {
-					logs = append(logs, filepath.Join(rawDir, name))
-				}
-			}
-			if len(logs) > 0 {
-				sort.Strings(logs)
-				latest := logs[len(logs)-1]
-				if _, aerr := os.Stat(latest + ".answer"); aerr != nil {
-					return latest
-				}
-			}
+func latestUnfinishedPeerRawLog(peerHome, topic string) string {
+	if peerHome == "" || topic == "" {
+		return ""
+	}
+	rawDir := filepath.Join(peerHome, "topics", topic, "raw")
+	entries, err := os.ReadDir(rawDir)
+	if err != nil {
+		return ""
+	}
+	var logs []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() && strings.HasSuffix(name, ".log") {
+			logs = append(logs, filepath.Join(rawDir, name))
 		}
+	}
+	if len(logs) == 0 {
+		return ""
+	}
+	sort.Strings(logs)
+	latest := logs[len(logs)-1]
+	if _, aerr := os.Stat(latest + ".answer"); aerr == nil {
+		return ""
+	}
+	return latest
+}
+
+func (lt *LiveTailTracker) resolveActiveLogFile(runID string) string {
+	topic := "ens-" + runID
+	if lt.homeDir != "" {
+		if latest := latestUnfinishedPeerRawLog(filepath.Join(lt.homeDir, "peer"), topic); latest != "" {
+			return latest
+		}
+	}
+	if latest := latestUnfinishedPeerRawLog(lt.peerHome, topic); latest != "" {
+		return latest
 	}
 	if lt.homeDir != "" {
 		p := filepath.Join(lt.homeDir, "logs", runID+".log")

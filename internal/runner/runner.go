@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 internal/store 领域模型、internal/guard 边界、model_tier.go 分层解析与标准库 os/exec、encoding/json
 // [OUTPUT]: 导出 Runner 接口、Response（含 SessionID）、PeerRunner/ClaudeRunner/ShellRunner、IsRateLimitError 限流分类器、IsDelegateLead 判定器、DefaultEffortForRun 角色分层推理器与 ReadLiveLog
-// [POS]: internal/runner 的智能体执行适配器，注入自治契约环境变量、按角色分配推理强度、持久化 Claude stream-json 会话标识并流式落盘日志
+// [POS]: internal/runner 的智能体执行适配器，注入自治契约环境变量、按角色分配推理强度、持久化 Claude stream-json 会话标识、注入隔离 peer 数据目录并流式落盘日志
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package runner
 
@@ -333,7 +333,7 @@ func openRunLog(req Request) (io.Writer, func()) {
 }
 
 // ReadLiveLog returns the tail of the run's live log file, augmented with any in-flight
-// streaming tokens/tool calls from ~/.peer/topics/ens-<runID>/raw/ while active.
+// streaming tokens/tool calls from <peerHome>/topics/ens-<runID>/raw/ while active.
 func ReadLiveLog(homeDir, peerHome, runID string, isActive bool, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = 24 * 1024
@@ -346,7 +346,7 @@ func ReadLiveLog(homeDir, peerHome, runID string, isActive bool, maxBytes int) s
 	}
 	if isActive {
 		if peerHome == "" {
-			peerHome = resolvePeerHome()
+			peerHome = ResolveEnsemblePeerHome(homeDir, "ens-"+runID)
 		}
 		if livePeer := ExtractPeerLiveTail(peerHome, "ens-"+runID, 8000); livePeer != "" {
 			parts = append(parts, "[peer live stream]\n"+livePeer)
@@ -375,7 +375,7 @@ func readTailFile(path string, maxBytes int) string {
 }
 
 // ExtractPeerLiveTail extracts readable in-flight text deltas and tool names from the newest
-// raw log in ~/.peer/topics/<topic>/raw/ while a peer turn is running.
+// raw log in <peerHome>/topics/<topic>/raw/ while a peer turn is running.
 func ExtractPeerLiveTail(peerHome, topic string, maxChars int) string {
 	if peerHome == "" || topic == "" {
 		return ""
@@ -497,18 +497,7 @@ func NewPeerRunner() *PeerRunner {
 	if bin == "" {
 		bin = "peer"
 	}
-	return &PeerRunner{PeerBin: bin, PeerHome: resolvePeerHome()}
-}
-
-func resolvePeerHome() string {
-	if v := strings.TrimSpace(os.Getenv("PEER_HOME")); v != "" {
-		return v
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ".peer"
-	}
-	return filepath.Join(home, ".peer")
+	return &PeerRunner{PeerBin: bin}
 }
 
 type peerStateUsage struct {
@@ -574,11 +563,8 @@ func (r *PeerRunner) Name() string { return "peer" }
 
 func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 	start := time.Now()
-	peerHome := r.PeerHome
-	if peerHome == "" {
-		peerHome = resolvePeerHome()
-	}
 	topic := "ens-" + req.Run.ID
+	peerHome := resolvePeerHomeForRun(r.PeerHome, req.HomeDir, topic)
 	prevTurns, prevCost, prevIn, prevOut, prevStatsOK := readPeerTopicStats(peerHome, topic)
 	compacted := false
 	if ShouldCompactChiefTopic(req.Run.Mode, prevTurns, prevIn) && compactPeerTopic(peerHome, topic) {
@@ -619,7 +605,7 @@ func (r *PeerRunner) Run(ctx context.Context, req Request) (Response, error) {
 
 	cmd := exec.CommandContext(ctx, r.PeerBin, args...)
 	bindProcessGroup(cmd)
-	cmd.Env = workerEnv(req)
+	cmd.Env = withEnvOverride(workerEnv(req), "PEER_HOME", peerHome)
 	cmd.Stdin = strings.NewReader(prompt)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = io.MultiWriter(&stdout, logW)
