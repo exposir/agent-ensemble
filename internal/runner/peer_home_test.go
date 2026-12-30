@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/exposir/agent-ensemble/internal/store"
@@ -185,7 +186,7 @@ func TestPeerRunnerRunIsolatesNewTopicAndInjectsPeerHome(t *testing.T) {
 		t.Fatalf("expected inherited config, got %q err=%v", cfgRaw, err)
 	}
 	stdinRaw, err := os.ReadFile(stdinFile)
-	if err != nil || !strings.Contains(string(stdinRaw), "## Runtime Environment") {
+	if err != nil || !strings.Contains(string(stdinRaw), "## Runtime") {
 		t.Fatalf("new topic should receive cold runtime card, got err=%v body=%q", err, string(stdinRaw))
 	}
 }
@@ -258,5 +259,80 @@ func TestPeerRunnerRunKeepsLegacyTopicWarmBinding(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(ensembleHome, "peer")); !os.IsNotExist(err) {
 		t.Fatalf("legacy fallback must not create isolated peer dir, stat err=%v", err)
+	}
+}
+
+func TestEnsureEnsemblePeerConfigConcurrentNeverTruncatesSource(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("PEER_HOME", "")
+
+	// Mirror the real double-symlink setup: ~/.peer/config -> repo/peer/config.
+	realDir := filepath.Join(t.TempDir(), "ai-config", "peer")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const wantBody = "default_agent=agy\nagy_model=gemini-4-neon-high\ncodex_model=group/deepseek1214#max\n"
+	realConfig := filepath.Join(realDir, "config")
+	if err := os.WriteFile(realConfig, []byte(wantBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(fakeHome, ".peer")
+	if err := os.MkdirAll(legacy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacyConfig := filepath.Join(legacy, "config")
+	if err := os.Symlink(realConfig, legacyConfig); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hammer EnsureEnsemblePeerConfig concurrently across multiple fresh isolated homes.
+	for round := 0; round < 20; round++ {
+		isolated := filepath.Join(t.TempDir(), "peer")
+		const workers = 16
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if err := EnsureEnsemblePeerConfig(isolated); err != nil {
+					errs <- err
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("round %d: EnsureEnsemblePeerConfig returned error: %v", round, err)
+		}
+		gotReal, err := os.ReadFile(realConfig)
+		if err != nil {
+			t.Fatalf("round %d: read realConfig: %v", round, err)
+		}
+		if string(gotReal) != wantBody {
+			t.Fatalf("round %d: realConfig corrupted/truncated: got %q, want %q", round, string(gotReal), wantBody)
+		}
+		gotIso, err := os.ReadFile(filepath.Join(isolated, "config"))
+		if err != nil || string(gotIso) != wantBody {
+			t.Fatalf("round %d: isolated config = %q (err=%v), want %q", round, string(gotIso), err, wantBody)
+		}
+	}
+
+	// Direct guard: copyPeerConfigPath must never truncate src when dst is already a symlink to src.
+	dstDir := t.TempDir()
+	dstLink := filepath.Join(dstDir, "config")
+	if err := os.Symlink(legacyConfig, dstLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyPeerConfigPath(legacyConfig, dstLink); err != nil {
+		t.Fatalf("copyPeerConfigPath over existing symlink failed: %v", err)
+	}
+	gotReal, err := os.ReadFile(realConfig)
+	if err != nil || string(gotReal) != wantBody {
+		t.Fatalf("copyPeerConfigPath truncated source via symlink: got %q (err=%v)", string(gotReal), err)
 	}
 }

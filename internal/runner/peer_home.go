@@ -82,7 +82,7 @@ func EnsureEnsemblePeerConfig(ensemblePeerHome string) error {
 	if err := os.MkdirAll(ensemblePeerHome, 0o755); err != nil {
 		return err
 	}
-	if err := os.Symlink(src, target); err == nil {
+	if err := os.Symlink(src, target); err == nil || os.IsExist(err) {
 		return nil
 	}
 	return copyPeerConfigPath(src, target)
@@ -113,20 +113,50 @@ func copyPeerConfigPath(src, dst string) error {
 		}
 		return nil
 	}
+	// If dst already exists (for example created concurrently as a symlink back to src),
+	// never open dst with O_TRUNC: truncating through a symlink would zero out src in-place.
+	if _, err := os.Lstat(dst); err == nil {
+		return nil
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".config.tmp.*")
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
 		return err
 	}
-	return out.Close()
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// Prefer non-overwriting hardlink when supported; fall back to atomic Rename (which replaces
+	// the symlink entry itself rather than truncating its target).
+	if err := os.Link(tmpPath, dst); err == nil {
+		return nil
+	} else if os.IsExist(err) {
+		return nil
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
 // withEnvOverride replaces any existing key entry and appends key=value.
