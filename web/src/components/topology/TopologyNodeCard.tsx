@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils 与 ../ui/primitives
-// [OUTPUT]: 导出 TopologyNodeCard 组件及 extractLiveHeadline / cleanSnippet 文本提取工具（含 Swarm Gateway 只读角色徽标、评估派发标签与按深度回落的默认 Agent 展示）
+// [INPUT]: 依赖 react、lucide-react、../../lib/run-display、../../lib/topology-layout、../../lib/utils 与 ../ui/primitives
+// [OUTPUT]: 导出 TopologyNodeCard 组件及 extractLiveHeadline / cleanSnippet 文本提取工具（含 Swarm Gateway 只读角色徽标、清洗后展示标题与 agent·model 展示）
 // [POS]: web/src/components/topology 的多态画布卡片渲染器（支持 Swarm Gateway / Team Lead、Peer、Task DAG、静默收敛门与泳道轮次块）
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
@@ -16,6 +16,10 @@ import {
   ShieldCheck,
 } from "lucide-react";
 
+import {
+  runDisplayTitle,
+  stripSwarmGoalBoilerplate,
+} from "../../lib/run-display";
 import type { TopologyNode } from "../../lib/topology-layout";
 import {
   cn,
@@ -27,6 +31,7 @@ import {
   liveElapsedMs,
   relTime,
   runAgentLabel,
+  runModelLabel,
   runRootGoal,
   statusLabel,
   statusTone,
@@ -240,16 +245,16 @@ export function TopologyNodeCard({
           </div>
         )}
 
-        <div className="flex items-center justify-between font-mono text-[9.5px] text-[var(--subtle-foreground)]">
-          <span>
+        <div className="flex items-center justify-between gap-2 font-mono text-[9.5px] text-[var(--subtle-foreground)]">
+          <span className="shrink-0 whitespace-nowrap">
             {node.rollup.doneAgents}/{node.rollup.totalAgents} 节点终态
           </span>
           {root.branch_name && root.worktree_path ? (
-            <span className="truncate text-[var(--green)]">
+            <span className="min-w-0 truncate text-[var(--green)]">
               {root.branch_name}
             </span>
           ) : (
-            <span>空沙盒已回收</span>
+            <span className="shrink-0 whitespace-nowrap">空沙盒已回收</span>
           )}
         </div>
       </article>
@@ -333,9 +338,9 @@ export function TopologyNodeCard({
         <p className="line-clamp-2 text-[10.5px] leading-snug text-[var(--muted-foreground)]">
           {cleanSnippet(turn.output || turn.prompt, 84)}
         </p>
-        <div className="flex items-center justify-between font-mono text-[9px] text-[var(--subtle-foreground)] tabular">
-          <span>by {turn.created_by || "human"}</span>
-          {turn.cost_usd ? <span>${turn.cost_usd.toFixed(2)}</span> : null}
+        <div className="flex items-center justify-between gap-2 font-mono text-[9px] text-[var(--subtle-foreground)] tabular">
+          <span className="min-w-0 truncate">by {turn.created_by || "human"}</span>
+          {turn.cost_usd ? <span className="shrink-0">${turn.cost_usd.toFixed(2)}</span> : null}
         </div>
       </article>
     );
@@ -345,9 +350,7 @@ export function TopologyNodeCard({
   const isLead = node.kind === "lead";
   const isActivelyRunning = isActivelyRunningStatus(run.status);
   const tone = isActivelyRunning ? "green" : statusTone(run.status);
-  const title = isLead
-    ? run.label || runRootGoal(run).split("\n")[0] || run.id
-    : run.label || run.id;
+  const title = runDisplayTitle(run);
   const liveLine = isActivelyRunning
     ? liveHeadlines[run.id] ||
       (run.status === "verifying"
@@ -356,6 +359,9 @@ export function TopologyNodeCard({
     : "";
   const elapsedMs = liveElapsedMs(run, nowMs);
   const runTokens = (run.input_tokens || 0) + (run.output_tokens || 0);
+  const agentLabel = runAgentLabel(run);
+  const modelLabel = runModelLabel(run);
+  const agentModelText = `${agentLabel} · ${modelLabel}`;
   const peerCount = Math.max(0, node.rollup.totalAgents - 1);
   const donePeers = Math.max(
     0,
@@ -388,8 +394,8 @@ export function TopologyNodeCard({
         dimmed && "is-dimmed",
       )}
     >
-      <div className="flex items-center justify-between gap-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {isActivelyRunning && (
             <LivePingDot
               tone={run.status === "verifying" ? "amber" : "green"}
@@ -413,19 +419,22 @@ export function TopologyNodeCard({
             </Badge>
           )}
           {isLead && isSwarmGatewayRun(run) && (
-            <span className="font-mono text-[9.5px] text-[var(--subtle-foreground)]">
+            <span className="shrink-0 font-mono text-[9.5px] text-[var(--subtle-foreground)]">
               readonly
             </span>
           )}
           {!isLead && (
-            <span className="font-mono text-[9.5px] text-[var(--subtle-foreground)]">
+            <span className="shrink-0 font-mono text-[9.5px] text-[var(--subtle-foreground)]">
               {run.sandbox_mode === "readonly" ? "只读" : `d${node.depth}`}
             </span>
           )}
         </div>
-        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-[var(--subtle-foreground)]">
-          <Bot className="h-3 w-3" />
-          {runAgentLabel(run)}
+        <span
+          className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono text-[10px] text-[var(--subtle-foreground)]"
+          title={agentModelText}
+        >
+          <Bot className="h-3 w-3 shrink-0" />
+          <span className="truncate">{agentModelText}</span>
         </span>
       </div>
 
@@ -492,6 +501,7 @@ export function TopologyNodeCard({
               ? run.turns[run.turns.length - 1].output
               : "") ||
               run.output ||
+              stripSwarmGoalBoilerplate(runRootGoal(run)) ||
               runRootGoal(run),
           )}
         </p>

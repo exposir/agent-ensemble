@@ -75,8 +75,8 @@ export const ProjectSchema = z
     id: z.string(),
     name: z.string(),
     path: z.string(),
-    default_agent: z.string().optional().default("claude"),
-    default_model: z.string().optional().default("group/deepseek1214"),
+    default_agent: z.string().optional().default("agy"),
+    default_model: z.string().optional().default("gemini-4-neon-high"),
     sandbox_mode: z.string().optional().default("worktree"),
     max_parallel: z.number().optional().default(4),
     max_depth: z.number().optional().default(3),
@@ -156,8 +156,10 @@ export const TeamTaskSchema = z
     priority: z.number().optional().default(50),
     assignee: nullishOptString(),
     owner_run_id: nullishOptString(),
+    blocked_by: z.preprocess((v) => (v == null ? undefined : v), z.array(z.string()).optional()),
     result: nullishOptString(),
     created_by: nullishString(""),
+    created_at: nullishOptString(),
     updated_at: nullishString(""),
   })
   .passthrough();

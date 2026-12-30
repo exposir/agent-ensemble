@@ -1,9 +1,13 @@
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { useWorkspace } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Text, View } from "react-native";
-import { summarizeProjectActivity } from "../shared/helpers";
+import {
+  getRememberedWorkspaceShowGlobal,
+  rememberWorkspaceShowGlobal,
+  summarizeProjectActivity,
+} from "../shared/helpers";
 import { EnsembleConsole } from "./console-screen";
 import { ConsoleButton, PluginErrorBoundary, textSize } from "./ui-kit";
 import { useEnsembleOverviewSnapshot } from "./use-ensemble";
@@ -21,7 +25,20 @@ export function EnsembleWorkspacePanel({
 }: EnsembleWorkspacePanelProps) {
   const directory = useWorkspace(workspaceId, (w) => w.directory);
   const { overview, isLoading } = useEnsembleOverviewSnapshot();
-  const [showGlobal, setShowGlobal] = useState(false);
+  const [showGlobal, setShowGlobalState] = useState<boolean>(() =>
+    getRememberedWorkspaceShowGlobal(workspaceId),
+  );
+
+  useEffect(() => {
+    setShowGlobalState(getRememberedWorkspaceShowGlobal(workspaceId));
+  }, [workspaceId]);
+
+  const setShowGlobal = useCallback(
+    (next: boolean) => {
+      setShowGlobalState(rememberWorkspaceShowGlobal(workspaceId, next));
+    },
+    [workspaceId],
+  );
   const { project } = summarizeProjectActivity(overview ?? undefined, directory);
   const compact = layout.compact;
 

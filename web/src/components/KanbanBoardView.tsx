@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 react、@dnd-kit/core、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/primitives
+// [INPUT]: 依赖 react、@dnd-kit/core、lucide-react、../lib/api、../lib/run-display、../lib/utils、../store/use-ensemble-store 与 ./ui/primitives
 // [OUTPUT]: 导出 KanbanBoardView 多列状态拖拽看板视图组件
 // [POS]: web/src/components 的第三视图模态，支持按运行态分列巡检、拖拽流转状态与单击直达会话现场，看板与列滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -27,6 +27,10 @@ import {
 } from "lucide-react";
 
 import { api } from "../lib/api";
+import {
+  runDisplayTitle,
+  stripSwarmGoalBoilerplate,
+} from "../lib/run-display";
 import {
   cn,
   fmtDur,
@@ -79,6 +83,9 @@ function KanbanRunCard({
   const toks = (run.input_tokens || 0) + (run.output_tokens || 0);
   const running = isActivelyRunningStatus(run.status);
   const elapsedMs = liveElapsedMs(run, nowMs);
+  const cardTitle = runDisplayTitle(run);
+  const cardGoal = stripSwarmGoalBoilerplate(runRootGoal(run)) || runRootGoal(run);
+  const showGoalBody = Boolean(cardGoal && cardGoal !== cardTitle);
 
   return (
     <div
@@ -120,11 +127,13 @@ function KanbanRunCard({
       </div>
 
       <div className="mb-1 truncate text-[12.5px] font-semibold text-[var(--foreground)]">
-        {run.label || run.id}
+        {cardTitle}
       </div>
-      <p className="mb-2.5 line-clamp-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
-        {runRootGoal(run)}
-      </p>
+      {showGoalBody && (
+        <p className="mb-2.5 line-clamp-2 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+          {cardGoal}
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--subtle-foreground)]">
         {childCount > 0 && (

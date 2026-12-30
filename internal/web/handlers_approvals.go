@@ -78,6 +78,18 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	var execOut string
 	if claimed.Status == store.ApprovalApproved && apr.ExecCmd != "" {
+		if claimed.RunID != "" {
+			if curRun, rerr := s.store.GetRun(r.Context(), claimed.RunID); rerr == nil {
+				runCopy := curRun
+				s.publishEvent(daemon.Event{
+					Type:      "run.updated",
+					ProjectID: curRun.ProjectID,
+					RefID:     curRun.ID,
+					Message:   fmt.Sprintf("Host exec started for %s", claimed.ID),
+					Run:       &runCopy,
+				})
+			}
+		}
 		out, execErr := sandbox.ExecuteApprovedOnHost(r.Context(), apr.ExecDir, apr.ExecCmd)
 		execOut = out
 		if execErr != nil {

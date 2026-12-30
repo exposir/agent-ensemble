@@ -5,13 +5,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { motion } from "motion/react";
 import {
-  CheckCircle2,
-  Clock,
   FileText,
   ListChecks,
   MessageSquareMore,
-  Pause,
-  Play,
   Radar,
   Save,
   Search,
@@ -23,7 +19,6 @@ import {
   cn,
   collectTeamRuns,
   isActivelyRunningStatus,
-  isTerminalStatus,
   mergeRunScope,
   relTime,
   resolveRootRun,
@@ -38,7 +33,7 @@ import {
 } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Post } from "../types";
-import { ApprovalCard } from "./ApprovalCard";
+import { ApprovalAuditList } from "./ApprovalCard";
 import { AutopilotPanel } from "./AutopilotPanel";
 import {
   Badge,
@@ -58,11 +53,12 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
   const selectRun = useEnsembleStore((s) => s.selectRun);
   const boardFilter = useEnsembleStore((s) => s.boardFilter);
   const setBoardFilter = useEnsembleStore((s) => s.setBoardFilter);
+  const boardScope = useEnsembleStore((s) => s.boardScope);
+  const setBoardScope = useEnsembleStore((s) => s.setBoardScope);
   const familyDetail = useSelectedRunFamily();
   const pushToast = useToastStore((s) => s.pushToast);
 
-  // Blackboard compose form + scope toggle
-  const [boardScope, setBoardScope] = useState<"session" | "workspace" | "all">("session");
+  // Blackboard compose form
   const [postBody, setPostBody] = useState("");
   const [postTag, setPostTag] = useState("");
   const [postRef, setPostRef] = useState("");
@@ -183,6 +179,22 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
     [curRun, scopeRuns],
   );
 
+  const inspectorApprovals = useMemo(() => {
+    const all = overview.approvals || [];
+    if (all.length === 0) return [];
+    const pending = all.filter((a) => a.status === "pending");
+    const settled = all.filter((a) => a.status !== "pending");
+    if (!curRun) return [...pending, ...settled];
+    const familyIds = new Set(familySteps.map((s) => s.id));
+    familyIds.add(curRun.id);
+    const curRunSettled = settled.filter((a) => a.run_id === curRun.id);
+    const otherFamilySettled = settled.filter(
+      (a) => a.run_id !== curRun.id && Boolean(a.run_id && familyIds.has(a.run_id)),
+    );
+    const scopedSettled = [...curRunSettled, ...otherFamilySettled];
+    return [...pending, ...(scopedSettled.length > 0 ? scopedSettled : settled)];
+  }, [overview.approvals, curRun, familySteps]);
+
   const handlePublishPost = async (e: React.FormEvent) => {
     e.preventDefault();
     const body = postBody.trim();
@@ -208,19 +220,6 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
       pushToast(`发布失败: ${(err as Error).message}`, "red");
     } finally {
       setPosting(false);
-    }
-  };
-
-  const handleTriggerSchedule = async (id: string, action: "run" | "toggle") => {
-    try {
-      await api.triggerSchedule(id, action);
-      pushToast(
-        action === "run" ? "已触发定时巡检任务" : "已切换定时任务开关",
-        "green",
-      );
-      onRefresh();
-    } catch (err) {
-      pushToast(`操作失败: ${(err as Error).message}`, "red");
     }
   };
 
@@ -508,16 +507,13 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                   Auto 审批模式已开启：常规操作自动放行，git push / 主分支变更 / 发布等红线自动拦截留痕
                 </div>
               ) : (
-                overview.approvals
-                  .slice(0, 12)
-                  .map((apr) => (
-                    <ApprovalCard
-                      key={apr.id}
-                      approval={apr}
-                      compact
-                      onDecided={onRefresh}
-                    />
-                  ))
+                <ApprovalAuditList
+                  approvals={inspectorApprovals}
+                  onDecided={onRefresh}
+                  mode="compact"
+                  maxInitial={5}
+                  compactCard
+                />
               )}
             </section>
           </div>
@@ -709,66 +705,6 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                 placeholder="# Shared Workspace State..."
                 className="w-full resize-y bg-[var(--code-bg)] font-mono text-[11.5px] leading-relaxed text-[var(--code-fg)]"
               />
-            </section>
-
-            {/* Recurring Schedules */}
-            <section className="space-y-2">
-              <div className="flex items-center justify-between px-0.5">
-                <MicroLabel>定时巡检心跳</MicroLabel>
-                <Badge tone="neutral" mono>
-                  {workspaceSchedules.length}
-                </Badge>
-              </div>
-
-              {workspaceSchedules.length === 0 ? (
-                <div className="rounded-[var(--radius-lg)] border border-dashed border-[var(--border)] p-3 text-center text-[11.5px] text-[var(--subtle-foreground)]">
-                  暂无定时巡检（可通过{" "}
-                  <code>ensemble schedule add</code> 创建）
-                </div>
-              ) : (
-                workspaceSchedules.map((sc) => (
-                  <div
-                    key={sc.id}
-                    className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface-elevated)] p-3"
-                  >
-                    <div className="mb-1 flex items-center justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <StatusDot
-                          status={sc.enabled ? "done" : "cancelled"}
-                        />
-                        <span className="truncate text-[12px] font-semibold">
-                          {sc.name}
-                        </span>
-                      </div>
-                      <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
-                        <Clock className="h-3 w-3" />
-                        every {sc.interval_sec}s
-                      </span>
-                    </div>
-                    <p className="mb-2.5 line-clamp-2 text-[11.5px] text-[var(--muted-foreground)]">
-                      {sc.goal}
-                    </p>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        onClick={() => handleTriggerSchedule(sc.id, "run")}
-                      >
-                        <Play className="h-3 w-3" />
-                        立即运行
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={() => handleTriggerSchedule(sc.id, "toggle")}
-                      >
-                        <Pause className="h-3 w-3" />
-                        {sc.enabled ? "暂停" : "启用"}
-                      </Button>
-                    </div>
-                  </div>
-                ))
-              )}
             </section>
           </div>
         )}

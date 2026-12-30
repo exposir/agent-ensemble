@@ -14,28 +14,64 @@ const contractsUrl = new URL("../shared/contracts.ts", import.meta.url).href;
 const contracts = (await import(contractsUrl)) as typeof import("../shared/contracts");
 
 const {
+  clearRememberedNewRunGoalDraft,
+  clearRememberedSteerDraft,
   extractCleanTurnPrompt,
   extractConclusionMeta,
   extractLatestWavePosts,
   extractRunConclusion,
   formatDurationShort,
+  formatMemberDisplayName,
   formatRelativeTime,
+  formatRunDisplayTitle,
   formatTokensCompact,
   formatTurnTitle,
   formatUsd,
+  getRememberedConsolePrefs,
+  getRememberedDetailSection,
+  getRememberedNewRunFormPrefs,
+  getRememberedSteerDraft,
+  getRememberedSteerDraftCount,
+  getRememberedSwarmDeliverPrefs,
+  getRememberedWorkspaceShowGlobal,
   getSwarmDeliverLabel,
   groupRunFamilies,
   isActiveStatus,
+  isGenericSwarmLabel,
   isSwarmDeliverSettled,
   isTerminalStatus,
   matchProjectByDirectory,
+  normalizeDetailSection,
+  normalizeNewRunAgent,
+  normalizeNewRunMode,
+  normalizeNewRunModel,
+  normalizeNewRunSandbox,
+  normalizeNewRunWorkers,
   normalizePath,
+  normalizeProjectFilter,
+  normalizeRunListScope,
+  normalizeSwarmDeliver,
+  normalizeSwarmWakeWorkers,
+  rememberConsoleListScope,
+  rememberConsoleProjectFilter,
+  rememberConsoleSelectedRunId,
+  rememberDetailSection,
+  rememberNewRunFormPrefs,
+  rememberSteerDraft,
+  rememberSwarmDeliver,
+  rememberSwarmWakeWorkers,
+  rememberWorkspaceShowGlobal,
+  resetAllRememberedUiPrefs,
   resetIncompatibleModel,
+  resetRememberedSwarmDeliverPrefs,
+  resolveComposerPillDisplay,
+  resolveEffectiveSwarmDeliver,
   resolveFamilyStatus,
   runDisplayAgent,
   runDisplayModel,
   sortProjectsByActivity,
   sortTasksForProgress,
+  stripSwarmGoalBoilerplate,
   summarizeMemberProgress,
   summarizeProjectActivity,
   summarizeTaskProgress,
@@ -275,6 +311,35 @@ test("getSwarmDeliverLabel reflects deliver mode and settled state", () => {
   assert.equal(getSwarmDeliverLabel("blackboard", true), "投递黑板");
 });
 
+test("swarm deliver memory normalizes values, persists across sessions, and falls back to gateway when 0 workers", () => {
+  resetRememberedSwarmDeliverPrefs();
+  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "gateway", wakeWorkers: 1 });
+
+  assert.equal(normalizeSwarmDeliver("blackboard"), "blackboard");
+  assert.equal(normalizeSwarmDeliver("unknown"), "gateway");
+  assert.equal(normalizeSwarmWakeWorkers(1), 1);
+  assert.equal(normalizeSwarmWakeWorkers(2), 2);
+  assert.equal(normalizeSwarmWakeWorkers(-1), -1);
+  assert.equal(normalizeSwarmWakeWorkers(0), 1);
+  assert.equal(normalizeSwarmWakeWorkers(99), 1);
+  assert.equal(normalizeSwarmWakeWorkers(Number.NaN), 1);
+
+  assert.equal(rememberSwarmDeliver("blackboard"), "blackboard");
+  assert.equal(rememberSwarmWakeWorkers(-1), -1);
+  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "blackboard", wakeWorkers: -1 });
+
+  // When a swarm session has >= 1 workers, remembered blackboard applies; with 0 workers it safely falls back to gateway.
+  assert.equal(resolveEffectiveSwarmDeliver("blackboard", true), "blackboard");
+  assert.equal(resolveEffectiveSwarmDeliver("blackboard", false), "gateway");
+  assert.equal(resolveEffectiveSwarmDeliver("gateway", false), "gateway");
+
+  // Invalid inputs are normalized before storing.
+  assert.equal(rememberSwarmDeliver("bad" as unknown as "gateway"), "gateway");
+  assert.equal(rememberSwarmWakeWorkers(42), 1);
+  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "gateway", wakeWorkers: 1 });
+  resetRememberedSwarmDeliverPrefs();
+});
+
 test("resetIncompatibleModel clears models that cannot run on the next agent", () => {
   assert.equal(resetIncompatibleModel("", "group/deepseek1214"), "");
   assert.equal(resetIncompatibleModel("", "claude-sonnet-4-6"), "");
@@ -334,11 +399,12 @@ test("status helpers classify active, terminal, and idle states", () => {
   }
 });
 
-test("runDisplayAgent and runDisplayModel fall back by depth and honor overrides", () => {
+test("runDisplayAgent and runDisplayModel default to agy/gemini-4-neon-high across depths and honor overrides", () => {
   assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 0 })), "agy");
   assert.equal(runDisplayModel(makeRun({ id: "r", depth: 0 })), "gemini-4-neon-high");
-  assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 1 })), "claude");
-  assert.equal(runDisplayModel(makeRun({ id: "r", depth: 1 })), "group/deepseek1214");
+  assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 1 })), "agy");
+  assert.equal(runDisplayModel(makeRun({ id: "r", depth: 1 })), "gemini-4-neon-high");
+  assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 1, model: "group/deepseek1214" })), "claude");
   assert.equal(runDisplayAgent(makeRun({ id: "r", depth: 0, agent_cli: " codex " })), "codex");
   assert.equal(runDisplayModel(makeRun({ id: "r", depth: 0, model: "  " })), "gemini-4-neon-high");
   assert.equal(runDisplayModel(makeRun({ id: "r", depth: 1, model: "claude-sonnet-4-6" })), "claude-sonnet-4-6");
@@ -659,6 +725,39 @@ test("truncateMarkdownSafely never cuts mid-table or leaves unclosed code fences
 
   const plain = markdown.stripMarkdownToPlain("## 标题\n| 列1 | 列2 |\n|---|---|\n| **值1** | [链接](https://a.co) |");
   assert.equal(plain, "标题 列1 · 列2 值1 · 链接");
+});
+
+test("markdown parser and truncator handle parameterized info strings, 4-backtick fences, and inline triple backticks", () => {
+  const doc = [
+    '```ts title="x.ts" meta=1',
+    "const answer = 42;",
+    "```",
+    "",
+    '````markdown title="nested"',
+    "```js",
+    "console.log(1);",
+    "```",
+    "````",
+    "",
+    "```inline```",
+  ].join("\n");
+
+  const blocks = markdown.parseMarkdownBlocks(doc);
+  assert.deepEqual(
+    blocks.map((b) => b.kind),
+    ["code", "code", "paragraph"],
+  );
+  assert.equal(blocks[0].kind === "code" && blocks[0].lang, "ts");
+  assert.equal(blocks[0].kind === "code" && blocks[0].text, "const answer = 42;");
+  assert.equal(blocks[1].kind === "code" && blocks[1].lang, "markdown");
+  assert.equal(blocks[1].kind === "code" && blocks[1].text, "```js\nconsole.log(1);\n```");
+  assert.equal(blocks[2].kind === "paragraph" && blocks[2].text, "```inline```");
+
+  const longParameterized =
+    '前文\n\n```ts title="big.ts"\n' + "const n = 1;\n".repeat(120) + "```\n\n后文";
+  const cut = markdown.truncateMarkdownSafely(longParameterized, 50);
+  assert.equal(cut.truncated, true);
+  assert.equal((cut.text.match(/^```/gm) ?? []).length % 2, 0);
 });
 
 test("no React component or hook in client/ calls a hook after an early return or inside conditionals/loops", () => {
@@ -1008,4 +1107,317 @@ test("approval contract keeps exec_dir and Paseo card surfaces host dir plus exe
   assert.match(source, /approval\.exec_dir/);
   assert.match(source, /DIR: \$\{approval\.exec_dir\}/);
   assert.match(source, /批准并在宿主执行/);
+});
+
+test("new run form prefs remember config and draft, normalize invalid values, and keep config on submit clear", () => {
+  resetAllRememberedUiPrefs();
+  assert.deepEqual(getRememberedNewRunFormPrefs(), {
+    mode: "swarm",
+    workers: 0,
+    agent: "",
+    model: "",
+    sandbox: "",
+    showAdvanced: false,
+    goalDraft: "",
+  });
+
+  // Normalization whitelist
+  assert.equal(normalizeNewRunMode("team"), "team");
+  assert.equal(normalizeNewRunMode("solo"), "swarm");
+  assert.equal(normalizeNewRunWorkers(4), 4);
+  assert.equal(normalizeNewRunWorkers(5), 0);
+  assert.equal(normalizeNewRunAgent("claude"), "claude");
+  assert.equal(normalizeNewRunAgent("unknown"), "");
+  assert.equal(normalizeNewRunModel("group/deepseek1214"), "group/deepseek1214");
+  assert.equal(normalizeNewRunModel("evil-model"), "");
+  assert.equal(normalizeNewRunSandbox("readonly"), "readonly");
+  assert.equal(normalizeNewRunSandbox("docker"), "");
+
+  // Selecting DeepSeek model auto-aligns agent to claude, and switching back to agy clears incompatible model
+  rememberNewRunFormPrefs({
+    mode: "team",
+    workers: 3,
+    sandbox: "readonly",
+    showAdvanced: true,
+    goalDraft: "核查登录鉴权链路",
+    model: "group/deepseek1214",
+  });
+  assert.deepEqual(getRememberedNewRunFormPrefs(), {
+    mode: "team",
+    workers: 3,
+    agent: "claude",
+    model: "group/deepseek1214",
+    sandbox: "readonly",
+    showAdvanced: true,
+    goalDraft: "核查登录鉴权链路",
+  });
+
+  rememberNewRunFormPrefs({ agent: "" });
+  assert.equal(getRememberedNewRunFormPrefs().agent, "");
+  assert.equal(getRememberedNewRunFormPrefs().model, "");
+
+  // Successful submit clears only goalDraft while keeping user preferences
+  rememberNewRunFormPrefs({ model: "gemini-4-neon-xhigh", goalDraft: "待提交草稿" });
+  clearRememberedNewRunGoalDraft();
+  assert.deepEqual(getRememberedNewRunFormPrefs(), {
+    mode: "team",
+    workers: 3,
+    agent: "",
+    model: "gemini-4-neon-xhigh",
+    sandbox: "readonly",
+    showAdvanced: true,
+    goalDraft: "",
+  });
+  resetAllRememberedUiPrefs();
+});
+
+test("console prefs remember listScope, projectFilter with missing-project fallback, and selectedRunId", () => {
+  resetAllRememberedUiPrefs();
+  assert.deepEqual(getRememberedConsolePrefs(), {
+    listScope: "all",
+    projectFilter: "all",
+    selectedRunId: null,
+  });
+
+  assert.equal(normalizeRunListScope("active"), "active");
+  assert.equal(normalizeRunListScope("archived"), "archived");
+  assert.equal(normalizeRunListScope("bogus"), "all");
+
+  rememberConsoleListScope("archived");
+  rememberConsoleProjectFilter("proj-a");
+  rememberConsoleSelectedRunId("run-42");
+  assert.deepEqual(getRememberedConsolePrefs(), {
+    listScope: "archived",
+    projectFilter: "proj-a",
+    selectedRunId: "run-42",
+  });
+
+  const existingProjects = [makeProject({ id: "proj-b", name: "Beta", path: "/dev/beta" })];
+  assert.equal(normalizeProjectFilter("proj-a", existingProjects), "all");
+  assert.equal(normalizeProjectFilter("proj-b", existingProjects), "proj-b");
+  assert.equal(normalizeProjectFilter("all", existingProjects), "all");
+
+  rememberConsoleSelectedRunId("   ");
+  assert.equal(getRememberedConsolePrefs().selectedRunId, null);
+  resetAllRememberedUiPrefs();
+});
+
+test("run detail remembers section across runs and keeps per-run bounded steer drafts (max 32)", () => {
+  resetAllRememberedUiPrefs();
+  assert.equal(getRememberedDetailSection(), "summary");
+  assert.equal(normalizeDetailSection("board"), "board");
+  assert.equal(normalizeDetailSection("invalid"), "summary");
+
+  rememberDetailSection("turns");
+  assert.equal(getRememberedDetailSection(), "turns");
+
+  // Per-run isolated steer drafts
+  rememberSteerDraft("run-1", "请检查支付回调");
+  rememberSteerDraft("run-2", "补充单测覆盖率");
+  assert.equal(getRememberedSteerDraft("run-1"), "请检查支付回调");
+  assert.equal(getRememberedSteerDraft("run-2"), "补充单测覆盖率");
+
+  // Sending clears only that run's draft
+  clearRememberedSteerDraft("run-1");
+  assert.equal(getRememberedSteerDraft("run-1"), "");
+  assert.equal(getRememberedSteerDraft("run-2"), "补充单测覆盖率");
+
+  // Empty string removes the entry instead of occupying a bucket
+  rememberSteerDraft("run-2", "");
+  assert.equal(getRememberedSteerDraftCount(), 0);
+
+  // Bounded Map evicts oldest entries beyond 32
+  for (let i = 1; i <= 35; i += 1) {
+    rememberSteerDraft(`r-${i}`, `draft-${i}`);
+  }
+  assert.equal(getRememberedSteerDraftCount(), 32);
+  assert.equal(getRememberedSteerDraft("r-1"), "");
+  assert.equal(getRememberedSteerDraft("r-3"), "");
+  assert.equal(getRememberedSteerDraft("r-4"), "draft-4");
+  assert.equal(getRememberedSteerDraft("r-35"), "draft-35");
+
+  // Workspace panel showGlobal is isolated per workspaceId
+  assert.equal(getRememberedWorkspaceShowGlobal("ws-1"), false);
+  rememberWorkspaceShowGlobal("ws-1", true);
+  assert.equal(getRememberedWorkspaceShowGlobal("ws-1"), true);
+  assert.equal(getRememberedWorkspaceShowGlobal("ws-2"), false);
+
+  resetAllRememberedUiPrefs();
+  assert.equal(getRememberedDetailSection(), "summary");
+  assert.equal(getRememberedSteerDraftCount(), 0);
+  assert.equal(getRememberedWorkspaceShowGlobal("ws-1"), false);
+});
+
+test("title boilerplate stripping, display titles, turn titles, and member names remove daemon noise", () => {
+  assert.equal(isGenericSwarmLabel("无组长蜂群（网关自动编队）"), true);
+  assert.equal(isGenericSwarmLabel("无组长蜂群 (3工蜂)"), true);
+  assert.equal(isGenericSwarmLabel("无组长蜂群 (2工蜂 · 自动)"), true);
+  assert.equal(isGenericSwarmLabel("Swarm A"), false);
+
+  // Swarm worker goal boilerplate
+  assert.equal(
+    stripSwarmGoalBoilerplate(
+      "Leaderless Peer Swarm Mission (3 equal peers, NO Lead):\n排查 Paseo 插件状态记忆问题\n\nCheck `ensemble task list` and claim open tasks.",
+    ),
+    "排查 Paseo 插件状态记忆问题",
+  );
+
+  // Team Roster wrapper & host fallback summary banner
+  assert.equal(
+    stripSwarmGoalBoilerplate("### Team Roster\n- lead (you)\n- peer-1\n\n实现暗色模式切换"),
+    "实现暗色模式切换",
+  );
+  assert.equal(
+    stripSwarmGoalBoilerplate(
+      "## 无组长蜂群自动汇总（0 Lead Token）\n> 收口兜底说明：gateway timeout\n\n已完成 3 处状态记忆修复。",
+    ),
+    "已完成 3 处状态记忆修复。",
+  );
+  assert.equal(stripSwarmGoalBoilerplate("### Team Roster\n- lead\n- peer-1"), "");
+  assert.equal(stripSwarmGoalBoilerplate("### Swarm Quiescence — Final"), "");
+
+  // formatRunDisplayTitle skips generic swarm labels and surfaces the real goal
+  assert.equal(
+    formatRunDisplayTitle(
+      makeRun({
+        id: "run_sw_1",
+        mode: "swarm",
+        label: "无组长蜂群（网关自动编队）",
+        goal: "排查并修复 Paseo 偏好重置问题",
+      }),
+    ),
+    "排查并修复 Paseo 偏好重置问题",
+  );
+  assert.equal(
+    formatRunDisplayTitle(
+      makeRun({
+        id: "run_sw_2",
+        mode: "swarm",
+        label: "无组长蜂群 (3工蜂 · 自动)",
+        goal: "### Team Roster\n- peer-1\n\n优化拓扑抽屉信息密度",
+      }),
+    ),
+    "优化拓扑抽屉信息密度",
+  );
+  assert.equal(
+    formatRunDisplayTitle(
+      makeRun({
+        id: "run_custom",
+        mode: "swarm",
+        label: "Swarm A",
+        goal: "find bugs",
+      }),
+    ),
+    "Swarm A",
+  );
+  assert.equal(
+    formatRunDisplayTitle(
+      makeRun({
+        id: "run_worker",
+        depth: 1,
+        label: "peer-2",
+        goal: "Leaderless Peer Swarm Mission (3 equal peers, NO Lead):\n审查认证中间件\n\nCheck `ensemble task list`",
+      }),
+    ),
+    "peer-2 · 审查认证中间件",
+  );
+
+  // formatTurnTitle and extractCleanTurnPrompt surface user question from wrapped prompts
+  assert.equal(
+    formatTurnTitle({
+      seq: 3,
+      created_by: "human",
+      created_at: "",
+      prompt: [
+        "### Swarm Gateway — Human Follow-up (Read-Only)",
+        "### Incoming Human Message",
+        "- [#12 message | direct -> you] human:",
+        "  请汇报目前阻塞点",
+        "Answer concisely for the human.",
+      ].join("\n"),
+    }),
+    "请汇报目前阻塞点",
+  );
+  assert.equal(
+    extractCleanTurnPrompt({
+      seq: 1,
+      created_by: "human",
+      created_at: "",
+      prompt:
+        "Leaderless Peer Swarm Mission (2 equal peers, NO Lead):\n核查黑板发帖人映射\n\nCheck `ensemble task list`",
+    }),
+    "核查黑板发帖人映射",
+  );
+
+  // formatMemberDisplayName maps run IDs and special actors cleanly
+  const familyRuns = [
+    makeRun({ id: "run_root", depth: 0, mode: "swarm", label: "无组长蜂群（网关自动编队）" }),
+    makeRun({ id: "run_team_root", depth: 0, mode: "team", label: "" }),
+    makeRun({ id: "run_w1", depth: 1, parent_run_id: "run_root", label: "peer-1" }),
+  ];
+  assert.equal(formatMemberDisplayName("human", familyRuns), "人工");
+  assert.equal(formatMemberDisplayName("", familyRuns), "系统");
+  assert.equal(formatMemberDisplayName("system", familyRuns), "系统");
+  assert.equal(formatMemberDisplayName("run_root", familyRuns), "主控入口");
+  assert.equal(formatMemberDisplayName("run_team_root", familyRuns), "主控");
+  assert.equal(formatMemberDisplayName("run_w1", familyRuns), "peer-1");
+  assert.equal(formatMemberDisplayName("run_unknown", familyRuns), "run_unknown");
+});
+
+test("EnsembleComposerPill strictly reflects matched project counts without leaking global active counts", () => {
+  const projA = makeProject({ id: "p-a", name: "alpha", path: "/dev/alpha" });
+  const projB = makeProject({ id: "p-b", name: "beta", path: "/dev/beta" });
+  const overview = makeOverview({
+    projects: [projA, projB],
+    runs: [
+      makeRun({ id: "r-b1", project_id: "p-b", status: "running" }),
+      makeRun({ id: "r-b2", project_id: "p-b", status: "running" }),
+      makeRun({ id: "r-b3", project_id: "p-b", status: "pending" }),
+    ],
+    approvals: [
+      makeApproval({ id: "a-b1", project_id: "p-b", title: "push", status: "pending" }),
+    ],
+  });
+
+  // Matched project with 0 active runs must NOT fall back to project B's global 3 active / 1 pending
+  assert.deepEqual(resolveComposerPillDisplay(overview, true, "/dev/alpha"), {
+    label: "Ensemble",
+    icon: "Hexagon",
+    projectId: "p-a",
+  });
+
+  // Matched project with pending approval surfaces approval count first
+  assert.deepEqual(resolveComposerPillDisplay(overview, true, "/dev/beta/sub"), {
+    label: "Ensemble · 1 待审",
+    icon: "ShieldAlert",
+    projectId: "p-b",
+  });
+
+  // Matched project with active runs and 0 pending approvals surfaces its own active count
+  const noApprovalOverview = makeOverview({
+    projects: [projA, projB],
+    runs: overview.runs,
+    approvals: [],
+  });
+  assert.deepEqual(resolveComposerPillDisplay(noApprovalOverview, true, "/dev/beta"), {
+    label: "Ensemble · 3 运行中",
+    icon: "Hexagon",
+    projectId: "p-b",
+  });
+
+  // Unmatched directory stays clean instead of repeating global active runs
+  assert.deepEqual(resolveComposerPillDisplay(noApprovalOverview, true, "/dev/unregistered"), {
+    label: "Ensemble",
+    icon: "Hexagon",
+    projectId: null,
+  });
+
+  // Static checks: dead branch removed in sidebar, mode hints aligned with agy/Neon High, approval maps project name
+  const sidebarSrc = readFileSync(join(CLIENT_DIR, "sidebar.tsx"), "utf8");
+  assert.equal(sidebarSrc.includes("activeProjects"), false);
+  const newRunSrc = readFileSync(join(CLIENT_DIR, "new-run-form.tsx"), "utf8");
+  assert.equal(newRunSrc.includes("工蜂 claude"), false);
+  assert.equal(newRunSrc.includes("队友 claude"), false);
+  const consoleSrc = readFileSync(join(CLIENT_DIR, "console-screen.tsx"), "utf8");
+  assert.match(consoleSrc, /projectNameById\.get\(approval\.project_id\)/);
 });

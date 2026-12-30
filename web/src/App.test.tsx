@@ -10,8 +10,12 @@ import {
   summarizeSystemWakePrompt,
 } from "./components/CenterWorkspace";
 import { TopologyInspectorDrawer } from "./components/topology/TopologyInspectorDrawer";
+import { resetWorkspaceScrollMemory } from "./components/useWorkspaceScroll";
 import { MarkdownView } from "./components/ui/MarkdownView";
-import { useEnsembleStore } from "./store/use-ensemble-store";
+import {
+  DEFAULT_TOPOLOGY_PREFS,
+  useEnsembleStore,
+} from "./store/use-ensemble-store";
 import { useToastStore } from "./store/use-toast-store";
 
 function makeOverviewFixture(overrides: Record<string, unknown> = {}) {
@@ -181,6 +185,7 @@ describe("Agent Ensemble Nova UI", () => {
 
   beforeEach(() => {
     window.scrollTo = vi.fn();
+    resetWorkspaceScrollMemory();
     useToastStore.setState({ toasts: [] });
     if (typeof window.PointerEvent === "undefined") {
       class PolyfillPointerEvent extends MouseEvent {
@@ -231,6 +236,10 @@ describe("Agent Ensemble Nova UI", () => {
       selectedProjId: null,
       composerMode: "goal",
       topologyHideCompleted: true,
+      topologyPrefs: { ...DEFAULT_TOPOLOGY_PREFS },
+      boardScope: "session",
+      archivedOpen: false,
+      composerDrafts: {},
       pinnedProjectIds: [],
       projectOrder: [],
       collapsedProjects: {},
@@ -240,6 +249,8 @@ describe("Agent Ensemble Nova UI", () => {
       boardFilter: "",
       runMode: "team",
       swarmWorkers: 0,
+      swarmDeliver: "gateway",
+      swarmWakeWorkers: 1,
       agentCli: "",
       model: "",
       composerModelVersion: 2,
@@ -343,7 +354,7 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "看板" }));
     expect(useEnsembleStore.getState().viewMode).toBe("board");
     expect(await screen.findByText("排队中 (可拖拽调序)")).toBeInTheDocument();
-    expect(screen.getByText("queued-audit")).toBeInTheDocument();
+    expect(screen.getAllByText("queued-audit").length).toBeGreaterThanOrEqual(1);
   });
 
   it("expands syntax-colored worktree diff and confirms local land without push", async () => {
@@ -510,7 +521,7 @@ describe("Agent Ensemble Nova UI", () => {
 
     // Root conversation tree indents positively under the workspace badge with a vertical rail
     const tree = projectRow.nextElementSibling as HTMLElement;
-    expect(tree).toHaveClass("ml-[34px]", "border-l", "pl-2.5");
+    expect(tree).toHaveClass("ml-[19px]", "border-l", "pl-1.5");
     const activeRootRow = within(tree)
       .getByText(/sqlite-pool-debate/)
       .closest('div[class*="group/run"]') as HTMLElement;
@@ -1008,10 +1019,12 @@ describe("Agent Ensemble Nova UI", () => {
       "Single writer with _txlock=immediate eliminates",
     );
 
-    // 3. STATE.md tab -> Recurring Schedules manual trigger (`立即运行`) & toggle (`暂停`)
+    // 3. STATE.md tab no longer duplicates legacy schedules; schedules live in 巡航 tab (`立即试跑` & `暂停`)
     fireEvent.click(screen.getByRole("button", { name: "STATE.md" }));
+    expect(screen.queryByText("定时巡检心跳")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /巡航/ }));
     expect(await screen.findByText("nightly-health-scan")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "立即运行" }));
+    fireEvent.click(screen.getByRole("button", { name: "立即试跑" }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         "/api/schedules/sch_p3/run",
@@ -2098,7 +2111,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(screen.getByText("first.png")).toBeInTheDocument();
   });
 
-  it("defaults active swarm sessions to read-only gateway queries, routes explicit blackboard deliveries, and resets deliver mode when switching sessions", async () => {
+  it("defaults active swarm sessions to read-only gateway queries, routes explicit blackboard deliveries, and remembers last deliver mode across session switches", async () => {
     const now = new Date().toISOString();
     const base = makeOverviewFixture();
     const ov = {
@@ -2157,7 +2170,7 @@ describe("Agent Ensemble Nova UI", () => {
         )
         .map(([, init]) => JSON.parse(String((init as RequestInit).body)));
 
-    fireEvent.click(findSidebarRunButton("无组长蜂群 (3工蜂)"));
+    fireEvent.click(findSidebarRunButton("- Audit router"));
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_1");
     expect(
       within(screen.getByRole("banner")).getByText("无组长蜂群"),
@@ -2208,31 +2221,46 @@ describe("Agent Ensemble Nova UI", () => {
       await screen.findByText("已投递到蜂群共享黑板"),
     ).toBeInTheDocument();
 
-    // Switching to another session resets the target back to read-only gateway.
+    // Switching to another session and returning preserves the remembered blackboard choice.
     fireEvent.click(findSidebarRunButton("sqlite-pool-debate"));
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_root1");
     expect(
       screen.queryByTestId("composer-swarm-deliver-gateway"),
     ).not.toBeInTheDocument();
 
-    fireEvent.click(findSidebarRunButton("无组长蜂群 (3工蜂)"));
+    fireEvent.click(findSidebarRunButton("- Audit router"));
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_1");
+    expect(screen.getByTestId("composer-swarm-deliver-gateway")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.getByTestId("composer-swarm-deliver-blackboard")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(
+      "向共享黑板投递新任务（运行中工蜂自由认领）",
+    );
+    textarea = screen.getByPlaceholderText(/向共享黑板投递新任务/);
+    fireEvent.change(textarea, { target: { value: "追加一条黑板核验任务" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    await waitFor(() => expect(steerCalls()).toHaveLength(3));
+    expect(steerCalls()[2]).toEqual({
+      message: "追加一条黑板核验任务",
+      deliver: "blackboard",
+    });
+
+    // Explicitly switching back to gateway is also remembered and sends deliver: "gateway".
+    fireEvent.click(screen.getByTestId("composer-swarm-deliver-gateway"));
     expect(screen.getByTestId("composer-swarm-deliver-gateway")).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    expect(screen.getByTestId("composer-swarm-deliver-blackboard")).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(
-      "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
-    );
     textarea = screen.getByPlaceholderText(/向蜂群入口代理询问进展或追问/);
     fireEvent.change(textarea, { target: { value: "收口前请汇总证据" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
-    await waitFor(() => expect(steerCalls()).toHaveLength(3));
-    expect(steerCalls()[2]).toEqual({
+    await waitFor(() => expect(steerCalls()).toHaveLength(4));
+    expect(steerCalls()[3]).toEqual({
       message: "收口前请汇总证据",
       deliver: "gateway",
     });
@@ -3166,7 +3194,8 @@ describe("Agent Ensemble Nova UI", () => {
     expect(gatewayBtn).toHaveTextContent("问入口/补查");
     expect(blackboardBtn).toHaveTextContent("投递黑板");
 
-    // Running swarm keeps the original read-only gateway labels on both sides and hides wake selector.
+    // Running swarm remembers blackboard across session switches while hiding the wake selector,
+    // and keeps the original read-only gateway labels on the gateway button/banner.
     fireEvent.click(findSidebarRunButton("运行中蜂群"));
     await waitFor(() =>
       expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_live"),
@@ -3174,14 +3203,17 @@ describe("Agent Ensemble Nova UI", () => {
     expect(screen.queryByTestId("composer-swarm-wake-1")).not.toBeInTheDocument();
     gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
+    expect(blackboardBtn).toHaveAttribute("aria-pressed", "true");
+    expect(gatewayBtn).toHaveTextContent("只读问入口");
+    expect(gatewayBtn).not.toHaveTextContent("问入口/补查");
+    expect(blackboardBtn).toHaveTextContent("投递黑板");
+
+    fireEvent.click(gatewayBtn);
     const liveBanner = screen.getByTestId("composer-lead-banner");
     expect(liveBanner).toHaveTextContent("只读问入口");
     expect(liveBanner).toHaveTextContent(
       "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
     );
-    expect(gatewayBtn).toHaveTextContent("只读问入口");
-    expect(gatewayBtn).not.toHaveTextContent("问入口/补查");
-    expect(blackboardBtn).toHaveTextContent("投递黑板");
   });
 
   it("renders SWARM GATEWAY, readonly sandbox and T1 评估派发 in swarm topology and inspector while team stays TEAM LEAD", async () => {
@@ -3471,7 +3503,7 @@ describe("Agent Ensemble Nova UI", () => {
     );
     const sidebar = document.querySelector("aside")!;
     const btn = [...sidebar.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("无组长蜂群 (2工蜂 · 自动)"),
+      b.textContent?.includes("Rust 动态调研"),
     )!;
     fireEvent.click(btn);
     await waitFor(() =>
@@ -3949,6 +3981,193 @@ describe("Agent Ensemble Nova UI", () => {
     expect(screen.getByTestId("topology-turn-prompt")).toHaveTextContent("TAIL_SENTINEL_12345");
   });
 
+  it("shows structured run metadata, live stream logs, and swimlane agent·model labels when inspecting peer and turn nodes", async () => {
+    const nowIso = new Date().toISOString();
+    const tenSecAgo = new Date(Date.now() - 10_000).toISOString();
+    const base = makeOverviewFixture();
+    const swarmRoot = {
+      id: "run_swarm_meta_root",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "蜂群详情验证",
+      goal: "Verify topology run meta and live log",
+      status: "running" as const,
+      priority: 80,
+      agent_cli: "agy",
+      model: "gemini-4-neon-high",
+      sandbox_mode: "readonly" as const,
+      cost_usd: 0.12,
+      input_tokens: 4000,
+      output_tokens: 800,
+      duration_ms: 12000,
+      created_by: "human",
+      created_at: tenSecAgo,
+      updated_at: nowIso,
+      turns: [
+        {
+          seq: 1,
+          prompt: "Dispatch swarm workers",
+          created_by: "human",
+          output: "Dispatched worker 1",
+          duration_ms: 12000,
+          cost_usd: 0.12,
+          created_at: tenSecAgo,
+          finished_at: nowIso,
+        },
+      ],
+    };
+    const swarmPeer = {
+      id: "run_swarm_meta_peer",
+      project_id: "proj_1",
+      parent_run_id: "run_swarm_meta_root",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "swarm-w1",
+      goal: "Inspect and patch topology drawer",
+      status: "running" as const,
+      priority: 70,
+      agent_cli: "agy",
+      model: "gemini-4-neon-high",
+      sandbox_mode: "worktree" as const,
+      branch_name: "ensemble/swarm-meta-w1",
+      worktree_path: "/tmp/wt/swarm-meta-w1",
+      cost_usd: 0.42,
+      input_tokens: 12000,
+      output_tokens: 3400,
+      duration_ms: 45000,
+      created_by: "swarm-gateway",
+      created_at: tenSecAgo,
+      updated_at: nowIso,
+      turns: [
+        {
+          seq: 1,
+          prompt: "Inspect and patch topology drawer",
+          created_by: "swarm-gateway",
+          created_at: tenSecAgo,
+        },
+      ],
+    };
+    const fixture = {
+      ...base,
+      runs: [swarmRoot, swarmPeer, ...base.runs],
+      live_headlines: {
+        run_swarm_meta_peer: "ReadFile — TopologyInspectorDrawer.tsx",
+      },
+    };
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/overview")) {
+        return { ok: true, json: async () => fixture } as Response;
+      }
+      if (url.includes("/api/runs/run_swarm_meta_peer/live")) {
+        return {
+          ok: true,
+          json: async () => ({
+            id: "run_swarm_meta_peer",
+            status: "running",
+            log: "=== Turn 1 ===\n[tool: ReadFile — TopologyInspectorDrawer.tsx]\nstreaming delta line 42",
+            updated_at: nowIso,
+          }),
+        } as Response;
+      }
+      if (url.includes("/api/runs/run_swarm_meta_root/live")) {
+        return {
+          ok: true,
+          json: async () => ({
+            id: "run_swarm_meta_root",
+            status: "running",
+            log: "[tool: Monitor — waiting workers]",
+            updated_at: nowIso,
+          }),
+        } as Response;
+      }
+      return { ok: true, json: async () => ({}) } as Response;
+    });
+
+    try {
+      render(<App />);
+      await waitFor(() =>
+        expect(useEnsembleStore.getState().overview.runs).toHaveLength(fixture.runs.length),
+      );
+
+      const sidebar = document.querySelector("aside")!;
+      const rootBtn = [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("蜂群详情验证"),
+      )!;
+      fireEvent.click(rootBtn);
+      await waitFor(() =>
+        expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_meta_root"),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+      const canvas = await screen.findByTestId("topology-canvas");
+
+      // 1. Spatial DAG peer node shows agent · model and opens full metadata + live log drawer
+      const peerCard = canvas.querySelector(
+        '[data-topo-node="run_swarm_meta_peer"]',
+      ) as HTMLElement;
+      expect(peerCard).toBeTruthy();
+      expect(peerCard).toHaveTextContent("agy · gemini-4-neon-high");
+
+      fireEvent.click(peerCard);
+      const drawer = await screen.findByTestId("topology-inspector-drawer");
+      const meta = within(drawer).getByTestId("topology-run-meta");
+      expect(meta).toHaveTextContent("agy");
+      expect(meta).toHaveTextContent("gemini-4-neon-high");
+      expect(within(meta).getByTestId("topology-inspector-sandbox")).toHaveTextContent(
+        "sandbox: worktree",
+      );
+      expect(meta).toHaveTextContent("无组长蜂群 · 工蜂 d1");
+      expect(meta).toHaveTextContent("ensemble/swarm-meta-w1");
+      expect(meta).toHaveTextContent("/tmp/wt/swarm-meta-w1");
+      expect(meta).toHaveTextContent("15.4k tok");
+      expect(meta).toHaveTextContent("$0.42");
+      expect(meta).toHaveTextContent("45s");
+
+      const peerLiveLog = await within(drawer).findByTestId("topology-live-log");
+      await waitFor(() =>
+        expect(peerLiveLog).toHaveTextContent("streaming delta line 42"),
+      );
+      expect(drawer).toHaveTextContent("ReadFile — TopologyInspectorDrawer.tsx");
+
+      // Collapse and re-expand live log section
+      fireEvent.click(within(drawer).getByTestId("topology-live-log-toggle"));
+      expect(within(drawer).queryByTestId("topology-live-log")).not.toBeInTheDocument();
+      fireEvent.click(within(drawer).getByTestId("topology-live-log-toggle"));
+      expect(within(drawer).getByTestId("topology-live-log")).toBeInTheDocument();
+
+      // 2. Swimlane head shows agent · model and clicking running turn block renders full metadata + live log
+      fireEvent.click(screen.getByRole("button", { name: /时序泳道/ }));
+      expect(
+        within(canvas).getByTestId("swimlane-agent-model-run_swarm_meta_peer"),
+      ).toHaveTextContent("agy · gemini-4-neon-high");
+
+      const turnNode = canvas.querySelector(
+        '[data-topo-node="turn:run_swarm_meta_peer:1"]',
+      ) as HTMLElement;
+      expect(turnNode).toBeTruthy();
+      fireEvent.click(turnNode);
+
+      const turnDrawer = await screen.findByTestId("topology-inspector-drawer");
+      const turnMeta = within(turnDrawer).getByTestId("topology-run-meta");
+      expect(turnMeta).toHaveTextContent("agy");
+      expect(turnMeta).toHaveTextContent("gemini-4-neon-high");
+      expect(turnMeta).toHaveTextContent("第 1/1 轮");
+      expect(within(turnMeta).getByTestId("topology-turn-meta")).toHaveTextContent(
+        "Turn #1",
+      );
+      expect(within(turnDrawer).getByTestId("topology-turn-running")).toBeInTheDocument();
+      const turnLiveLog = await within(turnDrawer).findByTestId("topology-live-log");
+      await waitFor(() =>
+        expect(turnLiveLog).toHaveTextContent("streaming delta line 42"),
+      );
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it("wraps long hashes inside GFM table cells without overflowing the card", () => {
     const hash = "a".repeat(64);
     const { container } = render(
@@ -3964,5 +4183,293 @@ describe("Agent Ensemble Nova UI", () => {
     expect(cellCode).not.toBeNull();
     expect(cellCode).toHaveClass("break-all");
     expect(cellCode).toHaveTextContent(hash);
+  });
+
+  it("isolates composer drafts per session, survives Cmd+I and workspace/topology toggles, and clears only submitted draft", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    // Draft for session A (run_root1)
+    let area = screen.getByPlaceholderText(/继续追问或追加任务/) as HTMLTextAreaElement;
+    fireEvent.change(area, { target: { value: "Draft for session A" } });
+    expect(area.value).toBe("Draft for session A");
+
+    // Switch to session B (run_pend1): no bleed from session A
+    const sidebar = document.querySelector("aside")!;
+    const sessionBBtn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("queued-audit"),
+    )!;
+    fireEvent.click(sessionBBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_pend1");
+    area = screen.getByPlaceholderText(/继续追问或追加任务/) as HTMLTextAreaElement;
+    expect(area.value).toBe("");
+    fireEvent.change(area, { target: { value: "Draft for session B" } });
+
+    // Switch back to session A: restores A's draft
+    const sessionABtn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("sqlite-pool-debate"),
+    )!;
+    fireEvent.click(sessionABtn);
+    area = screen.getByPlaceholderText(/继续追问或追加任务/) as HTMLTextAreaElement;
+    expect(area.value).toBe("Draft for session A");
+
+    // Toggle inspector (Cmd+I remounts PanelGroup) -> draft survives
+    fireEvent.keyDown(window, { key: "i", metaKey: true });
+    area = screen.getByPlaceholderText(/继续追问或追加任务/) as HTMLTextAreaElement;
+    expect(area.value).toBe("Draft for session A");
+    fireEvent.keyDown(window, { key: "i", metaKey: true });
+
+    // Toggle Workspace -> Topology -> Workspace -> draft survives
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    await screen.findByTestId("topology-canvas");
+    fireEvent.click(screen.getByRole("button", { name: "工作台" }));
+    area = (await screen.findByPlaceholderText(
+      /继续追问或追加任务/,
+    )) as HTMLTextAreaElement;
+    expect(area.value).toBe("Draft for session A");
+
+    // Submit session A -> clears A's draft while preserving B's draft
+    fireEvent.keyDown(area, { key: "Enter" });
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/runs/run_root1/steer",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+    expect(area.value).toBe("");
+    expect(useEnsembleStore.getState().composerDrafts["lead:run_pend1"]).toBe(
+      "Draft for session B",
+    );
+  });
+
+  it("strips generic swarm labels and Leaderless Peer Swarm Mission boilerplate across sidebar, topology, kanban, and composer banner", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const swarmRoot = {
+      id: "run_clean_root",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm" as const,
+      label: "无组长蜂群 (3工蜂)",
+      goal: "修复数据库连接泄漏",
+      status: "running" as const,
+      priority: 80,
+      cost_usd: 0.1,
+      input_tokens: 1000,
+      output_tokens: 200,
+      duration_ms: 5000,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+    };
+    const swarmPeer = {
+      id: "run_clean_peer1",
+      project_id: "proj_1",
+      parent_run_id: "run_clean_root",
+      depth: 1,
+      mode: "swarm" as const,
+      label: "peer-1",
+      goal: "Leaderless Peer Swarm Mission (3 equal peers, NO Lead):\n核查 SQLite 连接池释放路径\n\nCheck `ensemble task list`, atomically claim an open task (or create & claim a lock task so peers don't collide), verify thoroughly, and mark done.",
+      status: "running" as const,
+      priority: 70,
+      cost_usd: 0.05,
+      input_tokens: 800,
+      output_tokens: 150,
+      duration_ms: 3000,
+      created_by: "swarm-gateway",
+      created_at: now,
+      updated_at: now,
+    };
+    const unlabeledRun = {
+      id: "run_unlabeled_99",
+      project_id: "proj_2",
+      depth: 0,
+      mode: "team" as const,
+      label: "",
+      goal: "巡检构建脚本",
+      status: "pending" as const,
+      priority: 40,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+    };
+    const ov = {
+      ...base,
+      runs: [swarmRoot, swarmPeer, unlabeledRun],
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") return { ok: true, json: async () => ov };
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(<App />);
+    await screen.findByTestId("swarm-badge");
+
+    // 1. Sidebar shows cleaned real goal instead of placeholder & boilerplate
+    const sidebar = document.querySelector("aside")!;
+    expect(sidebar).toHaveTextContent("修复数据库连接泄漏");
+    expect(sidebar).not.toHaveTextContent("无组长蜂群 (3工蜂)");
+    expect(sidebar).toHaveTextContent("peer-1 · 核查 SQLite 连接池释放路径");
+    expect(sidebar).not.toHaveTextContent("Leaderless Peer Swarm Mission");
+
+    // 2. Composer banner shows cleaned target title
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(
+      "修复数据库连接泄漏",
+    );
+    expect(screen.getByTestId("composer-lead-banner")).not.toHaveTextContent(
+      "无组长蜂群 (3工蜂)",
+    );
+
+    // 3. Topology node cards strip boilerplate and placeholder labels
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+    const rootCard = canvas.querySelector(
+      '[data-topo-node="run_clean_root"]',
+    ) as HTMLElement;
+    const peerCard = canvas.querySelector(
+      '[data-topo-node="run_clean_peer1"]',
+    ) as HTMLElement;
+    expect(rootCard).toHaveTextContent("修复数据库连接泄漏");
+    expect(rootCard).not.toHaveTextContent("无组长蜂群 (3工蜂)");
+    expect(peerCard).toHaveTextContent("peer-1 · 核查 SQLite 连接池释放路径");
+    expect(peerCard).not.toHaveTextContent("Leaderless Peer Swarm Mission");
+
+    // 4. Kanban card never renders bare run_xxx for unlabeled run and avoids duplicate title/body
+    fireEvent.click(screen.getByRole("button", { name: "看板" }));
+    await screen.findByText("排队中 (可拖拽调序)");
+    const kanbanRoot = screen.getByText("排队中 (可拖拽调序)").closest("section")!;
+    expect(kanbanRoot).toHaveTextContent("巡检构建脚本");
+    expect(kanbanRoot).not.toHaveTextContent("run_unlabeled_99");
+  });
+
+  it("persists boardScope and topologyPrefs across unmount/remount and auto-expands archived drawer when an archived run is selected", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const archivedRoot = {
+      id: "run_arch_auto",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "team" as const,
+      label: "archived-auto-open",
+      goal: "Historical archive entry",
+      status: "done" as const,
+      priority: 50,
+      cost_usd: 0.2,
+      input_tokens: 1000,
+      output_tokens: 200,
+      duration_ms: 4000,
+      created_by: "human",
+      created_at: now,
+      updated_at: now,
+      archived_at: now,
+    };
+    const ov = {
+      ...base,
+      archived_runs: [archivedRoot],
+      stats: { ...base.stats, archived_runs: 1 },
+    };
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/overview") return { ok: true, json: async () => ov };
+      if (url.includes("/api/runs/run_arch_auto")) {
+        return {
+          ok: true,
+          json: async () => ({
+            run: archivedRoot,
+            family_runs: [archivedRoot],
+            tasks: [],
+            posts: [],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    // Pre-select the archived run with archivedOpen=false -> LeftSidebar auto-expands it
+    useEnsembleStore.setState({
+      selectedRunId: "run_arch_auto",
+      archivedOpen: false,
+      rightTab: "board",
+    });
+
+    render(<App />);
+    expect(
+      await screen.findByTestId("archived-run-run_arch_auto"),
+    ).toBeInTheDocument();
+    expect(useEnsembleStore.getState().archivedOpen).toBe(true);
+
+    // Switch boardScope to "全部", toggle inspector off/on -> choice stays persisted
+    const switcher = screen.getByTestId("board-scope-switcher");
+    fireEvent.click(within(switcher).getByRole("button", { name: "全部" }));
+    expect(useEnsembleStore.getState().boardScope).toBe("all");
+    fireEvent.keyDown(window, { key: "i", metaKey: true });
+    fireEvent.keyDown(window, { key: "i", metaKey: true });
+    expect(useEnsembleStore.getState().boardScope).toBe("all");
+
+    // Switch topology to swimlane -> jump to workspace and back -> stays in swimlane
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+    fireEvent.click(screen.getByRole("button", { name: /时序泳道/ }));
+    expect(canvas.getAttribute("data-visual-mode")).toBe("swimlane");
+    fireEvent.click(screen.getByRole("button", { name: "工作台" }));
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    expect(
+      (await screen.findByTestId("topology-canvas")).getAttribute(
+        "data-visual-mode",
+      ),
+    ).toBe("swimlane");
+  });
+
+  it("anchors jump-to-bottom button inside workspace-scroll-viewport above ComposerBar and scrolls smoothly to bottom on click", async () => {
+    render(<App />);
+    await screen.findByText("Team 自治决策结论");
+
+    const viewport = screen.getByTestId("workspace-scroll-viewport");
+    const composer = screen.getByTestId("composer-card");
+    const scroller = viewport.firstElementChild as HTMLElement;
+    expect(scroller).toBeTruthy();
+
+    Object.defineProperty(scroller, "scrollHeight", {
+      value: 1600,
+      configurable: true,
+    });
+    Object.defineProperty(scroller, "clientHeight", {
+      value: 500,
+      configurable: true,
+    });
+    Object.defineProperty(scroller, "scrollTop", {
+      value: 100,
+      writable: true,
+      configurable: true,
+    });
+    const scrollToSpy = vi.fn();
+    scroller.scrollTo = scrollToSpy;
+
+    expect(screen.queryByTestId("jump-to-bottom-btn")).not.toBeInTheDocument();
+
+    fireEvent.scroll(scroller);
+    const jumpBtn = await screen.findByTestId("jump-to-bottom-btn");
+    const wrapper = jumpBtn.parentElement as HTMLElement;
+
+    expect(viewport.contains(jumpBtn)).toBe(true);
+    expect(composer.contains(jumpBtn)).toBe(false);
+    expect(
+      viewport.compareDocumentPosition(composer) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(wrapper).toHaveClass("bottom-3", "justify-center");
+    expect(wrapper.className).not.toContain("bottom-[118px]");
+    expect(jumpBtn.className).not.toContain("bottom-[118px]");
+
+    fireEvent.click(jumpBtn);
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 1600, behavior: "smooth" });
+    await waitFor(() =>
+      expect(screen.queryByTestId("jump-to-bottom-btn")).not.toBeInTheDocument(),
+    );
   });
 });

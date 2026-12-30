@@ -66,7 +66,7 @@ export const COMPOSER_WORKER_OPTIONS = [
 ];
 
 export const COMPOSER_AGENT_OPTIONS = [
-  { value: "", label: "agy (默认)", sub: "主控/入口用 agy · 子工蜂自动用 claude" },
+  { value: "", label: "agy (默认)", sub: "主控/入口与全部工蜂统一默认 agy" },
   { value: "agy", label: "agy", sub: "Antigravity CLI · 持久会话" },
   { value: "claude", label: "claude", sub: "Peer 持久会话 · 默认经 magpie" },
   { value: "codex", label: "codex", sub: "Peer 持久会话 · OpenAI Codex" },
@@ -77,8 +77,8 @@ export const COMPOSER_AGENT_OPTIONS = [
 ];
 
 export const COMPOSER_MODEL_OPTIONS = [
-  { value: "", label: "Neon High (默认)", sub: "主控/入口用 Gemini Neon High · 子工蜂自动 DeepSeek 1214" },
-  { value: "gemini-4-neon-high", label: "Gemini Neon High", sub: "agy · 高阶推理主控/入口" },
+  { value: "", label: "Neon High (默认)", sub: "主控/入口与全部工蜂统一默认 Gemini Neon High" },
+  { value: "gemini-4-neon-high", label: "Gemini Neon High", sub: "agy · 高阶推理统一默认" },
   { value: "gemini-4-neon-xhigh", label: "Gemini Neon XHigh", sub: "agy · 极限深度推理" },
   { value: "gemini-4-neon-medium", label: "Gemini Neon Medium", sub: "agy · 均衡推理" },
   { value: "group/deepseek1214", label: "DeepSeek 1214", sub: "claude · 高吞吐主力" },

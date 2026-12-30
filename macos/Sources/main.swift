@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 macOS AppKit、WebKit（WKWebView）、Foundation 及包内嵌的 Contents/MacOS/ensemble 二进制
-// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏（含外链系统浏览器跳转、守护进程恢复自动重载、Slim 探活与视图缩放持久化）
+// [OUTPUT]: 编译为 AgentEnsemble 原生桌面宿主进程，自动拉起本地守护进程并托管 http://127.0.0.1:7337 窗口与原生菜单栏（含外链系统浏览器跳转、守护进程断线与热重启无缓存重载、WebContent 崩溃自愈熔断、导航失败兜底、Slim 探活与视图缩放持久化）
 // [POS]: macos/Sources 的原生桌面壳入口，连接 macOS 窗口生命周期、暗色标题栏、缩放快捷键与本地 Web 控制平面
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import AppKit
@@ -9,6 +9,10 @@ import WebKit
 private let daemonAddr = "127.0.0.1:7337"
 private let daemonOrigin = "http://\(daemonAddr)"
 private let daemonProbeURL = "\(daemonOrigin)/api/overview?slim=1"
+private let bootIDHeader = "X-Ensemble-Boot-ID"
+private let resetRunQuery = "ae_reset_run=1"
+private let crashWindowSec: TimeInterval = 30.0
+private let crashCircuitThreshold = 2
 private let zoomDefaultsKey = "ensemble.pageZoom"
 
 struct OverviewProbe: Decodable {
@@ -17,6 +21,11 @@ struct OverviewProbe: Decodable {
         let pending_approvals: Int?
     }
     let stats: Stats?
+}
+
+struct OverviewProbeResult {
+    let overview: OverviewProbe
+    let bootID: String?
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate {
@@ -28,6 +37,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var childDaemon: Process?
     private var loadedDashboard = false
     private var daemonWasOffline = false
+    private var lastBootID: String?
+    private var webContentTerminated = false
+    private var recentCrashTimestamps: [Date] = []
+    private var crashCircuitTripped = false
+    private var recoveryReloadWorkItem: DispatchWorkItem?
     private var zoomLevel: CGFloat = 1.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -48,6 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     func applicationWillTerminate(_ notification: Notification) {
         pollTimer?.invalidate()
+        recoveryReloadWorkItem?.cancel()
+        recoveryReloadWorkItem = nil
         if let proc = childDaemon, proc.isRunning {
             proc.terminate()
         }
@@ -68,6 +84,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let macBridgeJS = """
         window.__ENSEMBLE_MACOS__ = true;
         document.documentElement.dataset.macos = "true";
+        (function() {
+          try {
+            var params = new URLSearchParams(window.location.search || "");
+            if (params.get("ae_reset_run") === "1") {
+              ["agent-ensemble-ui-v1", "agent-ensemble-ui"].forEach(function(key) {
+                try {
+                  var raw = window.localStorage.getItem(key);
+                  if (!raw) return;
+                  var parsed = JSON.parse(raw);
+                  if (parsed && parsed.state && typeof parsed.state === "object") {
+                    parsed.state.selectedRunId = null;
+                    window.localStorage.setItem(key, JSON.stringify(parsed));
+                  }
+                } catch (_) {}
+              });
+              if (window.history && typeof window.history.replaceState === "function") {
+                window.history.replaceState(null, "", "/");
+              }
+            }
+          } catch (_) {}
+        })();
         window.addEventListener("mousedown", function(e) {
           if (e.button !== 0) return;
           var bar = e.target && e.target.closest && e.target.closest(".nova-titlebar");
@@ -83,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             WKUserScript(source: macBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         )
         controller.add(self, name: "windowDrag")
+        controller.add(self, name: "recovery")
         contentConfig.userContentController = controller
 
         let rect = NSRect(x: 0, y: 0, width: 1380, height: 860)
@@ -130,6 +168,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "windowDrag", let event = NSApp.currentEvent {
             window.performDrag(with: event)
+            return
+        }
+        if message.name == "recovery", let action = message.body as? String {
+            handleRecoveryAction(action)
+        }
+    }
+
+    private func resetCrashState() {
+        recoveryReloadWorkItem?.cancel()
+        recoveryReloadWorkItem = nil
+        recentCrashTimestamps.removeAll()
+        crashCircuitTripped = false
+    }
+
+    private func handleRecoveryAction(_ action: String) {
+        resetCrashState()
+        webContentTerminated = false
+        loadedDashboard = false
+        switch action {
+        case "clearAndReload":
+            openDashboardURL(resetSelectedRun: true)
+        case "reload":
+            openDashboardURL()
+        default:
+            break
         }
     }
 
@@ -209,7 +272,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         decisionHandler(.allow)
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let url = webView.url, isDaemonURL(url) {
+            loadedDashboard = true
+            webContentTerminated = false
+            crashCircuitTripped = false
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = Date()
+        recentCrashTimestamps = recentCrashTimestamps.filter { now.timeIntervalSince($0) <= crashWindowSec }
+        recentCrashTimestamps.append(now)
+        webContentTerminated = true
+        loadedDashboard = false
+        recoveryReloadWorkItem?.cancel()
+        recoveryReloadWorkItem = nil
+
+        if recentCrashTimestamps.count >= crashCircuitThreshold {
+            crashCircuitTripped = true
+            loadRecoveryPage(
+                title: "渲染进程连续异常退出",
+                subtitle: "30 秒内发生 \(recentCrashTimestamps.count) 次渲染中断，已暂停自动重载。可清空当前选中会话跳过问题记录，或直接重试。",
+                showResetButton: true
+            )
+            return
+        }
+
+        loadBootSplash("渲染进程意外退出，正在自动恢复...")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.crashCircuitTripped else { return }
+            self.openDashboardURL()
+        }
+        recoveryReloadWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    private func handleNavigationFailure(_ error: Error) {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return
+        }
+        loadedDashboard = false
+        loadRecoveryPage(
+            title: "界面加载失败",
+            subtitle: "连接 \(daemonOrigin) 失败：\(nsErr.localizedDescription)。后台服务就绪后将自动重试，也可手动重试。",
+            showResetButton: false
+        )
+    }
+
+    private func escapeHTML(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
     private func loadBootSplash(_ text: String) {
+        loadBuiltInPage(title: "Agent Ensemble", subtitle: text, actionsHTML: "")
+    }
+
+    private func loadRecoveryPage(title: String, subtitle: String, showResetButton: Bool) {
+        var buttons = ""
+        if showResetButton {
+            buttons += "<button class=\"btn primary\" onclick=\"sendRecovery('clearAndReload')\">清空选中会话并重置加载</button>"
+        }
+        buttons += "<button class=\"btn\" onclick=\"sendRecovery('reload')\">重试加载</button>"
+        loadBuiltInPage(title: title, subtitle: subtitle, actionsHTML: "<div class=\"actions\">\(buttons)</div>")
+    }
+
+    private func loadBuiltInPage(title: String, subtitle: String, actionsHTML: String) {
         let html = """
         <!doctype html>
         <html>
@@ -220,17 +361,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             display: grid; place-items: center; user-select: none;
           }
           .card {
-            border: 1px solid #202026; background: #0e0e11; border-radius: 8px;
-            padding: 20px 26px; text-align: center;
+            border: 1px solid #202026; background: #0e0e11; border-radius: 10px;
+            padding: 22px 26px; text-align: center; max-width: 440px;
           }
-          .title { color: #fafafa; font-size: 13.5px; font-weight: 600; margin-bottom: 6px; }
-          .sub { color: #8b8b96; font-size: 12px; font-family: "SF Mono", monospace; }
+          .title { color: #fafafa; font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+          .sub { color: #8b8b96; font-size: 12px; line-height: 1.55; font-family: "SF Mono", monospace; }
+          .actions { margin-top: 16px; display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+          .btn {
+            border: 1px solid #2c2c35; background: #18181d; color: #e4e4ea; border-radius: 7px;
+            padding: 7px 14px; font-size: 12px; font-weight: 500; cursor: pointer;
+          }
+          .btn:hover { background: #23232b; }
+          .btn.primary { border-color: #3f6212; background: #1a2e05; color: #d9f99d; }
+          .btn.primary:hover { background: #264109; }
         </style></head>
         <body>
           <div class="card">
-            <div class="title">Agent Ensemble</div>
-            <div class="sub">\(text)</div>
+            <div class="title">\(escapeHTML(title))</div>
+            <div class="sub">\(escapeHTML(subtitle))</div>
+            \(actionsHTML)
           </div>
+          <script>
+            function sendRecovery(action) {
+              if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.recovery) {
+                window.webkit.messageHandlers.recovery.postMessage(action);
+              }
+            }
+          </script>
         </body>
         </html>
         """
@@ -250,30 +407,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         return nil
     }
 
-    private func probeOverview(completion: @escaping (OverviewProbe?) -> Void) {
+    private func probeOverview(completion: @escaping (OverviewProbeResult?) -> Void) {
         guard let url = URL(string: daemonProbeURL) else {
             completion(nil)
             return
         }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 1.5
+        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
         URLSession.shared.dataTask(with: req) { data, resp, _ in
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data else {
                 completion(nil)
                 return
             }
-            let decoded = try? JSONDecoder().decode(OverviewProbe.self, from: data)
-            completion(decoded ?? OverviewProbe(stats: nil))
+            let decoded = (try? JSONDecoder().decode(OverviewProbe.self, from: data)) ?? OverviewProbe(stats: nil)
+            let rawBoot = http.value(forHTTPHeaderField: bootIDHeader)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bootID = (rawBoot?.isEmpty == false) ? rawBoot : nil
+            completion(OverviewProbeResult(overview: decoded, bootID: bootID))
         }.resume()
     }
 
     private func ensureDaemonAndLoad() {
-        probeOverview { [weak self] probe in
+        probeOverview { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if probe != nil {
+                if let result = result {
+                    if let bid = result.bootID { self.lastBootID = bid }
                     self.openDashboardURL()
-                    self.updateStatusBadge(probe)
+                    self.updateStatusBadge(result.overview)
                     return
                 }
                 self.startLocalDaemon()
@@ -316,12 +475,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func waitForDaemonReady(attemptsLeft: Int) {
-        probeOverview { [weak self] probe in
+        probeOverview { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if probe != nil {
+                if let result = result {
+                    if let bid = result.bootID { self.lastBootID = bid }
                     self.openDashboardURL()
-                    self.updateStatusBadge(probe)
+                    self.updateStatusBadge(result.overview)
                 } else if attemptsLeft > 0 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         self.waitForDaemonReady(attemptsLeft: attemptsLeft - 1)
@@ -333,29 +493,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         }
     }
 
-    private func openDashboardURL() {
-        guard let url = URL(string: daemonOrigin) else { return }
-        loadedDashboard = true
+    private func openDashboardURL(resetSelectedRun: Bool = false) {
+        let target = resetSelectedRun ? "\(daemonOrigin)/?\(resetRunQuery)" : daemonOrigin
+        guard let url = URL(string: target) else { return }
+        recoveryReloadWorkItem?.cancel()
+        recoveryReloadWorkItem = nil
+        loadedDashboard = false
         let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         webView.load(req)
     }
 
     private func pollStatus() {
-        probeOverview { [weak self] probe in
+        probeOverview { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                guard let probe = probe else {
+                guard let result = result else {
                     self.daemonWasOffline = true
                     self.updateStatusBadge(nil)
                     return
                 }
                 let recovered = self.daemonWasOffline
+                let bootChanged = self.lastBootID != nil && result.bootID != nil && result.bootID != self.lastBootID
+                if let bid = result.bootID {
+                    self.lastBootID = bid
+                }
                 self.daemonWasOffline = false
-                self.updateStatusBadge(probe)
+                self.updateStatusBadge(result.overview)
+                if self.crashCircuitTripped {
+                    return
+                }
                 if !self.loadedDashboard {
-                    self.openDashboardURL()
-                } else if recovered {
-                    self.webView.reload()
+                    let loadingDaemon = self.webView.isLoading && (self.webView.url.map(self.isDaemonURL) ?? false)
+                    if !loadingDaemon {
+                        self.openDashboardURL()
+                    }
+                } else if recovered || bootChanged {
+                    self.webView.reloadFromOrigin()
                 }
             }
         }
@@ -513,8 +686,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     // MARK: - Menu Actions
 
     @objc private func showMainWindow() {
+        bringMainWindowToFront(recoverIfNeeded: true)
+    }
+
+    private func bringMainWindowToFront(recoverIfNeeded: Bool) {
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        if recoverIfNeeded && !crashCircuitTripped && (webContentTerminated || !loadedDashboard) {
+            ensureDaemonAndLoad()
+        }
     }
 
     @objc private func openInBrowser() {
@@ -524,24 +704,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     @objc private func reloadPage() {
-        if loadedDashboard {
+        resetCrashState()
+        if loadedDashboard && !webContentTerminated {
             webView.reloadFromOrigin()
         } else {
             ensureDaemonAndLoad()
         }
     }
 
-    @objc private func zoomIn() {
-        applyZoom(zoomLevel + 0.1)
-    }
-
-    @objc private func zoomOut() {
-        applyZoom(zoomLevel - 0.1)
-    }
-
-    @objc private func zoomReset() {
-        applyZoom(1.0)
-    }
+    @objc private func zoomIn() { applyZoom(zoomLevel + 0.1) }
+    @objc private func zoomOut() { applyZoom(zoomLevel - 0.1) }
+    @objc private func zoomReset() { applyZoom(1.0) }
 
     private func applyZoom(_ next: CGFloat) {
         let clamped = min(2.5, max(0.5, next))
@@ -551,70 +724,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     @objc private func restartDaemon() {
+        resetCrashState()
+        webContentTerminated = false
         loadedDashboard = false
+        bringMainWindowToFront(recoverIfNeeded: false)
         startLocalDaemon()
-        showMainWindow()
     }
 
-    @objc private func openCommandPalette() {
+    private func dispatchWebShortcut(_ key: String, shift: Bool = false) {
         showMainWindow()
+        let extra = shift ? ", shiftKey: true" : ""
         webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true }));",
+            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '\(key)', metaKey: true\(extra) }));",
             completionHandler: nil
         )
     }
 
-    @objc private func toggleThemeMode() {
-        showMainWindow()
-        webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', metaKey: true, shiftKey: true }));",
-            completionHandler: nil
-        )
-    }
-
-    @objc private func openShortcuts() {
-        showMainWindow()
-        webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '/', metaKey: true }));",
-            completionHandler: nil
-        )
-    }
-
-    @objc private func switchWorkspaceView() {
-        showMainWindow()
-        webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', metaKey: true }));",
-            completionHandler: nil
-        )
-    }
-
-    @objc private func switchTopologyView() {
-        showMainWindow()
-        webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true }));",
-            completionHandler: nil
-        )
-    }
-
-    @objc private func switchBoardView() {
-        showMainWindow()
-        webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', metaKey: true }));",
-            completionHandler: nil
-        )
-    }
-
-    @objc private func toggleInspectorView() {
-        showMainWindow()
-        webView.evaluateJavaScript(
-            "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'i', metaKey: true }));",
-            completionHandler: nil
-        )
-    }
-
-    @objc private func quitApp() {
-        NSApp.terminate(nil)
-    }
+    @objc private func openCommandPalette() { dispatchWebShortcut("k") }
+    @objc private func toggleThemeMode() { dispatchWebShortcut("l", shift: true) }
+    @objc private func openShortcuts() { dispatchWebShortcut("/") }
+    @objc private func switchWorkspaceView() { dispatchWebShortcut("1") }
+    @objc private func switchTopologyView() { dispatchWebShortcut("2") }
+    @objc private func switchBoardView() { dispatchWebShortcut("3") }
+    @objc private func toggleInspectorView() { dispatchWebShortcut("i") }
+    @objc private func quitApp() { NSApp.terminate(nil) }
 }
 
 let app = NSApplication.shared

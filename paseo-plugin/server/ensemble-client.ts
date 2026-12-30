@@ -193,8 +193,8 @@ export class EnsembleClient {
       goal: input.goal,
     };
     if (typeof input.workers === "number") body.workers = input.workers;
-    // Empty strings are omitted on purpose: the daemon applies its heterogeneous defaults
-    // (root agy/gemini-4-neon-high, workers claude/group/deepseek1214) only when fields are absent.
+    // Empty strings are omitted on purpose: the daemon applies its unified defaults
+    // (agy / gemini-4-neon-high for both root and workers) only when fields are absent.
     const agentCli = input.agentCli?.trim();
     if (agentCli) body.agent_cli = agentCli;
     const model = input.model?.trim();

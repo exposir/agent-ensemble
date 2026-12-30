@@ -11,8 +11,8 @@ func TestWorkerInheritedAgentModel(t *testing.T) {
 		wantAgent, wantModel string
 	}{
 		{"", "", "", ""},
-		{"agy", "gemini-4-neon-high", "", ""},
-		{"AGY", "anything", "", ""},
+		{"agy", "gemini-4-neon-high", "agy", "gemini-4-neon-high"},
+		{"AGY", "gemini-4-neon-xhigh", "agy", "gemini-4-neon-xhigh"},
 		{"codex", "gemini-4-neon-high", "codex", ""},
 		{"codex", "gemini-4-neon-high#high", "codex", ""},
 		{"claude", "group/deepseek1214", "claude", "group/deepseek1214"},
@@ -83,8 +83,8 @@ func TestRootAndWorkerHeterogeneousAgentModelDefaults(t *testing.T) {
 		t.Fatalf("explicit swarm root = (%q, %q)", explicitRoot.AgentCLI, explicitRoot.Model)
 	}
 	for _, w := range explicitWorkers {
-		if w.AgentCLI != "" || w.Model != "" {
-			t.Fatalf("swarm worker must not inherit agy/gemini, got (%q, %q)", w.AgentCLI, w.Model)
+		if w.AgentCLI != DefaultAgent || w.Model != DefaultModel {
+			t.Fatalf("swarm worker must inherit agy/gemini default, got (%q, %q)", w.AgentCLI, w.Model)
 		}
 	}
 
@@ -102,8 +102,8 @@ func TestRootAndWorkerHeterogeneousAgentModelDefaults(t *testing.T) {
 		t.Fatalf("agy override root = (%q, %q)", agyRoot.AgentCLI, agyRoot.Model)
 	}
 	for _, w := range agyWorkers {
-		if w.AgentCLI != "" || w.Model != "" {
-			t.Fatalf("agy override worker must fall back to claude/deepseek, got (%q, %q)", w.AgentCLI, w.Model)
+		if w.AgentCLI != "agy" || w.Model != "gemini-4-neon-high" {
+			t.Fatalf("agy override worker must inherit agy/gemini-4-neon-high, got (%q, %q)", w.AgentCLI, w.Model)
 		}
 	}
 
@@ -157,8 +157,8 @@ func TestRootAndWorkerHeterogeneousAgentModelDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, w := range launched {
-		if w.AgentCLI != "" || w.Model != "" {
-			t.Fatalf("auto launched worker must not inherit gateway agy/gemini, got (%q, %q)", w.AgentCLI, w.Model)
+		if w.AgentCLI != DefaultAgent || w.Model != DefaultModel {
+			t.Fatalf("auto launched worker must inherit gateway agy/gemini default, got (%q, %q)", w.AgentCLI, w.Model)
 		}
 	}
 
@@ -180,5 +180,58 @@ func TestRootAndWorkerHeterogeneousAgentModelDefaults(t *testing.T) {
 	}
 	if chief2.AgentCLI != "claude" || chief2.Model != "group/deepseek1214" {
 		t.Fatalf("explicit chief = (%q, %q)", chief2.AgentCLI, chief2.Model)
+	}
+}
+
+func TestOneShotProjectDefaultMigrationToAgy(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	st, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pre-migration database: clear migration marker and insert legacy claude/deepseek + custom codex rows.
+	if _, err := st.db.Exec(`DELETE FROM settings WHERE key='migration_default_agy_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	legacyProj, err := st.UpsertProject(ctx, Project{Name: "legacy", Path: t.TempDir(), DefaultAgent: "claude", DefaultModel: "group/deepseek1214"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	customProj, err := st.UpsertProject(ctx, Project{Name: "custom", Path: t.TempDir(), DefaultAgent: "codex", DefaultModel: "gpt-5.4"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+
+	// Re-open: one-shot migration upgrades legacy claude/deepseek -> agy/gemini-4-neon-high, preserves custom codex.
+	st2, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st2.Close() }()
+	gotLegacy, err := st2.GetProjectByName(ctx, legacyProj.Name)
+	if err != nil || gotLegacy.DefaultAgent != DefaultAgent || gotLegacy.DefaultModel != DefaultModel {
+		t.Fatalf("legacy project not migrated: %+v err=%v", gotLegacy, err)
+	}
+	gotCustom, err := st2.GetProjectByName(ctx, customProj.Name)
+	if err != nil || gotCustom.DefaultAgent != "codex" || gotCustom.DefaultModel != "gpt-5.4" {
+		t.Fatalf("custom project must not be overwritten: %+v err=%v", gotCustom, err)
+	}
+
+	// Re-open a second time after user manually picks claude: migration must NOT fire again.
+	if _, err := st2.UpsertProject(ctx, Project{Name: "manual-claude", Path: t.TempDir(), DefaultAgent: "claude", DefaultModel: "group/deepseek1214"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st2.Close()
+
+	st3, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st3.Close() }()
+	gotManual, err := st3.GetProjectByName(ctx, "manual-claude")
+	if err != nil || gotManual.DefaultAgent != "claude" || gotManual.DefaultModel != "group/deepseek1214" {
+		t.Fatalf("post-migration manual claude project must be preserved: %+v err=%v", gotManual, err)
 	}
 }

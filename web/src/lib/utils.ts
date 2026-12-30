@@ -27,7 +27,7 @@ export function runAgentLabel(
     return "claude";
   }
   if (lm.startsWith("gpt-")) return "codex";
-  return run.depth > 0 ? "claude" : "agy";
+  return "agy";
 }
 
 export function runModelLabel(

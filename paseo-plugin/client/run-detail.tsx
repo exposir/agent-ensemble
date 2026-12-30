@@ -2,27 +2,46 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import type { Post, Run, TeamTask } from "../shared/contracts";
+import type { Approval, Post, Run, RunTurn, TeamTask } from "../shared/contracts";
 import {
+  deriveTurnOrchestration,
+  type TurnOrchestrationSummary,
+} from "../shared/turn-orchestration";
+import {
+  clearRememberedSteerDraft,
   extractCleanTurnPrompt,
   extractConclusionMeta,
   extractLatestWavePosts,
   extractRunConclusion,
   formatDurationShort,
+  formatMemberDisplayName,
   formatRelativeTime,
+  formatRunDisplayTitle,
   formatTokensCompact,
   formatTurnTitle,
   formatUsd,
+  getRememberedDetailSection,
+  getRememberedSteerDraft,
+  getRememberedSwarmDeliverPrefs,
   getSwarmDeliverLabel,
   isActiveStatus,
+  isGenericSwarmLabel,
   isSwarmDeliverSettled,
   isTerminalStatus,
+  rememberDetailSection,
+  rememberSteerDraft,
+  rememberSwarmDeliver,
+  rememberSwarmWakeWorkers,
+  resolveEffectiveSwarmDeliver,
   resolveFamilyStatus,
   runDisplayAgent,
   runDisplayModel,
   sortTasksForProgress,
+  stripSwarmGoalBoilerplate,
   summarizeMemberProgress,
   summarizeTaskProgress,
+  type DetailSection,
+  type SwarmDeliverMode,
 } from "../shared/helpers";
 import { stripMarkdownToPlain, truncateMarkdownSafely } from "../shared/markdown";
 import { MarkdownText } from "./markdown-text";
@@ -42,10 +61,81 @@ export interface RunDetailProps {
   runId: string;
   compact: boolean;
   liveHeadlines?: Record<string, string>;
+  approvals?: Approval[];
   onBack?: () => void;
 }
 
-type DetailSection = "summary" | "turns" | "members" | "board";
+function OrchestrationFactRow({
+  theme,
+  summary,
+  onSelectPeer,
+}: {
+  theme: PluginTheme;
+  summary: TurnOrchestrationSummary;
+  onSelectPeer?: (runId: string) => void;
+}) {
+  return (
+    <View
+      style={{
+        paddingHorizontal: 8,
+        paddingVertical: 6,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        gap: 6,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Icon name="Layers" size={12} color={theme.colors.accent} />
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: textSize(theme, "sm"),
+            flex: 1,
+            lineHeight: 17,
+          }}
+        >
+          {`本轮编排 · ${summary.headline}`}
+        </Text>
+      </View>
+      {summary.peers.length > 0 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+          {summary.peers.slice(0, 6).map((peer) => (
+            <Pressable
+              key={peer.id}
+              accessibilityRole="button"
+              accessibilityLabel={`查看成员 ${peer.label}`}
+              onPress={() => onSelectPeer?.(peer.id)}
+              style={{
+                paddingHorizontal: 7,
+                paddingVertical: 2,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: textSize(theme, "sm"),
+                  fontFamily: monoFontFamily(),
+                }}
+              >
+                {peer.label}
+              </Text>
+            </Pressable>
+          ))}
+          {summary.peers.length > 6 ? (
+            <MetaChip theme={theme} label={`+${summary.peers.length - 6}`} />
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 function ProgressBar({
   theme,
@@ -93,11 +183,11 @@ function taskStatusLabel(status: string): string {
   }
 }
 
-export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunDetailProps) {
+export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onBack }: RunDetailProps) {
   const { detail, isLoading, isFetching, error, refresh } = useEnsembleRunDetail(runId);
   const { steerRun, runAction } = useEnsembleActions();
 
-  const [section, setSection] = useState<DetailSection>("summary");
+  const [section, setSectionState] = useState<DetailSection>(() => getRememberedDetailSection());
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
   const [expandedTurns, setExpandedTurns] = useState<Record<string, boolean>>({});
   const [expandedPosts, setExpandedPosts] = useState<Record<string, boolean>>({});
@@ -106,12 +196,35 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const [showAllDoneTasks, setShowAllDoneTasks] = useState(false);
   const [visiblePostCount, setVisiblePostCount] = useState(30);
   const [confirmAction, setConfirmAction] = useState<"cancel" | "close" | null>(null);
-  const [deliver, setDeliver] = useState<"gateway" | "blackboard">("gateway");
-  const [wakeWorkers, setWakeWorkers] = useState<number>(1);
-  const [steerText, setSteerText] = useState("");
+  const [deliver, setDeliverState] = useState<SwarmDeliverMode>(
+    () => getRememberedSwarmDeliverPrefs().deliver,
+  );
+  const [wakeWorkers, setWakeWorkersState] = useState<number>(
+    () => getRememberedSwarmDeliverPrefs().wakeWorkers,
+  );
+  const [steerText, setSteerTextState] = useState<string>(() => getRememberedSteerDraft(runId));
+
+  const selectSection = useCallback((next: DetailSection) => {
+    setSectionState(rememberDetailSection(next));
+  }, []);
+
+  const selectDeliver = useCallback((next: SwarmDeliverMode) => {
+    setDeliverState(rememberSwarmDeliver(next));
+  }, []);
+
+  const selectWakeWorkers = useCallback((next: number) => {
+    setWakeWorkersState(rememberSwarmWakeWorkers(next));
+  }, []);
+
+  const handleSteerTextChange = useCallback(
+    (next: string) => {
+      setSteerTextState(next);
+      rememberSteerDraft(runId, next);
+    },
+    [runId],
+  );
 
   useEffect(() => {
-    setSection("summary");
     setSelectedMemberId(null);
     setExpandedTurns({});
     setExpandedPosts({});
@@ -120,9 +233,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     setShowAllDoneTasks(false);
     setVisiblePostCount(30);
     setConfirmAction(null);
-    setDeliver("gateway");
-    setWakeWorkers(1);
-    setSteerText("");
+    setSteerTextState(getRememberedSteerDraft(runId));
   }, [runId]);
 
   useEffect(() => {
@@ -167,6 +278,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
   const rootTerminal = root ? isTerminalStatus(root.status) : false;
   const anyFailed = allRuns.some((r) => r.status === "failed");
   const isSwarm = root?.mode === "swarm";
+  const canDeliverBlackboard = isSwarm && children.length > 0;
   const swarmSettled = root ? isSwarmDeliverSettled(root, children) : false;
   const { effectiveStatus, activeMembers, familyActive } = useMemo(
     () => resolveFamilyStatus(root, allRuns),
@@ -199,6 +311,60 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     () => posts.filter((p) => p.from_run === "human" && p.tag === "followup"),
     [posts],
   );
+  const anchorChildRuns = useMemo<Run[]>(() => {
+    if (!anchorRun || !root) return [];
+    if (anchorRun.id === root.id) return children;
+    return allRuns.filter((r) => r.parent_run_id === anchorRun.id);
+  }, [anchorRun, root, children, allRuns]);
+  const anchorApprovals = useMemo<Approval[]>(() => {
+    if (!anchorRun || !approvals || approvals.length === 0) return [];
+    return approvals.filter((a) => a.run_id === anchorRun.id);
+  }, [anchorRun, approvals]);
+  const effectiveAnchorTurns = useMemo<RunTurn[]>(() => {
+    if (!anchorRun) return [];
+    if (Array.isArray(anchorRun.turns) && anchorRun.turns.length > 0) {
+      return anchorRun.turns;
+    }
+    return [
+      {
+        seq: 1,
+        prompt: anchorRun.goal,
+        created_by: anchorRun.created_by,
+        output: anchorRun.output,
+        error: anchorRun.last_error,
+        cost_usd: anchorRun.cost_usd,
+        input_tokens: anchorRun.input_tokens,
+        output_tokens: anchorRun.output_tokens,
+        duration_ms: anchorRun.duration_ms,
+        created_at: anchorRun.created_at,
+      },
+    ];
+  }, [anchorRun]);
+  const turnOrchestrations = useMemo<TurnOrchestrationSummary[]>(() => {
+    if (!anchorRun) return [];
+    return effectiveAnchorTurns.map((turn, turnIndex) =>
+      deriveTurnOrchestration({
+        curRun: anchorRun,
+        turn,
+        turnIndex,
+        turns: effectiveAnchorTurns,
+        childRuns: anchorChildRuns,
+        teamTasks: tasks,
+        teamPosts: posts,
+        approvals: anchorApprovals,
+        allFamilyRuns: allRuns,
+      }),
+    );
+  }, [anchorRun, effectiveAnchorTurns, anchorChildRuns, tasks, posts, anchorApprovals, allRuns]);
+  const conclusionOrchestration = useMemo<TurnOrchestrationSummary | null>(() => {
+    if (turnOrchestrations.length === 0) return null;
+    for (let i = effectiveAnchorTurns.length - 1; i >= 0; i -= 1) {
+      if ((effectiveAnchorTurns[i]?.output ?? "").trim()) {
+        return turnOrchestrations[i] ?? null;
+      }
+    }
+    return turnOrchestrations[turnOrchestrations.length - 1] ?? null;
+  }, [effectiveAnchorTurns, turnOrchestrations]);
 
   const liveLog = useEnsembleLiveLog(anchorId, anchorActive);
   const diff = useEnsembleDiff(anchorId, section === "board");
@@ -211,24 +377,39 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
     if (!message || !anchorRun) return;
     const input: SteerRunInput = { id: anchorRun.id, message };
     if (isSwarm && root && anchorRun.id === root.id) {
-      input.deliver = deliver;
-      if (deliver === "blackboard" && swarmSettled) {
+      const effectiveDeliver = resolveEffectiveSwarmDeliver(deliver, canDeliverBlackboard);
+      input.deliver = effectiveDeliver;
+      if (effectiveDeliver === "blackboard" && swarmSettled) {
         input.wakeWorkers = wakeWorkers;
       }
     }
     void steerMutate(input)
       .then(() => {
-        setSteerText("");
+        clearRememberedSteerDraft(runId);
+        setSteerTextState("");
         if (input.deliver === "blackboard") {
           setSelectedMemberId(null);
-          setSection("summary");
+          selectSection("summary");
           setShowPrevConclusion(false);
         }
         void refresh();
         setTimeout(() => void refresh(), 700);
       })
       .catch(() => {});
-  }, [steerText, anchorRun, isSwarm, root, deliver, swarmSettled, wakeWorkers, steerMutate, refresh]);
+  }, [
+    steerText,
+    anchorRun,
+    isSwarm,
+    root,
+    deliver,
+    canDeliverBlackboard,
+    swarmSettled,
+    wakeWorkers,
+    steerMutate,
+    runId,
+    selectSection,
+    refresh,
+  ]);
 
   const performAction = useCallback(
     (id: string, action: RunActionKind) => {
@@ -305,14 +486,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
       : [...activeTaskList, ...doneTaskList.slice(0, 4)];
   const hiddenDoneTaskCount = sortedTasks.length - visibleTasks.length;
 
-  const canDeliverBlackboard = isSwarm && children.length > 0;
   const childSteerBlocked = isChildSelected && anchorActive;
+  const anchorDisplayName = formatMemberDisplayName(anchorRun.id, allRuns);
 
   const steerHint = childSteerBlocked
-    ? `成员 ${anchorRun.label || anchorRun.id} 正在运行中 · 请切回主控投递黑板或等待本轮结束`
+    ? `成员 ${anchorDisplayName} 正在运行中 · 请切回主控投递黑板或等待本轮结束`
     : isSwarm
       ? isChildSelected
-        ? `定向插话给成员 ${anchorRun.label || anchorRun.id}`
+        ? `定向插话给成员 ${anchorDisplayName}`
         : deliver === "blackboard" && canDeliverBlackboard
           ? swarmSettled
             ? "投递共享黑板 · 按选定名额唤醒最热工蜂认领"
@@ -321,7 +502,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
             ? "蜂群已收口 · 入口大模型自主评估直答或按需唤醒热工蜂"
             : "只读问入口 · 不打断运行中工蜂"
       : isChildSelected
-        ? `定向插话给成员 ${anchorRun.label || anchorRun.id}`
+        ? `定向插话给成员 ${anchorDisplayName}`
         : "直接给会话组长续发指令";
   const steerPlaceholder =
     isSwarm && !isChildSelected
@@ -394,7 +575,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                 flexShrink: 1,
               }}
             >
-              {root.goal || root.label || root.id}
+              {formatRunDisplayTitle(root)}
             </Text>
             <StatusBadge theme={theme} status={effectiveStatus} />
             {familyActive && !rootActive ? (
@@ -402,8 +583,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
             ) : null}
           </View>
           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
-            {modeLabel(root.mode)} · {runDisplayAgent(anchorRun)}/{runDisplayModel(anchorRun)} · 整队{" "}
-            {formatUsd(totals.costUsd)} · {formatTokensCompact(totals.tokens)} tok
+            {[
+              modeLabel(root.mode),
+              `${runDisplayAgent(anchorRun)}/${runDisplayModel(anchorRun)}`,
+              totals.costUsd > 0 ? `整队 ${formatUsd(totals.costUsd)}` : "",
+              totals.tokens > 0 ? `${formatTokensCompact(totals.tokens)} tok` : "",
+            ]
+              .filter(Boolean)
+              .join(" · ")}
           </Text>
         </View>
         <Pressable
@@ -447,7 +634,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
               key={tab.id}
               accessibilityRole="tab"
               accessibilityState={{ selected: active }}
-              onPress={() => setSection(tab.id)}
+              onPress={() => selectSection(tab.id)}
               style={{
                 flex: 1,
                 minHeight: compact ? 34 : 30,
@@ -518,7 +705,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                       key={member.id}
                       theme={theme}
                       compact={false}
-                      label={`${memberIsRoot ? "主控结论" : member.label || member.id}${doneMark}`}
+                      label={`${memberIsRoot ? "主控结论" : formatMemberDisplayName(member.id, allRuns)}${doneMark}`}
                       selected={selected}
                       onPress={() => setSelectedMemberId(memberIsRoot ? null : member.id)}
                     />
@@ -563,7 +750,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                       key={m.id}
                       theme={theme}
                       compact={false}
-                      label={`${m.label || m.id} ●`}
+                      label={`${formatMemberDisplayName(m.id, allRuns)} ●`}
                       selected={false}
                       onPress={() => setSelectedMemberId(m.id)}
                     />
@@ -582,14 +769,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                       >
                         最新黑板动态
                       </Text>
-                      <Pressable accessibilityRole="button" onPress={() => setSection("board")}>
+                      <Pressable accessibilityRole="button" onPress={() => selectSection("board")}>
                         <Text style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), fontWeight: "600" }}>
                           {`查看全部 (${posts.length})`}
                         </Text>
                       </Pressable>
                     </View>
                     {latestWavePosts.map((post) => {
-                      const sender = allRuns.find((r) => r.id === post.from_run)?.label || post.from_run || "system";
+                      const sender = formatMemberDisplayName(post.from_run, allRuns);
                       return (
                         <View
                           key={String(post.seq)}
@@ -662,7 +849,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                     }}
                   >
                     {isChildSelected
-                      ? `成员输出 · ${anchorRun.label || anchorRun.id}`
+                      ? `成员输出 · ${anchorDisplayName}`
                       : anchorActive
                         ? "实时进展"
                         : conclusionMeta.isFallback
@@ -675,6 +862,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                   ) : null}
                   <MetaChip theme={theme} label={`共 ${turns.length} 轮`} />
                 </View>
+
+                {conclusionOrchestration ? (
+                  <OrchestrationFactRow
+                    theme={theme}
+                    summary={conclusionOrchestration}
+                    onSelectPeer={(id) => setSelectedMemberId(id === root.id ? null : id)}
+                  />
+                ) : null}
 
                 {headline ? (
                   <Text style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), lineHeight: 18 }}>
@@ -763,7 +958,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                 <View style={{ gap: 6, marginTop: 2 }}>
                   {visibleTasks.map((task) => {
                     const ownerLabel = task.owner_run_id
-                      ? allRuns.find((r) => r.id === task.owner_run_id)?.label || task.owner_run_id
+                      ? formatMemberDisplayName(task.owner_run_id, allRuns)
                       : "";
                     return (
                       <View
@@ -1009,9 +1204,10 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
             {turns.length === 0 ? (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>暂无对话记录</Text>
             ) : (
-              turns.map((turn) => {
+              turns.map((turn, turnIdx) => {
                 const key = String(turn.seq);
                 const expanded = expandedTurns[key] ?? key === latestTurnSeq;
+                const turnOrch = turnOrchestrations[turnIdx] ?? null;
                 return (
                   <View
                     key={key}
@@ -1093,6 +1289,13 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                             </Text>
                           </View>
                         ) : null}
+                        {(turn.output || turn.error) && turnOrch ? (
+                          <OrchestrationFactRow
+                            theme={theme}
+                            summary={turnOrch}
+                            onSelectPeer={(id) => setSelectedMemberId(id === root.id ? null : id)}
+                          />
+                        ) : null}
                         {turn.output ? (
                           <MarkdownText theme={theme} content={turn.output} size="sm" />
                         ) : null}
@@ -1151,7 +1354,16 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
             {allRuns.map((member) => {
               const selected = member.id === anchorRun.id;
               const memberIsRoot = member.id === root.id;
-              const snippet = stripMarkdownToPlain(extractRunConclusion(member));
+              const snippet = stripMarkdownToPlain(
+                stripSwarmGoalBoilerplate(extractRunConclusion(member)),
+              );
+              const memberTokens = (member.input_tokens || 0) + (member.output_tokens || 0);
+              const rawMemberLabel = (member.label ?? "").trim();
+              const memberHeading = memberIsRoot
+                ? rawMemberLabel && !isGenericSwarmLabel(rawMemberLabel)
+                  ? `主控 · ${rawMemberLabel}`
+                  : formatMemberDisplayName(member.id, allRuns)
+                : `成员 · ${formatMemberDisplayName(member.id, allRuns)}`;
               return (
                 <Pressable
                   key={member.id}
@@ -1159,7 +1371,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                   accessibilityState={{ selected }}
                   onPress={() => {
                     setSelectedMemberId(memberIsRoot ? null : member.id);
-                    setSection("summary");
+                    selectSection("summary");
                   }}
                   style={{
                     padding: 10,
@@ -1185,17 +1397,18 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                         flex: 1,
                       }}
                     >
-                      {memberIsRoot ? "主控" : "成员"} · {member.label || member.id}
+                      {memberHeading}
                     </Text>
                     <StatusBadge theme={theme} status={member.status} />
                   </View>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
                     <MetaChip theme={theme} label={`${runDisplayAgent(member)} / ${runDisplayModel(member)}`} />
-                    <MetaChip theme={theme} label={formatUsd(member.cost_usd || 0)} />
-                    <MetaChip
-                      theme={theme}
-                      label={`${formatTokensCompact((member.input_tokens || 0) + (member.output_tokens || 0))} tok`}
-                    />
+                    {(member.cost_usd || 0) > 0 ? (
+                      <MetaChip theme={theme} label={formatUsd(member.cost_usd || 0)} />
+                    ) : null}
+                    {memberTokens > 0 ? (
+                      <MetaChip theme={theme} label={`${formatTokensCompact(memberTokens)} tok`} />
+                    ) : null}
                   </View>
                   {snippet ? (
                     <Text
@@ -1255,7 +1468,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                               fontWeight: "600",
                             }}
                           >
-                            {post.from_run || "system"}
+                            {formatMemberDisplayName(post.from_run, allRuns)}
                           </Text>
                           {post.kind ? <MetaChip theme={theme} label={post.kind} /> : null}
                           {post.tag ? <MetaChip theme={theme} label={post.tag} /> : null}
@@ -1392,14 +1605,14 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
               compact={false}
               label={getSwarmDeliverLabel("gateway", swarmSettled)}
               selected={deliver === "gateway"}
-              onPress={() => setDeliver("gateway")}
+              onPress={() => selectDeliver("gateway")}
             />
             <ChoiceChip
               theme={theme}
               compact={false}
               label={getSwarmDeliverLabel("blackboard", swarmSettled)}
               selected={deliver === "blackboard"}
-              onPress={() => setDeliver("blackboard")}
+              onPress={() => selectDeliver("blackboard")}
             />
             {deliver === "blackboard" && swarmSettled ? (
               <>
@@ -1408,21 +1621,21 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
                   compact={false}
                   label="唤醒 1人"
                   selected={wakeWorkers === 1}
-                  onPress={() => setWakeWorkers(1)}
+                  onPress={() => selectWakeWorkers(1)}
                 />
                 <ChoiceChip
                   theme={theme}
                   compact={false}
                   label="2人"
                   selected={wakeWorkers === 2}
-                  onPress={() => setWakeWorkers(2)}
+                  onPress={() => selectWakeWorkers(2)}
                 />
                 <ChoiceChip
                   theme={theme}
                   compact={false}
                   label="全队"
                   selected={wakeWorkers === -1}
-                  onPress={() => setWakeWorkers(-1)}
+                  onPress={() => selectWakeWorkers(-1)}
                 />
               </>
             ) : null}
@@ -1439,7 +1652,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, onBack }: RunD
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
           <TextInput
             value={steerText}
-            onChangeText={setSteerText}
+            onChangeText={handleSteerTextChange}
             placeholder={steerPlaceholder}
             placeholderTextColor={theme.colors.foregroundMuted}
             multiline

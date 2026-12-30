@@ -1,6 +1,6 @@
 // [INPUT]: 依赖同包 Store 写连接、runs.go 的 scanRun/runSelectCols、team_mail.go 的未读查询与唤醒源判定，以及标准库 context、database/sql、errors、fmt、sort、strings、time
 // [OUTPUT]: 导出 WakeSwarmGatewayWithHumanMail、SwarmFollowupOptions、PostSwarmFollowupWaveWithOptions 与 workerInheritedAgentModel，并提供蜂群种子任务解析与定向唤醒选择
-// [POS]: internal/store 的 Swarm Gateway 人源邮件唤醒器、按需波次定向唤醒引擎与异构分层工蜂继承规则，隔离根主控 agy 默认配置与高吞吐工蜂默认配置
+// [POS]: internal/store 的 Swarm Gateway 人源邮件唤醒器、按需波次定向唤醒引擎与工蜂引擎继承规则（全员统一默认 agy + gemini-4-neon-high，并隔离非 agy 引擎的 gemini 模型误配）
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
@@ -15,13 +15,16 @@ import (
 )
 
 // workerInheritedAgentModel resolves the agent/model a depth>0 worker inherits from its root.
-// Root agy (or empty, which defaults to agy) yields empty strings so workers fall back to the
-// project/global high-throughput defaults (claude + group/deepseek1214) instead of inheriting agy.
+// All agents default to agy + gemini-4-neon-high, so agy roots pass their agent/model directly
+// to workers; non-agy roots (e.g. codex/claude) clear incompatible gemini-4-neon-* models.
 func workerInheritedAgentModel(rootAgent, rootModel string) (string, string) {
 	agent := strings.TrimSpace(rootAgent)
 	model := strings.TrimSpace(rootModel)
-	if agent == "" || strings.EqualFold(agent, DefaultRootAgent) {
+	if agent == "" {
 		return "", ""
+	}
+	if strings.EqualFold(agent, DefaultAgent) {
+		return DefaultAgent, model
 	}
 	if strings.HasPrefix(strings.ToLower(model), "gemini-4-neon-") {
 		model = ""

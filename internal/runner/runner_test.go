@@ -42,6 +42,19 @@ func TestReadPeerTopicUsageAndClaudeJSON(t *testing.T) {
 	}
 }
 
+func assertCardLeanAndPositive(t *testing.T, label, text string, maxLen int) {
+	t.Helper()
+	if len(text) > maxLen {
+		t.Fatalf("%s exceeds %d-char budget: got %d chars\n%s", label, maxLen, len(text), text)
+	}
+	lower := strings.ToLower(text)
+	for _, bad := range []string{"never", "do not", "严禁", "绝不", "禁止", "不要", "切勿", "must remain untouched", "untrusted"} {
+		if strings.Contains(lower, bad) {
+			t.Fatalf("%s must not contain defensive wording %q:\n%s", label, bad, text)
+		}
+	}
+}
+
 func TestBuildFreehandRuntimeCard(t *testing.T) {
 	card := BuildRuntimeCard(Request{
 		HomeDir: "/tmp/ens",
@@ -61,10 +74,11 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		},
 	})
 
-	if len(card) > 4400 {
-		t.Fatalf("runtime card should stay lean, got %d chars", len(card))
+	assertCardLeanAndPositive(t, "lead runtime card", card, 2200)
+	if staticLen := strings.Index(card, "\n---\n"); staticLen < 0 || staticLen > 1700 {
+		t.Fatalf("lead static prefix must stay <= 1700 chars, got %d", staticLen)
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "--each", "{{item}}", "retry-failed", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Session Lead", "NEVER push", "STATE.md", "untrusted reference data"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "--each", "{{item}}", "retry-failed", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Session Lead", "ensemble approve --exec --dir --wait", "STATE.md"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}
@@ -73,7 +87,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		t.Fatal("runtime card must NOT force scripted role-play debate steps")
 	}
 	// Static prefix must appear BEFORE dynamic [meter] so Prompt Caching stays warm across runs.
-	if strings.Index(card, "## Runtime Environment") > strings.Index(card, "[meter]") {
+	if strings.Index(card, "## Runtime") > strings.Index(card, "[meter]") {
 		t.Fatal("static runtime instructions must precede dynamic [meter] for prompt cache stability")
 	}
 	if strings.Contains(card, "ensemble-actions") {
@@ -87,8 +101,12 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		WorkDir: "/tmp/wt/run_1",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_2", Depth: 1, MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
-	if !strings.Contains(peerCard, "Persistent Teammate") || !strings.Contains(peerCard, "High Agency") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "Zero Polling Rule") {
-		t.Fatalf("teammate card missing flat peer, high-agency & zero-polling guidance:\n%s", peerCard)
+	assertCardLeanAndPositive(t, "teammate runtime card", peerCard, 2200)
+	if staticLen := strings.Index(peerCard, "\n---\n"); staticLen < 0 || staticLen > 1700 {
+		t.Fatalf("teammate static prefix must stay <= 1700 chars, got %d", staticLen)
+	}
+	if !strings.Contains(peerCard, "Flat Team Teammate") || !strings.Contains(peerCard, "first principles") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "yield directly to `idle`") {
+		t.Fatalf("teammate card missing flat peer, autonomy & idle guidance:\n%s", peerCard)
 	}
 
 	chiefCard := BuildRuntimeCard(Request{
@@ -98,7 +116,8 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		WorkDir: "/tmp/wt/run_chief",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_chief", Depth: 0, MaxDepth: 3, MaxParallel: 4, MaxBudgetUSD: 50},
 	})
-	for _, want := range []string{"Session Lead (Chief Engineer — Delegate Mode)", "Delegate, do NOT grind solo", "first principles", "yield to `idle`", "ensemble team --project", "Physical Delegate Mode", "ensemble task add -q"} {
+	assertCardLeanAndPositive(t, "chief runtime card", chiefCard, 2200)
+	for _, want := range []string{"Session Lead (Delegate Mode)", "zero tools", "first principles", "yield to `idle`", "ensemble team --project", "ensemble task add -q"} {
 		if !strings.Contains(chiefCard, want) {
 			t.Fatalf("chief runtime card missing %q:\n%s", want, chiefCard)
 		}
@@ -106,7 +125,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if strings.Contains(chiefCard, "1–2 fast recon checks") {
 		t.Fatalf("chief runtime card must not allow Lead recon checks:\n%s", chiefCard)
 	}
-	if strings.Contains(chiefCard, "Read/edit `STATE.md` directly") {
+	if strings.Contains(chiefCard, "Read/edit `STATE.md`") {
 		t.Fatalf("chief runtime card must not ask a write-less Lead to edit STATE.md:\n%s", chiefCard)
 	}
 
@@ -117,10 +136,21 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		WorkDir: "/tmp/wt/run_sw_root",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_sw_1", Depth: 1, MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
-	if len(swarmWorkerCard) > 4400 {
-		t.Fatalf("swarm worker runtime card should stay lean, got %d chars", len(swarmWorkerCard))
+	assertCardLeanAndPositive(t, "swarm worker runtime card", swarmWorkerCard, 2200)
+	if staticLen := strings.Index(swarmWorkerCard, "\n---\n"); staticLen < 0 || staticLen > 1700 {
+		t.Fatalf("swarm worker static prefix must stay <= 1700 chars, got %d", staticLen)
 	}
-	for _, want := range []string{"Leaderless Peer Swarm", "NO team lead", "High Agency", "ensemble task claim", "Zero Polling"} {
+	for _, want := range []string{
+		"Leaderless Peer Swarm",
+		"Swarm Gateway",
+		"final de-duplicated synthesis",
+		"ensemble task claim",
+		"--kind critique",
+		"--kind rebuttal",
+		"ensemble msg broadcast --no-wake",
+		"first principles",
+		"yield to `idle`",
+	} {
 		if !strings.Contains(swarmWorkerCard, want) {
 			t.Fatalf("swarm worker card missing %q:\n%s", want, swarmWorkerCard)
 		}
@@ -130,8 +160,15 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		Run:   store.Run{ID: "run_1", Goal: "Also add negative TTL test"},
 		Meter: store.Meter{ProjectName: "demo", RunID: "run_1", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
-	if !strings.Contains(steer, "## Human Steer") || !strings.Contains(steer, "Also add negative TTL test") || strings.Contains(steer, "## Runtime Environment") {
+	if !strings.Contains(steer, "## Human Steer") || !strings.Contains(steer, "Also add negative TTL test") || strings.Contains(steer, "## Runtime") {
 		t.Fatalf("steer prompt should be minimal append-only follow-up, got:\n%s", steer)
+	}
+	for _, actor := range []string{"followup-wave", "mailbox", "task-board", "team-quiesced", "peer:auditor"} {
+		sp := BuildSteerPrompt(Request{
+			Run:   store.Run{ID: "run_1", Depth: 1, Mode: store.RunModeSwarm, Turns: []store.RunTurn{{Seq: 2, CreatedBy: actor, Prompt: "check module"}}},
+			Meter: store.Meter{ProjectName: "demo", RunID: "run_1"},
+		})
+		assertCardLeanAndPositive(t, "steer:"+actor, sp, 1000)
 	}
 
 	mailWake := BuildSteerPrompt(Request{
@@ -255,12 +292,14 @@ func TestSwarmGatewayRuntimeCardAndSteerPrompt(t *testing.T) {
 		WorkDir: "/tmp/ens/projects/demo",
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_gw", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
 	})
-	if len(card) > 3400 {
-		t.Fatalf("swarm gateway runtime card should stay lean, got %d chars", len(card))
+	assertCardLeanAndPositive(t, "swarm gateway runtime card", card, 1800)
+	if staticLen := strings.Index(card, "\n---\n"); staticLen < 0 || staticLen > 1400 {
+		t.Fatalf("swarm gateway static prefix must stay <= 1400 chars, got %d", staticLen)
 	}
 	for _, want := range []string{
 		"Swarm Gateway", "ensemble swarm-launch --workers N", "2..16",
-		"Read-Only Boundary Proxy", "Observe phase", "ensemble board --run", "ensemble show", "ensemble diff", "idle",
+		"repeatable `--task`", "falsification",
+		"Read-Only Boundary Proxy", "Observe", "ensemble board --run", "ensemble show", "ensemble diff", "idle",
 	} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("swarm gateway card missing %q:\n%s", want, card)
@@ -271,7 +310,7 @@ func TestSwarmGatewayRuntimeCardAndSteerPrompt(t *testing.T) {
 			t.Fatalf("swarm gateway card must not advertise control lever %q:\n%s", forbidden, card)
 		}
 	}
-	if strings.Index(card, "## Runtime Environment") > strings.Index(card, "[meter]") {
+	if strings.Index(card, "## Runtime") > strings.Index(card, "[meter]") {
 		t.Fatal("gateway static instructions must precede dynamic [meter] for prompt cache stability")
 	}
 	steer := BuildSteerPrompt(Request{
@@ -362,7 +401,7 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	if _, exists := childEnv["ENSEMBLE_DELEGATE_SETTINGS"]; exists {
 		t.Fatalf("teammate must not receive delegate settings, got %q", childEnv["ENSEMBLE_DELEGATE_SETTINGS"])
 	}
-	if !strings.Contains(childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "paseo-progress") || !strings.Contains(childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "主观能动性") {
+	if !strings.Contains(childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "paseo-progress") || !strings.Contains(childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"], "工程自主权") {
 		t.Fatalf("teammate missing worker autonomy system prompt: %q", childEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"])
 	}
 
@@ -379,7 +418,7 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	if swarmEnv["ENSEMBLE_SWARM_GATEWAY_MODE"] != "launch" {
 		t.Fatalf("swarm gateway launch phase = %q, want launch", swarmEnv["ENSEMBLE_SWARM_GATEWAY_MODE"])
 	}
-	if !strings.Contains(swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "Swarm Gateway") || !strings.Contains(swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "swarm-launch") {
+	if !strings.Contains(swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "Swarm Gateway") || !strings.Contains(swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"], "正交") {
 		t.Fatalf("swarm gateway missing system prompt: %q", swarmEnv["ENSEMBLE_DELEGATE_SYSTEM_PROMPT"])
 	}
 	if _, exists := swarmEnv["ENSEMBLE_WORKER_SYSTEM_PROMPT"]; exists {
@@ -411,7 +450,7 @@ func TestIsDelegateLeadAndWorkerEnvInjection(t *testing.T) {
 	}, "|") {
 		t.Fatalf("delegateClaudeArgs swarm gateway = %#v", swarmFlags)
 	}
-	if got := claudeRoleArgs(childReq); len(got) != 2 || got[0] != "--append-system-prompt" || !strings.Contains(got[1], "主观能动性") {
+	if got := claudeRoleArgs(childReq); len(got) != 2 || got[0] != "--append-system-prompt" || !strings.Contains(got[1], "工程自主权") {
 		t.Fatalf("teammate claudeRoleArgs = %#v, want --append-system-prompt worker autonomy", got)
 	}
 	if got := claudeRoleArgs(leadReq); strings.Join(got, "|") != strings.Join(leadFlags, "|") {
@@ -689,5 +728,102 @@ while :; do sleep 0.1; done
 	_ = cmd2.Wait()
 	if elapsed := time.Since(t0); elapsed > 2*time.Second {
 		t.Fatalf("stubborn SIGTERM-ignoring process took too long to escalate to SIGKILL: %s", elapsed)
+	}
+}
+
+func TestSettledSwarmGatewayPromptAndExplicitSlashSkillPassthrough(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	// Seed two manual slash skills under standard global skill roots.
+	cfSkillDir := filepath.Join(fakeHome, ".gemini", "config", "skills", "cf-page")
+	noBlackDir := filepath.Join(fakeHome, ".claude", "skills", "no-black")
+	if err := os.MkdirAll(cfSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(noBlackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfSkillPath := filepath.Join(cfSkillDir, "SKILL.md")
+	noBlackPath := filepath.Join(noBlackDir, "SKILL.md")
+	if err := os.WriteFile(cfSkillPath, []byte("---\nname: cf-page\ndisable-model-invocation: true\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(noBlackPath, []byte("---\nname: no-black\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Settled Swarm Gateway human steer must advertise depth-0 host execution via `ensemble approve --exec --wait`
+	// and pass through `<SKILL>...</SKILL>` for explicit `/cf-page` (including disable-model-invocation skills).
+	settledSteer := BuildSteerPrompt(Request{
+		Run: store.Run{
+			ID:    "run_gw",
+			Depth: 0,
+			Mode:  store.RunModeSwarm,
+			Goal:  "audit",
+			Turns: []store.RunTurn{{Seq: 4, CreatedBy: "human", Prompt: "/cf-page"}},
+		},
+		SwarmPhase: "settled",
+		Meter:      store.Meter{ProjectName: "demo", RunID: "run_gw"},
+	})
+	for _, want := range []string{
+		"ensemble approve --category external_write",
+		"--exec",
+		"--dir",
+		"--wait",
+		"--confirm",
+		`<SKILL>The user explicitly invoked "/cf-page". Read and follow its instructions at:`,
+		cfSkillPath + `</SKILL>`,
+	} {
+		if !strings.Contains(settledSteer, want) {
+			t.Fatalf("settled steer missing %q:\n%s", want, settledSteer)
+		}
+	}
+	if strings.Contains(settledSteer, "answer directly without waking workers if blocked") {
+		t.Fatalf("settled steer still contains stale read-only blocker wording:\n%s", settledSteer)
+	}
+
+	// 2. Runtime card for initial Goal with explicit `/cf-page` also injects `<SKILL>` and host approve lever.
+	card := BuildRuntimeCard(Request{
+		HomeDir: "/tmp/ens",
+		Project: store.Project{Name: "demo", SandboxMode: store.SandboxWorktree},
+		Run:     store.Run{ID: "run_gw", Depth: 0, Mode: store.RunModeSwarm, Goal: "/cf-page 发布当前静态页"},
+		WorkDir: "/tmp/ens/projects/demo",
+		Meter:   store.Meter{ProjectName: "demo", RunID: "run_gw", MaxDepth: 2, MaxParallel: 4, MaxBudgetUSD: 20},
+	})
+	if !strings.Contains(card, "ensemble approve --category external_write") || !strings.Contains(card, cfSkillPath) {
+		t.Fatalf("swarm gateway card missing approve lever or explicit skill path:\n%s", card)
+	}
+
+	// 3. Follow-up wave woken by human blackboard post (`/no-black`) also passes through `<SKILL>`.
+	followupSteer := BuildSteerPrompt(Request{
+		Run: store.Run{
+			ID:    "run_w1",
+			Depth: 1,
+			Mode:  store.RunModeSwarm,
+			Turns: []store.RunTurn{{Seq: 2, CreatedBy: "followup-wave", Prompt: "### Incoming\n- [followup] human: /no-black"}},
+		},
+		Meter: store.Meter{ProjectName: "demo", RunID: "run_w1"},
+	})
+	if !strings.Contains(followupSteer, noBlackPath) {
+		t.Fatalf("followup-wave steer missing /no-black skill passthrough:\n%s", followupSteer)
+	}
+
+	// 4. File paths, URLs, unknown slash commands, and non-human actors must NOT inject `<SKILL>`.
+	noSkill := formatExplicitSlashSkillsInHome("Check /tmp/foo/bar and /research/child-rehab/ and /does-not-exist", fakeHome)
+	if noSkill != "" {
+		t.Fatalf("expected zero skill injection for paths/unknown tokens, got:\n%s", noSkill)
+	}
+	peerMail := BuildSteerPrompt(Request{
+		Run: store.Run{
+			ID:    "run_w1",
+			Depth: 1,
+			Mode:  store.RunModeSwarm,
+			Turns: []store.RunTurn{{Seq: 2, CreatedBy: "mailbox", Prompt: "peer said /cf-page"}},
+		},
+		Meter: store.Meter{ProjectName: "demo", RunID: "run_w1"},
+	})
+	if strings.Contains(peerMail, "<SKILL>") {
+		t.Fatalf("mailbox actor must not inject <SKILL>:\n%s", peerMail)
 	}
 }

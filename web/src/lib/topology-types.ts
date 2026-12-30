@@ -80,6 +80,8 @@ export interface TopologySwimlaneRow {
   run?: Run;
   label: string;
   roleLabel: string;
+  agentLabel: string;
+  modelLabel: string;
   sandboxLabel: string;
   status: RunStatus;
   x: number;

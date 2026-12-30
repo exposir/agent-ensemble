@@ -43,6 +43,9 @@ func (d *Daemon) ProcessAutoApprovals(ctx context.Context) {
 				if claimed, cerr := d.store.ClaimApproval(ctx, apr.ID, status, dec.Decision, dec.Reason); cerr == nil {
 					d.forgetApprovalNotified(claimed.ID)
 					if claimed.Status == store.ApprovalApproved && strings.TrimSpace(claimed.ExecCmd) != "" {
+						if claimed.RunID != "" {
+							d.publishRunEvent(ctx, "run.updated", claimed.ProjectID, claimed.RunID, fmt.Sprintf("Host exec started for %s", claimed.ID))
+						}
 						go d.executeAutoApprovedHostCmd(ctx, claimed, dec.Reason)
 						continue
 					}

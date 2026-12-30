@@ -52,28 +52,29 @@ func insertRunExec(ctx context.Context, exec sqlExecer, r Run) (Run, error) {
 			r.Mode = RunModeSolo
 		}
 	}
-	// Root controllers/entry agents persist the agy/gemini tier explicitly so UI chips and
-	// historical rows match EffectiveAgentForRequest; workers keep empty fields to resolve
-	// the project/global high-throughput claude + deepseek default at run time.
-	if r.Depth == 0 {
-		r.AgentCLI = strings.TrimSpace(r.AgentCLI)
-		r.Model = strings.TrimSpace(r.Model)
-		if r.AgentCLI == "" {
-			lm := strings.ToLower(r.Model)
-			switch {
-			case strings.HasPrefix(lm, "group/deepseek") || lm == "deepseek1214" || strings.HasPrefix(lm, "claude-"):
-				r.AgentCLI = DefaultAgent
-			case strings.HasPrefix(lm, "gpt-"):
-				r.AgentCLI = "codex"
-			default:
-				r.AgentCLI = DefaultRootAgent
-				if r.Model == "" {
-					r.Model = DefaultRootModel
-				}
+	// Normalize AgentCLI & Model: root runs persist the default agy/gemini-4-neon-high tier
+	// explicitly so UI chips and historical rows stay self-describing; workers infer explicit
+	// model families, fill DefaultModel when agent is explicitly agy, and otherwise leave empty
+	// so project/global defaults (agy + gemini-4-neon-high) resolve cleanly at run time.
+	r.AgentCLI = strings.TrimSpace(r.AgentCLI)
+	r.Model = strings.TrimSpace(r.Model)
+	if r.AgentCLI == "" {
+		lm := strings.ToLower(r.Model)
+		switch {
+		case strings.HasPrefix(lm, "group/deepseek") || lm == "deepseek1214" || lm == "deepseek-flash-1214" || strings.HasPrefix(lm, "claude-"):
+			r.AgentCLI = "claude"
+		case strings.HasPrefix(lm, "gpt-"):
+			r.AgentCLI = "codex"
+		case strings.HasPrefix(lm, "gemini-"):
+			r.AgentCLI = DefaultAgent
+		case r.Depth == 0:
+			r.AgentCLI = DefaultRootAgent
+			if r.Model == "" {
+				r.Model = DefaultRootModel
 			}
-		} else if strings.EqualFold(r.AgentCLI, DefaultRootAgent) && r.Model == "" {
-			r.Model = DefaultRootModel
 		}
+	} else if strings.EqualFold(r.AgentCLI, DefaultAgent) && r.Model == "" {
+		r.Model = DefaultModel
 	}
 	if r.CreatedBy == "" {
 		r.CreatedBy = "human"

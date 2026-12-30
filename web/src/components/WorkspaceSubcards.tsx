@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 react、motion/react、lucide-react、../types、../lib/utils 及 ./ui 基础组件
+// [INPUT]: 依赖 react、motion/react、lucide-react、../types、../lib/turn-orchestration、../lib/utils 及 ./ui 基础组件
 // [OUTPUT]: 导出 WorkspaceWelcomeHero、TurnOutputCard 与 WorkspaceCollaborationSections 子视图组件
 // [POS]: web/src/components 的工作台内容卡片层，由 CenterWorkspace 组合装配
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -15,8 +15,11 @@ import {
   Radio,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Users,
 } from "lucide-react";
+
+import type { TurnOrchestrationSummary } from "../lib/turn-orchestration";
 
 import {
   fmtDur,
@@ -132,12 +135,16 @@ export function TurnOutputCard({
   durationMs,
   tokens,
   costUsd,
+  orchestration,
+  onSelectRun,
 }: {
   output?: string;
   error?: string;
   durationMs?: number;
   tokens: number;
   costUsd?: number;
+  orchestration?: TurnOrchestrationSummary;
+  onSelectRun?: (id: string) => void;
 }) {
   const lineCount = useMemo(
     () => (output ? output.split("\n").length : 0),
@@ -152,6 +159,49 @@ export function TurnOutputCard({
       transition={{ duration: 0.14 }}
       className="group rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] px-4 py-3.5"
     >
+      {orchestration && (
+        <div
+          data-testid="turn-orchestration-bar"
+          className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-[11.5px] text-[var(--muted-foreground)]"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            {orchestration.workerCount > 0 ? (
+              <Users className="h-3.5 w-3.5 shrink-0 text-[var(--purple)]" />
+            ) : orchestration.hostExecCount > 0 ? (
+              <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--amber)]" />
+            ) : (
+              <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--blue)]" />
+            )}
+            <span className="font-medium text-[var(--foreground)]">
+              {orchestration.headline}
+            </span>
+          </span>
+          {orchestration.peers.length > 0 && (
+            <span className="flex flex-wrap items-center gap-1">
+              {orchestration.peers.slice(0, 6).map((peer) => (
+                <button
+                  key={peer.id}
+                  type="button"
+                  data-testid={`turn-orchestration-peer-${peer.id}`}
+                  onClick={() => onSelectRun?.(peer.id)}
+                  className="inline-flex max-w-[140px] cursor-pointer items-center truncate rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                  title={`跳转到 ${peer.label}`}
+                >
+                  {peer.label}
+                </button>
+              ))}
+              {orchestration.peers.length > 6 && (
+                <span
+                  data-testid="turn-orchestration-peer-overflow"
+                  className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--subtle-foreground)]"
+                >
+                  +{orchestration.peers.length - 6}
+                </span>
+              )}
+            </span>
+          )}
+        </div>
+      )}
       {output && (
         <div className={collapsed ? "max-h-36 overflow-hidden opacity-80" : ""}>
           <MarkdownView content={output} />
@@ -290,10 +340,10 @@ export function WorkspaceCollaborationSections({
                         e.stopPropagation();
                         onSelectRun(c.id);
                       }}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-left text-[12px]"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 overflow-hidden text-left text-[12px]"
                     >
                       <StatusDot status={c.status} />
-                      <span className="shrink-0 font-medium text-[var(--foreground)]">
+                      <span className="max-w-[140px] shrink-0 truncate font-medium text-[var(--foreground)]">
                         {c.label || c.id}
                       </span>
                       {Array.isArray(c.turns) && c.turns.length > 1 && (

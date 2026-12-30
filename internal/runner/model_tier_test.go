@@ -46,9 +46,9 @@ func TestEffectiveAgentForRequest(t *testing.T) {
 			want: "codex",
 		},
 		{
-			name: "worker falls back to global claude",
+			name: "worker falls back to global agy",
 			req:  Request{Project: store.Project{}, Run: store.Run{Depth: 2}},
-			want: "claude",
+			want: "agy",
 		},
 		{
 			name: "worker explicit agent wins",
@@ -101,7 +101,19 @@ func TestAdaptModelForRequestHeterogeneousTiers(t *testing.T) {
 			want:  store.DefaultRootModel,
 		},
 		{
-			name:  "worker defaults to deepseek medium",
+			name:  "agy worker defaults to gemini-4-neon-high",
+			agent: "agy",
+			req:   Request{Project: store.Project{DefaultModel: "gemini-4-neon-high"}, Run: store.Run{Depth: 1, Label: "collector"}},
+			want:  "gemini-4-neon-high",
+		},
+		{
+			name:  "resumed legacy claude worker ignores migrated gemini project default",
+			agent: "claude",
+			req:   Request{Project: store.Project{DefaultModel: "gemini-4-neon-high"}, Run: store.Run{Depth: 1, Label: "collector"}},
+			want:  "group/deepseek1214[1m]#medium",
+		},
+		{
+			name:  "worker defaults to deepseek medium when explicitly on claude",
 			agent: "claude",
 			req:   Request{Project: store.Project{DefaultModel: "group/deepseek1214"}, Run: store.Run{Depth: 1, Label: "collector"}},
 			want:  "group/deepseek1214[1m]#medium",
@@ -204,5 +216,162 @@ func TestReadPeerTopicBindingPrefersMetaAndFallsBackToState(t *testing.T) {
 	agent2, warm2 := readPeerTopicBinding(peerHome, "ens-run_state_only")
 	if agent2 != "codex" || !warm2 {
 		t.Fatalf("expected codex + warm from state.json, got agent=%q warm=%v", agent2, warm2)
+	}
+}
+
+func TestPeerRunnerUnifiedAgyAndLegacyClaudeCompatibility(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	cfSkillDir := filepath.Join(fakeHome, ".gemini", "config", "skills", "cf-page")
+	if err := os.MkdirAll(cfSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfSkillPath := filepath.Join(cfSkillDir, "SKILL.md")
+	if err := os.WriteFile(cfSkillPath, []byte("---\nname: cf-page\ndisable-model-invocation: true\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake `peer` binary records CLI args, key env vars, and stdin prompt into capture files.
+	binDir := t.TempDir()
+	captureDir := t.TempDir()
+	peerScript := filepath.Join(binDir, "peer")
+	scriptBody := `#!/bin/sh
+set -eu
+out_dir="$CAPTURE_DIR"
+printf '%s\n' "$@" > "$out_dir/args.txt"
+cat > "$out_dir/stdin.txt"
+printf 'DELEGATE=%s\nSWARM_PHASE=%s\nWORKER_PROMPT=%s\nPEER_HOME=%s\n' \
+  "${ENSEMBLE_DELEGATE_MODE:-}" \
+  "${ENSEMBLE_SWARM_GATEWAY_MODE:-}" \
+  "${ENSEMBLE_WORKER_SYSTEM_PROMPT:+present}" \
+  "${PEER_HOME:-}" > "$out_dir/env.txt"
+echo "mock-peer-ok"
+`
+	if err := os.WriteFile(peerScript, []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CAPTURE_DIR", captureDir)
+
+	ensHome := t.TempDir()
+	workDir := t.TempDir()
+	migratedProj := store.Project{
+		Name:         "demo",
+		Path:         workDir,
+		DefaultAgent: store.DefaultAgent,
+		DefaultModel: store.DefaultModel,
+		SandboxMode:  store.SandboxWorktree,
+	}
+	pr := &PeerRunner{PeerBin: peerScript}
+
+	readCapture := func() (args, env, stdin string) {
+		t.Helper()
+		ab, err := os.ReadFile(filepath.Join(captureDir, "args.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		eb, err := os.ReadFile(filepath.Join(captureDir, "env.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb, err := os.ReadFile(filepath.Join(captureDir, "stdin.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(ab), string(eb), string(sb)
+	}
+
+	// Case 1: New depth=1 worker with empty AgentCLI/Model uses agy + gemini-4-neon-high & worker env.
+	resp, err := pr.Run(t.Context(), Request{
+		HomeDir: ensHome,
+		Project: migratedProj,
+		Run:     store.Run{ID: "run_w_agy", ParentRunID: "run_root", Depth: 1, Mode: store.RunModeSwarm, Label: "peer-1", Goal: "Inspect module"},
+		WorkDir: workDir,
+	})
+	if err != nil || resp.Output != "mock-peer-ok" {
+		t.Fatalf("case 1 PeerRunner.Run = (%q, %v)", resp.Output, err)
+	}
+	args, env, _ := readCapture()
+	if !strings.Contains(args, "--agent\nagy\n") || !strings.Contains(args, "--model\ngemini-4-neon-high\n") {
+		t.Fatalf("case 1 expected --agent agy --model gemini-4-neon-high, got:\n%s", args)
+	}
+	if !strings.Contains(env, "DELEGATE=\n") || !strings.Contains(env, "WORKER_PROMPT=present\n") || !strings.Contains(env, "PEER_HOME="+filepath.Join(ensHome, "peer")+"\n") {
+		t.Fatalf("case 1 unexpected env:\n%s", env)
+	}
+
+	// Case 2: Warm settled Swarm Gateway steered with `/cf-page` passes agy/gemini-4-neon-high + <SKILL> + approve lever.
+	gwTopicDir := filepath.Join(ensHome, "peer", "topics", "ens-run_gw_cf")
+	if err := os.MkdirAll(gwTopicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gwTopicDir, "meta"), []byte("agent=agy\nsession=sess-gw\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pr.Run(t.Context(), Request{
+		HomeDir:    ensHome,
+		Project:    migratedProj,
+		SwarmPhase: "settled",
+		Run: store.Run{
+			ID:    "run_gw_cf",
+			Depth: 0,
+			Mode:  store.RunModeSwarm,
+			Goal:  "audit",
+			Turns: []store.RunTurn{{Seq: 2, CreatedBy: "human", Prompt: "/cf-page"}},
+		},
+		WorkDir: workDir,
+	}); err != nil {
+		t.Fatalf("case 2 PeerRunner.Run err: %v", err)
+	}
+	args, env, stdin := readCapture()
+	if !strings.Contains(args, "--agent\nagy\n") || !strings.Contains(args, "--model\ngemini-4-neon-high\n") {
+		t.Fatalf("case 2 expected agy/gemini-4-neon-high, got:\n%s", args)
+	}
+	if !strings.Contains(env, "DELEGATE=1\n") || !strings.Contains(env, "SWARM_PHASE=settled\n") {
+		t.Fatalf("case 2 unexpected env:\n%s", env)
+	}
+	if !strings.Contains(stdin, cfSkillPath+"</SKILL>") || !strings.Contains(stdin, "ensemble approve --category external_write") {
+		t.Fatalf("case 2 stdin missing <SKILL> or approve lever:\n%s", stdin)
+	}
+
+	// Case 3: Resumed legacy warm claude worker topic on migrated agy/gemini project keeps claude + deepseek1214.
+	legacyTopicDir := filepath.Join(ensHome, "peer", "topics", "ens-run_old_claude")
+	if err := os.MkdirAll(legacyTopicDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyTopicDir, "meta"), []byte("agent=claude\nsession=sess-legacy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pr.Run(t.Context(), Request{
+		HomeDir: ensHome,
+		Project: migratedProj,
+		Run: store.Run{
+			ID:          "run_old_claude",
+			ParentRunID: "run_root",
+			Depth:       1,
+			Mode:        store.RunModeSwarm,
+			Label:       "peer-2",
+			Goal:        "continue legacy task",
+			Turns:       []store.RunTurn{{Seq: 2, CreatedBy: "followup-wave", Prompt: "check edge case"}},
+		},
+		WorkDir: workDir,
+	}); err != nil {
+		t.Fatalf("case 3 PeerRunner.Run err: %v", err)
+	}
+	args, _, _ = readCapture()
+	if !strings.Contains(args, "--agent\nclaude\n") || !strings.Contains(args, "--model\ngroup/deepseek1214[1m]#medium\n") {
+		t.Fatalf("case 3 legacy claude topic must keep claude + deepseek (never gemini), got:\n%s", args)
+	}
+
+	// Case 4: Explicit agy xhigh worker keeps gemini-4-neon-xhigh verbatim without synthetic effort suffix.
+	if _, err := pr.Run(t.Context(), Request{
+		HomeDir: ensHome,
+		Project: migratedProj,
+		Run:     store.Run{ID: "run_w_xhigh", ParentRunID: "run_root", Depth: 1, Mode: store.RunModeTeam, Label: "auditor", AgentCLI: "agy", Model: "gemini-4-neon-xhigh", Goal: "deep audit"},
+		WorkDir: workDir,
+	}); err != nil {
+		t.Fatalf("case 4 PeerRunner.Run err: %v", err)
+	}
+	args, _, _ = readCapture()
+	if !strings.Contains(args, "--agent\nagy\n") || !strings.Contains(args, "--model\ngemini-4-neon-xhigh\n") {
+		t.Fatalf("case 4 expected agy + gemini-4-neon-xhigh verbatim, got:\n%s", args)
 	}
 }

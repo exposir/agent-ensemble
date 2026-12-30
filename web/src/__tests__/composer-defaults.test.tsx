@@ -3,9 +3,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ComposerBar } from "../components/ComposerBar";
+import {
+  isGenericSwarmLabel,
+  runDisplayTitle,
+  stripSwarmGoalBoilerplate,
+} from "../lib/run-display";
 import { runAgentLabel, runModelLabel } from "../lib/utils";
-import { useEnsembleStore } from "../store/use-ensemble-store";
-import type { Project } from "../types";
+import {
+  DEFAULT_TOPOLOGY_PREFS,
+  useEnsembleStore,
+} from "../store/use-ensemble-store";
+import type { Project, Run } from "../types";
 
 const project: Project = {
   id: "proj_1",
@@ -53,7 +61,13 @@ describe("Composer defaults and legacy model migration", () => {
       composerModelVersion: 2,
       runMode: "team",
       swarmWorkers: 0,
+      swarmDeliver: "gateway",
+      swarmWakeWorkers: 1,
       sandboxMode: "",
+      topologyPrefs: { ...DEFAULT_TOPOLOGY_PREFS },
+      boardScope: "session",
+      archivedOpen: false,
+      composerDrafts: {},
       verifyOpen: false,
       verifyCmd: "",
       composerMode: "goal",
@@ -108,7 +122,7 @@ describe("Composer defaults and legacy model migration", () => {
     fireEvent.click(screen.getByTitle("推理模型"));
     const neonOption = screen
       .getAllByRole("option")
-      .find((opt) => opt.textContent?.includes("高阶推理主控/入口"));
+      .find((opt) => opt.textContent?.includes("高阶推理统一默认"));
     expect(neonOption).toBeTruthy();
     fireEvent.click(neonOption!);
     expect(useEnsembleStore.getState().model).toBe("gemini-4-neon-high");
@@ -167,12 +181,295 @@ describe("Composer defaults and legacy model migration", () => {
     expect(persisted.composerModelVersion).toBe(2);
   });
 
-  it("displays layered agent and model fallbacks by run depth", () => {
+  it("displays unified agy / gemini-4-neon-high defaults across all run depths", () => {
     expect(runAgentLabel({ depth: 0 })).toBe("agy");
-    expect(runAgentLabel({ depth: 1 })).toBe("claude");
+    expect(runAgentLabel({ depth: 1 })).toBe("agy");
+    expect(runAgentLabel({ depth: 1, model: "group/deepseek1214" })).toBe("claude");
     expect(runAgentLabel({ depth: 0, agent_cli: "claude" })).toBe("claude");
     expect(runModelLabel({ depth: 0 })).toBe("gemini-4-neon-high");
-    expect(runModelLabel({ depth: 1 })).toBe("group/deepseek1214");
+    expect(runModelLabel({ depth: 1 })).toBe("gemini-4-neon-high");
+    expect(runModelLabel({ depth: 1, agent_cli: "claude" })).toBe("group/deepseek1214");
     expect(runModelLabel({ depth: 0, model: "gpt-5.4" })).toBe("gpt-5.4");
+  });
+
+  it("remembers swarm deliver mode and wake workers when switching between swarm sessions", async () => {
+    const mkSwarmRun = (id: string, label: string): Run => ({
+      id,
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm",
+      label,
+      goal: label,
+      status: "done",
+      priority: 70,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: "2026-12-28T00:00:00Z",
+      updated_at: "2026-12-28T00:00:00Z",
+    });
+    const swarmA = mkSwarmRun("run_swarm_a", "蜂群 A");
+    const swarmB = mkSwarmRun("run_swarm_b", "蜂群 B");
+
+    useEnsembleStore.setState({
+      composerMode: "lead",
+      selectedRunId: swarmA.id,
+      overview: {
+        ...useEnsembleStore.getState().overview,
+        runs: [swarmA, swarmB],
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/steer") && init?.method === "POST") {
+        return { ok: true, status: 200, json: async () => swarmB };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { rerender } = render(
+      <ComposerBar curRun={swarmA} curProj={project} onRefresh={vi.fn()} />,
+    );
+
+    fireEvent.click(screen.getByTestId("composer-swarm-deliver-blackboard"));
+    fireEvent.click(screen.getByTestId("composer-swarm-wake-all"));
+    expect(useEnsembleStore.getState().swarmDeliver).toBe("blackboard");
+    expect(useEnsembleStore.getState().swarmWakeWorkers).toBe(-1);
+
+    // Switch to another settled swarm session: previous choice stays intact.
+    useEnsembleStore.setState({ selectedRunId: swarmB.id });
+    rerender(<ComposerBar curRun={swarmB} curProj={project} onRefresh={vi.fn()} />);
+
+    expect(screen.getByTestId("composer-swarm-deliver-blackboard")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    const area = screen.getByPlaceholderText(/向共享黑板投递新任务/);
+    fireEvent.change(area, { target: { value: "全队继续核对边缘场景" } });
+    fireEvent.keyDown(area, { key: "Enter" });
+
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u) === "/api/runs/run_swarm_b/steer"),
+      ).toBe(true),
+    );
+    const steerCall = fetchMock.mock.calls.find(
+      ([u]) => String(u) === "/api/runs/run_swarm_b/steer",
+    )!;
+    expect(JSON.parse(String((steerCall[1] as RequestInit).body))).toEqual({
+      message: "全队继续核对边缘场景",
+      deliver: "blackboard",
+      wake_workers: -1,
+    });
+  });
+
+  it("persists swarmDeliver and swarmWakeWorkers and normalizes invalid persisted values", () => {
+    const merge = useEnsembleStore.persist.getOptions().merge!;
+    const partialize = useEnsembleStore.persist.getOptions()
+      .partialize as unknown as (
+      s: ReturnType<typeof useEnsembleStore.getState>,
+    ) => Record<string, unknown>;
+    const current = useEnsembleStore.getState();
+
+    const persisted = partialize({
+      ...current,
+      swarmDeliver: "blackboard",
+      swarmWakeWorkers: 2,
+    });
+    expect(persisted.swarmDeliver).toBe("blackboard");
+    expect(persisted.swarmWakeWorkers).toBe(2);
+
+    const validMerged = merge(
+      { swarmDeliver: "blackboard", swarmWakeWorkers: -1 },
+      current,
+    );
+    expect(validMerged.swarmDeliver).toBe("blackboard");
+    expect(validMerged.swarmWakeWorkers).toBe(-1);
+
+    const invalidMerged = merge(
+      {
+        swarmDeliver: "invalid" as unknown as "gateway",
+        swarmWakeWorkers: 99,
+      },
+      current,
+    );
+    expect(invalidMerged.swarmDeliver).toBe("gateway");
+    expect(invalidMerged.swarmWakeWorkers).toBe(1);
+
+    const nanMerged = merge(
+      {
+        swarmDeliver: undefined,
+        swarmWakeWorkers: Number.NaN,
+      },
+      current,
+    );
+    expect(nanMerged.swarmDeliver).toBe("gateway");
+    expect(nanMerged.swarmWakeWorkers).toBe(1);
+  });
+
+  it("persists sandboxMode, topologyPrefs, boardScope, archivedOpen, and selection while normalizing invalid values and excluding composerDrafts", () => {
+    const merge = useEnsembleStore.persist.getOptions().merge!;
+    const partialize = useEnsembleStore.persist.getOptions()
+      .partialize as unknown as (
+      s: ReturnType<typeof useEnsembleStore.getState>,
+    ) => Record<string, unknown>;
+    const current = useEnsembleStore.getState();
+
+    const persisted = partialize({
+      ...current,
+      sandboxMode: "readonly",
+      topologyPrefs: {
+        ...DEFAULT_TOPOLOGY_PREFS,
+        visualMode: "swimlane",
+        scope: "all",
+        projectOnly: true,
+        showMinimap: false,
+        drawerExpanded: true,
+        drawerWidth: 620,
+      },
+      boardScope: "workspace",
+      archivedOpen: true,
+      selectedProjId: "proj_1",
+      selectedRunId: "run_1",
+      composerDrafts: { "lead:run_1": "memory-only draft" },
+    });
+
+    expect(persisted.sandboxMode).toBe("readonly");
+    expect(persisted.topologyPrefs).toMatchObject({
+      visualMode: "swimlane",
+      scope: "all",
+      projectOnly: true,
+      showMinimap: false,
+      drawerExpanded: true,
+      drawerWidth: 620,
+    });
+    expect(persisted.boardScope).toBe("workspace");
+    expect(persisted.archivedOpen).toBe(true);
+    expect(persisted.selectedProjId).toBe("proj_1");
+    expect(persisted.selectedRunId).toBe("run_1");
+    expect("composerDrafts" in persisted).toBe(false);
+
+    // Valid values merge cleanly and selectedRunId sets composerMode to lead
+    const validMerged = merge(persisted, current);
+    expect(validMerged.sandboxMode).toBe("readonly");
+    expect(validMerged.topologyPrefs.visualMode).toBe("swimlane");
+    expect(validMerged.topologyPrefs.drawerWidth).toBe(620);
+    expect(validMerged.boardScope).toBe("workspace");
+    expect(validMerged.archivedOpen).toBe(true);
+    expect(validMerged.selectedRunId).toBe("run_1");
+    expect(validMerged.composerMode).toBe("lead");
+
+    // Invalid persisted values normalize safely to defaults
+    const invalidMerged = merge(
+      {
+        sandboxMode: "unsafe-shell" as unknown as "",
+        topologyPrefs: {
+          visualMode: "3d" as unknown as "dag",
+          scope: "galaxy" as unknown as "focused",
+          projectOnly: "yes" as unknown as boolean,
+          showMinimap: 0 as unknown as boolean,
+          showDispatchEdges: null as unknown as boolean,
+          showPeerMailEdges: undefined as unknown as boolean,
+          showTaskEdges: false,
+          showConvergeEdges: "no" as unknown as boolean,
+          drawerExpanded: 1 as unknown as boolean,
+          drawerWidth: 9999,
+        },
+        boardScope: "invalid" as unknown as "session",
+        archivedOpen: "true" as unknown as boolean,
+        selectedProjId: "   ",
+        selectedRunId: 42 as unknown as string,
+      },
+      current,
+    );
+    expect(invalidMerged.sandboxMode).toBe("");
+    expect(invalidMerged.topologyPrefs).toEqual({
+      ...DEFAULT_TOPOLOGY_PREFS,
+      showTaskEdges: false,
+    });
+    expect(invalidMerged.boardScope).toBe("session");
+    expect(invalidMerged.archivedOpen).toBe(false);
+    expect(invalidMerged.selectedProjId).toBeNull();
+    expect(invalidMerged.selectedRunId).toBeNull();
+  });
+
+  it("evicts composerDrafts FIFO beyond 32 buckets and cleans up cleared entries", () => {
+    const { setComposerDraft, clearComposerDraft } = useEnsembleStore.getState();
+    for (let i = 1; i <= 35; i += 1) {
+      setComposerDraft(`lead:run_${i}`, `draft ${i}`);
+    }
+    const drafts = useEnsembleStore.getState().composerDrafts;
+    const keys = Object.keys(drafts);
+    expect(keys).toHaveLength(32);
+    expect("lead:run_1" in drafts).toBe(false);
+    expect("lead:run_2" in drafts).toBe(false);
+    expect("lead:run_3" in drafts).toBe(false);
+    expect(drafts["lead:run_4"]).toBe("draft 4");
+    expect(drafts["lead:run_35"]).toBe("draft 35");
+
+    clearComposerDraft("lead:run_35");
+    expect("lead:run_35" in useEnsembleStore.getState().composerDrafts).toBe(false);
+  });
+
+  it("cleans generic swarm labels and Leaderless Peer Swarm Mission boilerplate", () => {
+    expect(isGenericSwarmLabel("无组长蜂群（网关自动编队）")).toBe(true);
+    expect(isGenericSwarmLabel("无组长蜂群 (3工蜂)")).toBe(true);
+    expect(isGenericSwarmLabel("无组长蜂群 (2工蜂 · 自动)")).toBe(true);
+    expect(isGenericSwarmLabel("自定义蜂群标题")).toBe(false);
+
+    expect(
+      stripSwarmGoalBoilerplate(
+        "Leaderless Peer Swarm Mission (3 equal peers, NO Lead):\n分析并发锁竞争\n附带基准报告\n\nCheck `ensemble task list`, atomically claim an open task.",
+      ),
+    ).toBe("分析并发锁竞争");
+
+    const mkRun = (overrides: Partial<Run>): Run => ({
+      id: "run_x",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "swarm",
+      label: "",
+      goal: "",
+      status: "running",
+      priority: 50,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: "2026-12-28T00:00:00Z",
+      updated_at: "2026-12-28T00:00:00Z",
+      ...overrides,
+    });
+
+    expect(
+      runDisplayTitle(
+        mkRun({ label: "无组长蜂群 (3工蜂)", goal: "重构拓扑缓存层" }),
+      ),
+    ).toBe("重构拓扑缓存层");
+    expect(
+      runDisplayTitle(
+        mkRun({ label: "核心架构审计", goal: "很长的目标正文" }),
+      ),
+    ).toBe("核心架构审计");
+    expect(
+      runDisplayTitle(
+        mkRun({
+          id: "run_p1",
+          parent_run_id: "run_x",
+          depth: 1,
+          label: "peer-1",
+          goal: "Leaderless Peer Swarm Mission (2 equal peers, NO Lead):\n核验边界单测\n\nCheck `ensemble task list`",
+        }),
+      ),
+    ).toBe("peer-1 · 核验边界单测");
   });
 });

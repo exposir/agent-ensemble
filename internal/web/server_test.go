@@ -964,3 +964,110 @@ func TestEmptyCollectionEndpointsReturnJSONArray(t *testing.T) {
 		}
 	}
 }
+
+func TestWebAPIUnifiedAgyNeonHighDefaults(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	srv := NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. POST /api/projects without agent/model defaults to agy + gemini-4-neon-high.
+	projRes, err := postWithCSRF(ts.URL+"/api/projects", "application/json",
+		bytes.NewBufferString(`{"name":"agy-all","path":"`+t.TempDir()+`","sandbox_mode":"readonly"}`))
+	if err != nil || projRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/projects failed: resp=%v err=%v", projRes, err)
+	}
+	var proj store.Project
+	if err := json.NewDecoder(projRes.Body).Decode(&proj); err != nil {
+		t.Fatal(err)
+	}
+	projRes.Body.Close()
+	if proj.DefaultAgent != store.DefaultAgent || proj.DefaultModel != store.DefaultModel {
+		t.Fatalf("project defaults = (%q, %q), want (agy, gemini-4-neon-high)", proj.DefaultAgent, proj.DefaultModel)
+	}
+
+	// 2. POST /api/runs (swarm with 2 workers, omitted agent/model) persists agy + gemini-4-neon-high on root and all workers.
+	swarmRes, err := postWithCSRF(ts.URL+"/api/runs", "application/json",
+		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","mode":"swarm","workers":2,"goal":"Audit A and B"}`))
+	if err != nil || swarmRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/runs swarm failed: resp=%v err=%v", swarmRes, err)
+	}
+	var swarmRoot store.Run
+	if err := json.NewDecoder(swarmRes.Body).Decode(&swarmRoot); err != nil {
+		t.Fatal(err)
+	}
+	swarmRes.Body.Close()
+	if swarmRoot.AgentCLI != "agy" || swarmRoot.Model != "gemini-4-neon-high" {
+		t.Fatalf("swarm root = (%q, %q), want (agy, gemini-4-neon-high)", swarmRoot.AgentCLI, swarmRoot.Model)
+	}
+	peers, err := st.ListTeamPeers(context.Background(), swarmRoot.ID)
+	if err != nil || len(peers) != 3 {
+		t.Fatalf("expected root + 2 workers, got %d err=%v", len(peers), err)
+	}
+	for _, p := range peers {
+		if p.AgentCLI != "agy" || p.Model != "gemini-4-neon-high" {
+			t.Fatalf("swarm member %s (depth=%d) = (%q, %q), want (agy, gemini-4-neon-high)", p.Label, p.Depth, p.AgentCLI, p.Model)
+		}
+	}
+
+	// 3. POST /api/runs (team, omitted agent/model) persists agy + gemini-4-neon-high on root.
+	teamRes, err := postWithCSRF(ts.URL+"/api/runs", "application/json",
+		bytes.NewBufferString(`{"project_id":"`+proj.ID+`","mode":"team","goal":"Lead team check"}`))
+	if err != nil || teamRes.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/runs team failed: resp=%v err=%v", teamRes, err)
+	}
+	var teamRoot store.Run
+	if err := json.NewDecoder(teamRes.Body).Decode(&teamRoot); err != nil {
+		t.Fatal(err)
+	}
+	teamRes.Body.Close()
+	if teamRoot.AgentCLI != "agy" || teamRoot.Model != "gemini-4-neon-high" {
+		t.Fatalf("team root = (%q, %q), want (agy, gemini-4-neon-high)", teamRoot.AgentCLI, teamRoot.Model)
+	}
+}
+
+func TestWebAPIOverviewBootIDHeader(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{}, log.New(io.Discard, "", 0))
+	srv1 := NewServer(st, d)
+	ts1 := httptest.NewServer(srv1.Handler())
+	defer ts1.Close()
+
+	getBootID := func(url string) string {
+		t.Helper()
+		resp, err := http.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", url, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d, want 200", url, resp.StatusCode)
+		}
+		return strings.TrimSpace(resp.Header.Get("X-Ensemble-Boot-ID"))
+	}
+
+	id1a := getBootID(ts1.URL + "/api/overview")
+	id1b := getBootID(ts1.URL + "/api/overview?slim=1")
+	if id1a == "" || id1a != id1b {
+		t.Fatalf("expected stable non-empty X-Ensemble-Boot-ID on same Server, got %q and %q", id1a, id1b)
+	}
+
+	srv2 := NewServer(st, d)
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	id2 := getBootID(ts2.URL + "/api/overview?slim=1")
+	if id2 == "" || id2 == id1a {
+		t.Fatalf("expected distinct non-empty X-Ensemble-Boot-ID across Server instances, got srv1=%q srv2=%q", id1a, id2)
+	}
+}

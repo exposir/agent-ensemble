@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 react、motion/react、../lib/api、../lib/attachments、../lib/utils、../store/use-ensemble-store 及 WorkspaceSubcards / ComposerBar / LiveStreamCard 等子组件
-// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor 系统自动唤醒判定、summarizeSystemWakePrompt 摘要、extractWrappedHumanPrompt 忙时入箱人类消息拆壳、内联附件渲染与多轮协作工作台容器组件（系统唤醒上下文默认折叠，归档家族完整只读视图，轮次元信息按深度回落展示默认 Agent/模型）
-// [POS]: web/src/components 的工作台中央主视图，承载选中会话的按需 Gzip 懒加载、归档家族成员与历史任务黑板注入、多轮时间线（人类轮次默认展开、系统唤醒紧凑折叠可展开）、附件缩略图与差异落地，主滚动区收口横向溢流
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/*、../store/use-ensemble-store、./useWorkspaceScroll 及工作台子组件
+// [OUTPUT]: 导出 CenterWorkspace 主对话、isSystemWakeActor、summarizeSystemWakePrompt、extractWrappedHumanPrompt 与多轮协作工作台容器组件
+// [POS]: web/src/components 的工作台中央主视图，承载选中会话按需 Gzip 懒加载、滚动状态机接入、多轮对话流、附件缩略图与差异落地，主滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -24,6 +24,7 @@ import {
   isSystemWakeActor,
   summarizeSystemWakePrompt,
 } from "../lib/turn-prompts";
+import { deriveTurnOrchestration } from "../lib/turn-orchestration";
 import {
   useEnsembleStore,
   useSelectedRunFamily,
@@ -35,12 +36,13 @@ import {
   FollowupTimelineCard,
   deriveActiveWaveData,
 } from "./ActiveWaveSection";
-import { ApprovalCard } from "./ApprovalCard";
+import { ApprovalAuditList } from "./ApprovalCard";
 import { ComposerBar } from "./ComposerBar";
 import { LiveStreamCard } from "./LiveStreamCard";
 import { TeamTaskBoardCard } from "./TeamTaskBoardCard";
 import { DialogFrame } from "./ui/dialogs";
 import { Badge, Button, Textarea } from "./ui/primitives";
+import { useWorkspaceScroll } from "./useWorkspaceScroll";
 import {
   TurnOutputCard,
   WorkspaceCollaborationSections,
@@ -67,7 +69,6 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const pushToast = useToastStore((s) => s.pushToast);
 
   const [draftSeed, setDraftSeed] = useState("");
-  const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [expandedSystemPrompts, setExpandedSystemPrompts] = useState<
     Record<string, boolean>
   >({});
@@ -76,9 +77,6 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   const [mailBody, setMailBody] = useState("");
   const [mailSending, setMailSending] = useState(false);
   const [unarchiving, setUnarchiving] = useState(false);
-
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const stickBottomRef = useRef(true);
 
   const archivedRootSelected = useMemo(
     () =>
@@ -285,48 +283,46 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
     ];
   }, [curRun]);
 
-  const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickBottomRef.current = dist < 96;
-    setShowJumpBottom(dist > 220);
-  }, []);
-
-  const scrollToBottom = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-    stickBottomRef.current = true;
-    setShowJumpBottom(false);
-  }, []);
-
   const waveData = useMemo(
     () => deriveActiveWaveData(curRun, childRuns, turns, teamPosts, teamTasks),
     [curRun, childRuns, turns, teamPosts, teamTasks],
   );
-  const {
-    activeChildRuns,
-    followupsBeforeTurn,
-    followupBoardPosts,
-    activeWaveTasks,
-    latestWavePosts,
-    show: showActiveWaveSection,
-  } = waveData;
+  const turnOrchestrations = useMemo(
+    () => (curRun ? turns.map((turn, turnIndex) => deriveTurnOrchestration({ curRun, turn, turnIndex, turns, childRuns, teamTasks, teamPosts, approvals: runApprovals, allFamilyRuns: teamMembers })) : []),
+    [curRun, turns, childRuns, teamTasks, teamPosts, runApprovals, teamMembers],
+  );
+  const { activeChildRuns, followupsBeforeTurn, followupBoardPosts, activeWaveTasks, latestWavePosts, show: showActiveWaveSection } = waveData;
+
+  const isLiveOrPending = Boolean(
+    curRun &&
+      ((!isTerminalStatus(curRun.status) && curRun.status !== "idle") ||
+        activeChildRuns.length > 0 ||
+        runApprovals.some((a) => a.status === "pending")),
+  );
+  const hydrated = Boolean(
+    !curRun || familyDetail || fullRunsById[curRun.id] ||
+      !((curRun.output || "").endsWith("...") || (curRun.goal || "").endsWith("...") ||
+        (curRun.turns || []).some((t) => (t.output || "").endsWith("...") || (t.prompt || "").endsWith("..."))),
+  );
+  const lastTurn = turns[turns.length - 1];
+  const lastTurnOutputLen = (lastTurn?.output?.length || 0) + (lastTurn?.error?.length || 0);
+  let latestAnchorTurnIdx = turns.length - 1;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].output || turns[i].error) { latestAnchorTurnIdx = i; break; }
+  }
+
+  const { scrollRef, contentRef, latestTurnRef, showJumpBottom, handleScroll, scrollToBottom, onMessageSent } =
+    useWorkspaceScroll({
+      runId: curRun?.id,
+      isLiveOrPending,
+      isMultiTurn: turns.length > 1,
+      hydrated,
+      contentDeps: [turns.length, followupBoardPosts.length, activeChildRuns.length, curRun?.status, lastTurnOutputLen],
+    });
 
   useEffect(() => {
     setMailTarget(null);
-    stickBottomRef.current = true;
-    setShowJumpBottom(false);
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
   }, [curRun?.id]);
-
-  useEffect(() => {
-    if (!stickBottomRef.current || !scrollRef.current) return;
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [turns.length, followupBoardPosts.length, activeChildRuns.length, curRun?.status]);
 
   const handleSendDirectPeerMail = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -350,6 +346,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
       );
       setMailTarget(null);
       setMailBody("");
+      onMessageSent();
       onRefresh();
     } catch (err) {
       pushToast(`发送失败: ${(err as Error).message}`, "red");
@@ -396,11 +393,18 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
   return (
     <main className="relative flex h-full min-w-0 flex-1 flex-col bg-[var(--background)]">
       <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="flex-1 overflow-x-hidden overflow-y-auto px-5 py-6"
+        data-testid="workspace-scroll-viewport"
+        className="relative min-h-0 flex-1"
       >
-        <div className="mx-auto flex w-full max-w-[820px] flex-col gap-4">
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="h-full overflow-x-hidden overflow-y-auto px-5 py-6"
+        >
+        <div
+          ref={contentRef}
+          className="mx-auto flex w-full max-w-[820px] flex-col gap-4"
+        >
           {!curRun ? (
             <WorkspaceWelcomeHero
               curProj={curProj}
@@ -482,7 +486,10 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                     {priorFollowups.map((fp) => (
                       <FollowupTimelineCard key={fp.seq} post={fp} />
                     ))}
-                    <div className="ml-auto w-full max-w-[86%] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-4 py-3">
+                    <div
+                      ref={idx === latestAnchorTurnIdx ? latestTurnRef : undefined}
+                      className="ml-auto w-full max-w-[86%] rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-4 py-3"
+                    >
                       <div
                         data-testid={`turn-meta-${seq}`}
                         className="mb-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[var(--subtle-foreground)]"
@@ -650,6 +657,8 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         durationMs={t.duration_ms}
                         tokens={turnToks}
                         costUsd={t.cost_usd}
+                        orchestration={turnOrchestrations[idx]}
+                        onSelectRun={selectRun}
                       />
                     )}
                   </React.Fragment>
@@ -672,13 +681,11 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                 />
               )}
 
-              {runApprovals.map((apr) => (
-                <ApprovalCard
-                  key={apr.id}
-                  approval={apr}
-                  onDecided={onRefresh}
-                />
-              ))}
+              <ApprovalAuditList
+                approvals={runApprovals}
+                onDecided={onRefresh}
+                mode="summary"
+              />
 
               {isManagedWorktree(curRun) && !curRun.archived_at && (
                 <WorktreeDiffCard run={curRun} onRefresh={onRefresh} />
@@ -686,24 +693,31 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
             </motion.div>
           )}
         </div>
-      </div>
+        </div>
 
-      <AnimatePresence>
-        {showJumpBottom && (
-          <motion.button
-            type="button"
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
-            transition={{ duration: 0.14 }}
-            onClick={scrollToBottom}
-            className="absolute right-7 bottom-[118px] z-20 inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-3 text-[11.5px] font-medium text-[var(--foreground)] shadow-[0_8px_24px_rgba(0,0,0,0.4)] transition-colors hover:bg-[var(--surface-hover)]"
-          >
-            <ArrowDown className="h-3.5 w-3.5" />
-            回到底部
-          </motion.button>
-        )}
-      </AnimatePresence>
+        <AnimatePresence>
+          {showJumpBottom && (
+            <motion.div
+              key="jump-to-bottom"
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: 8 }}
+              transition={{ duration: 0.14 }}
+              className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center"
+            >
+              <button
+                type="button"
+                data-testid="jump-to-bottom-btn"
+                onClick={scrollToBottom}
+                className="pointer-events-auto inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)]/88 px-3.5 text-[11.5px] font-medium text-[var(--foreground)] shadow-[0_8px_24px_rgba(0,0,0,0.32)] backdrop-blur-md transition-colors hover:bg-[var(--surface-hover)]"
+              >
+                <ArrowDown className="h-3.5 w-3.5" />
+                回到底部
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
 
       {curRun?.archived_at ? (
         <div
@@ -728,6 +742,7 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
           curProj={curProj}
           draftSeed={draftSeed}
           onDraftConsumed={() => setDraftSeed("")}
+          onMessageSent={onMessageSent}
           onRefresh={onRefresh}
         />
       )}

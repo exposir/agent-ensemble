@@ -23,7 +23,7 @@ import {
   type Run,
   type TeamTask,
 } from "../shared/contracts";
-import { isActiveStatus } from "../shared/helpers";
+import { formatRunDisplayTitle, isActiveStatus } from "../shared/helpers";
 
 export const ENSEMBLE_OVERVIEW_KEY = ["ensemble", "overview"] as const;
 export const ENSEMBLE_RUN_PREFIX = ["ensemble", "run"] as const;
@@ -429,7 +429,7 @@ export function useEnsembleActions() {
   const createRun = useMutation<CreateRunOutput, Error, CreateRunInput>({
     mutationFn: (input) => fetchCreateRun(input),
     onSuccess: (result) => {
-      toast.show(`已创建会话 ${result.run.label || result.run.id}`, { variant: "success" });
+      toast.show(`已创建会话 ${formatRunDisplayTitle(result.run)}`, { variant: "success" });
       invalidateOverview();
       void queryClient.invalidateQueries({ queryKey: ensembleRunKey(result.run.id) });
     },

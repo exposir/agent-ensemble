@@ -371,7 +371,7 @@ func TestDecentralizedPeerMailboxTaskBoardAndNaturalQuiescence(t *testing.T) {
 				return runner.Response{Output: "seeded tasks and spawned peer-a & peer-b"}, nil
 			}
 			// Turn 2: woken automatically by team-quiesced after peers finished all tasks & direct debate!
-			if strings.Contains(runner.ActiveTurnPrompt(req.Run), "All teammates are now idle") {
+			if strings.Contains(runner.ActiveTurnPrompt(req.Run), "All teammates are idle") {
 				leadGotQuiescence = true
 			}
 			return runner.Response{Output: "verified peer findings and closing cleanly"}, nil
@@ -748,6 +748,90 @@ func TestPendingApprovalNotifiedSetPrunesDecidedEntries(t *testing.T) {
 	d.approvalMu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected notified pending approval map pruned after decision, got %d entries", remaining)
+	}
+}
+
+func TestDaemonAutoHostExecRestoresRunningImmediatelyWhileExecuting(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "slow-host-exec", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Depth: 0, Mode: store.RunModeSwarm, Goal: "gw", Status: store.RunPending})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimNextRun(ctx, "daemon-live")
+	if err != nil || claimed == nil || claimed.ID != root.ID {
+		t.Fatalf("ClaimNextRun = %+v err=%v", claimed, err)
+	}
+	if err := st.UpdateRunStatus(ctx, root.ID, store.RunRunning, "", "", "", "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetApprovalMode(ctx, store.ApprovalModeAuto); err != nil {
+		t.Fatal(err)
+	}
+	d := New(st, runner.NewShellRunner(), Config{MaxGlobal: 2}, log.New(io.Discard, "", 0))
+	events := d.Broker().Subscribe()
+	defer d.Broker().Unsubscribe(events)
+
+	apr, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		RunID:     root.ID,
+		Category:  "external_write",
+		Title:     "Slow deploy",
+		ExecCmd:   "sleep 0.35 && echo DEPLOY_DONE",
+		ExecDir:   proj.Path,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetRun(ctx, root.ID); got.Status != store.RunWaitingApproval {
+		t.Fatalf("expected waiting_approval immediately after CreateApproval, got %s", got.Status)
+	}
+
+	d.ProcessAutoApprovals(ctx)
+	// Immediately after ProcessAutoApprovals (while `sleep 0.35` is still executing on host!),
+	// run must ALREADY be back to `running` (NOT stuck on `waiting_approval`) and emit `run.updated`.
+	gotMid, _ := st.GetRun(ctx, root.ID)
+	if gotMid.Status != store.RunRunning {
+		t.Fatalf("expected run back to running during slow host exec, got %s", gotMid.Status)
+	}
+	midApr, _ := st.GetApproval(ctx, apr.ID)
+	if midApr.Status != store.ApprovalApproved || midApr.DecidedAt != nil {
+		t.Fatalf("expected approval in-flight (approved, nil DecidedAt), got %+v", midApr)
+	}
+	midEvents := drainBrokerEvents(events)
+	sawRunningEvent := false
+	for _, ev := range midEvents {
+		if ev.Type == "run.updated" && ev.RefID == root.ID && ev.Run != nil && ev.Run.Status == store.RunRunning {
+			sawRunningEvent = true
+		}
+	}
+	if !sawRunningEvent {
+		t.Fatalf("expected immediate run.updated SSE with status=running, got %+v", midEvents)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, gerr := st.GetApproval(ctx, apr.ID)
+		if gerr == nil && cur.DecidedAt != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	finalApr, _ := st.GetApproval(ctx, apr.ID)
+	if finalApr.DecidedAt == nil || !strings.Contains(finalApr.ExecOutput, "DEPLOY_DONE") {
+		t.Fatalf("expected finalized host exec output, got %+v", finalApr)
+	}
+	finalRun, _ := st.GetRun(ctx, root.ID)
+	if finalRun.Status != store.RunRunning || finalRun.ClaimedBy != "daemon-live" {
+		t.Fatalf("expected live run to remain running after host exec completes, got status=%s claimed=%q", finalRun.Status, finalRun.ClaimedBy)
 	}
 }
 

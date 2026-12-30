@@ -8,8 +8,8 @@ import "time"
 
 const (
 	DefaultRunner    = "peer"
-	DefaultAgent     = "claude"
-	DefaultModel     = "group/deepseek1214"
+	DefaultAgent     = "agy"
+	DefaultModel     = "gemini-4-neon-high"
 	DefaultRootAgent = "agy"
 	DefaultRootModel = "gemini-4-neon-high"
 )

@@ -145,7 +145,7 @@ Usage:
 
 Workspace & Host:
   init                                        Initialize ~/.ensemble SQLite WAL store
-  project add --name N --path DIR [flags]     Register/update workspace (defaults: peer + claude + group/deepseek1214)
+  project add --name N --path DIR [flags]     Register/update workspace (defaults: peer + agy + gemini-4-neon-high)
   project sync [--root DIR]                   Auto-discover & register git repositories under DIR
   project list                                List registered workspaces
   project set-budget <project> <usd>          [Human-only] Update a project's USD budget ceiling
@@ -205,8 +205,8 @@ func cmdProject(ctx context.Context, st *store.Store, args []string) {
 		fs := flag.NewFlagSet("project add", flag.ExitOnError)
 		name := fs.String("name", "", "project name")
 		path := fs.String("path", ".", "workspace directory")
-		agent := fs.String("agent", store.DefaultAgent, "default peer agent CLI (claude|codex|pi|opencode|qoder|dst)")
-		model := fs.String("model", store.DefaultModel, "default model (default: group/deepseek1214)")
+		agent := fs.String("agent", store.DefaultAgent, "default peer agent CLI (agy|claude|codex|pi|opencode|qoder|dst)")
+		model := fs.String("model", store.DefaultModel, "default model (default: gemini-4-neon-high)")
 		sb := fs.String("sandbox", "worktree", "sandbox mode (worktree|readonly|orbstack|none)")
 		maxPar := fs.Int("max-parallel", 4, "max concurrent runs")
 		maxDepth := fs.Int("max-depth", 3, "max recursive spawn depth")

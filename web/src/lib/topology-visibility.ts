@@ -80,8 +80,10 @@ function pruneFamily(
     changed = false;
     for (const m of fam.members) {
       if (hiddenSet.has(m.id)) continue;
+      const visited = new Set<string>([m.id]);
       let cur = fam.parentOf.get(m.id);
-      while (cur) {
+      while (cur && !visited.has(cur)) {
+        visited.add(cur);
         if (hiddenSet.delete(cur)) changed = true;
         cur = fam.parentOf.get(cur);
       }

@@ -1173,6 +1173,23 @@ test("SSE bridge notifies on second follow-up wave completion and on root run.fa
   assert.ok(sent[0].title.includes("已完成"));
   assert.ok(sent[1].title.includes("已完成"));
   assert.ok(sent[2].title.includes("失败"));
+
+  fake.emitEvent({
+    type: "run.done",
+    ref_id: "run_swarm_generic",
+    run: {
+      id: "run_swarm_generic",
+      depth: 0,
+      status: "done",
+      label: "无组长蜂群（网关自动编队）",
+      goal: "Leaderless Peer Swarm Mission (3 equal peers, NO Lead):\n核查数据库索引\n\nCheck `ensemble task list`",
+      updated_at: "2026-12-28T15:10:00Z",
+    },
+  });
+  await waitFor(() => sent.length === 4, 2_000, "generic swarm label notification cleaned");
+  assert.match(sent[3].title, /核查数据库索引/);
+  assert.equal(sent[3].title.includes("无组长蜂群（网关自动编队）"), false);
+  assert.equal(sent[3].title.includes("Leaderless Peer Swarm Mission"), false);
 });
 
 test("startDaemonRpc handles online, non-macOS, launchctl success and failure", async (t) => {

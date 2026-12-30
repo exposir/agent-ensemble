@@ -485,7 +485,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					msgBuf.WriteString(formatTaskBrief(tasks, peerNames))
 					msgBuf.WriteString("\n")
 				}
-				msgBuf.WriteString("\nRespond directly to peers via `ensemble msg send <peer> \"...\"` if you have new evidence or pushback (use `--kind ack` or `--no-wake` for final concessions/acknowledgments so you don't spawn an empty courtesy turn), and claim/complete tasks via `ensemble task`. If nothing further is needed, return to idle.")
+				msgBuf.WriteString("\nReply directly via `ensemble msg send <peer> \"...\"` when adding evidence or critique (`--kind ack` or `--no-wake` for closing notes), update tasks via `ensemble task`, then yield to `idle`.")
 				return msgBuf.String()
 			})
 			if werr == nil && delivered > 0 {
@@ -554,7 +554,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					taskBuf.WriteString(rosterText)
 					taskBuf.WriteString("\n\n### Newly Available Unblocked Tasks\n")
 					taskBuf.WriteString(formatTaskBrief(eligible, peerNames))
-					taskBuf.WriteString("\n\nClaim a task atomically with `ensemble task claim [task_id]`, execute & verify it, message peers directly if you discover conflicts or unblock others, and mark it done via `ensemble task done <task_id> --result \"...\"`.")
+					taskBuf.WriteString("\n\nClaim a task (`ensemble task claim [task_id]`), verify results, coordinate with peers as needed, and run `ensemble task done <task_id> --result \"...\"`.")
 					wakePrio := p.Priority
 					if wakePrio <= 0 {
 						wakePrio = 50
@@ -704,7 +704,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					buf.WriteString(rosterText)
 					buf.WriteString("\n\n### Remaining Unclaimed Tasks (no eligible idle teammates available)\n")
 					buf.WriteString(formatTaskBrief(openTasks, peerNames))
-					buf.WriteString("\n\nEither claim/finish these yourself, spawn the assigned teammate, or close the team with `ensemble team close`.")
+					buf.WriteString("\n\nClaim or delegate remaining tasks, or close via `ensemble team close`.")
 					if _, werr := d.store.WakeIdleRun(ctx, root.ID, "task-board", buf.String(), 88); werr == nil {
 						d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Woke lead for remaining tasks")
 					}
@@ -789,7 +789,7 @@ func (d *Daemon) processTeamEvents(ctx context.Context) {
 					fmt.Fprintf(&qBuf, "- [#%d %s] %s%s: %s\n", m.Seq, m.Kind, from, to, truncateRunes(m.Body, 360))
 				}
 			}
-			qBuf.WriteString("\n\nAll teammates are now idle and all shared tasks have finished. Synthesize the final verified answer for the user, record any durable decision via `ensemble decide-team` (delegate any remaining file edits or STATE.md updates to a teammate), and close the team (`ensemble team close`).")
+			qBuf.WriteString("\n\nAll teammates are idle and shared tasks finished. Synthesize the verified final answer, record durable decisions via `ensemble decide-team`, and close via `ensemble team close`.")
 			return qBuf.String()
 		}); werr == nil {
 			d.publishRunEvent(ctx, "run.updated", root.ProjectID, root.ID, "Team quiesced; woke lead "+root.ID+" for single-pass synthesis")

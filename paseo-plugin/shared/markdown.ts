@@ -85,6 +85,30 @@ function padRowCells(cells: string[], count: number): string[] {
   return [...cells, ...Array.from({ length: count - cells.length }, () => "")];
 }
 
+function matchCodeFenceOpen(
+  trimmed: string,
+): { char: "`" | "~"; len: number; lang: string } | null {
+  const bt = /^(`{3,})([^`]*)$/.exec(trimmed);
+  if (bt) {
+    const info = bt[2].trim();
+    return {
+      char: "`",
+      len: bt[1].length,
+      lang: info ? info.split(/\s+/)[0] : "",
+    };
+  }
+  const td = /^(~{3,})(.*)$/.exec(trimmed);
+  if (td) {
+    const info = td[2].trim();
+    return {
+      char: "~",
+      len: td[1].length,
+      lang: info ? info.split(/\s+/)[0] : "",
+    };
+  }
+  return null;
+}
+
 export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
   const lines = input.replace(/\r\n/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
@@ -128,13 +152,13 @@ export function parseMarkdownBlocks(input: string): MarkdownBlock[] {
       continue;
     }
 
-    const fenceMatch = /^(`{3,}|~{3,})\s*([^\s`~]*)\s*$/.exec(trimmed);
-    if (fenceMatch) {
+    const fenceOpen = matchCodeFenceOpen(trimmed);
+    if (fenceOpen) {
       flushPara();
       flushQuote();
-      fenceChar = fenceMatch[1][0] as "`" | "~";
-      fenceLen = fenceMatch[1].length;
-      codeLang = fenceMatch[2] ?? "";
+      fenceChar = fenceOpen.char;
+      fenceLen = fenceOpen.len;
+      codeLang = fenceOpen.lang;
       codeLines = [];
       continue;
     }
@@ -326,11 +350,11 @@ export function truncateMarkdownSafely(
       continue;
     }
 
-    const fenceMatch = /^(`{3,}|~{3,})\s*([^\s`~]*)\s*$/.exec(trimmed);
-    if (fenceMatch) {
+    const fenceOpen = matchCodeFenceOpen(trimmed);
+    if (fenceOpen) {
       if (charCount >= maxChars && out.length > 0) break;
-      fenceChar = fenceMatch[1][0] as "`" | "~";
-      fenceLen = fenceMatch[1].length;
+      fenceChar = fenceOpen.char;
+      fenceLen = fenceOpen.len;
       inTable = false;
       out.push(line);
       charCount += line.length + 1;

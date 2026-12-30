@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store、internal/daemon 与标准库 encoding/json、flag、fmt、mime、net/http、os、path/filepath、sort、strconv、strings
-// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow 含归档池回落、cmdArchive 优先 daemon HTTP、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
+// [INPUT]: 依赖 internal/store、internal/daemon、同包 turn_orchestration.go 与标准库 encoding/json、flag、fmt、io、mime、net/http、os、path/filepath、sort、strconv、strings
+// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow 含归档池回落与轮次编排事实摘要、cmdArchive 优先 daemon HTTP、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
 // [POS]: cmd/ensemble 的远程终端视图与附件桥接层，支撑 Paseo/终端单命令查看团队进度、提取结论、挂载图片附件与调整预算上限
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -50,6 +51,23 @@ func runErrorSnippet(r store.Run) string {
 		}
 	}
 	return ""
+}
+
+func latestOutputTurn(r store.Run) (store.RunTurn, int) {
+	for i := len(r.Turns) - 1; i >= 0; i-- {
+		if strings.TrimSpace(r.Turns[i].Output) != "" {
+			return r.Turns[i], i
+		}
+	}
+	if n := len(r.Turns); n > 0 {
+		return r.Turns[n-1], n - 1
+	}
+	return store.RunTurn{
+		Seq:        1,
+		CreatedBy:  r.CreatedBy,
+		CreatedAt:  r.CreatedAt,
+		FinishedAt: r.FinishedAt,
+	}, 0
 }
 
 func latestTurnOutput(r store.Run) string {
@@ -336,18 +354,25 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 	if len(pos) > 0 {
 		targetID = strings.TrimSpace(pos[0])
 	}
+	if err := renderShowTo(ctx, st, targetID, *allTurns, *asJSON, os.Stdout); err != nil {
+		fatal("%v", err)
+	}
+}
+
+func renderShowTo(ctx context.Context, st *store.Store, targetID string, allTurns, asJSON bool, w io.Writer) error {
+	targetID = strings.TrimSpace(targetID)
 	if targetID == "" {
 		teams, err := buildPSTeams(ctx, st, "")
 		if err != nil {
-			fatal("%v", err)
+			return err
 		}
 		if len(teams) == 0 {
 			archived, aerr := buildArchivedPSTeams(ctx, st, "", 1)
 			if aerr != nil {
-				fatal("%v", aerr)
+				return aerr
 			}
 			if len(archived) == 0 {
-				fatal("no runs found")
+				return fmt.Errorf("no runs found")
 			}
 			targetID = archived[0].Root.ID
 		} else {
@@ -357,7 +382,7 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 
 	r, err := st.GetRun(ctx, targetID)
 	if err != nil {
-		fatal("%v", err)
+		return err
 	}
 	rootID := st.ResolveRootRunID(ctx, r.ID)
 	peers, _ := st.ListTeamPeers(ctx, rootID)
@@ -367,16 +392,19 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 		projName = p.Name
 	}
 
-	if *asJSON {
+	if asJSON {
 		b, _ := json.MarshalIndent(map[string]any{
 			"run":     r,
 			"project": projName,
 			"peers":   peers,
 			"tasks":   tasks,
 		}, "", "  ")
-		fmt.Println(string(b))
-		return
+		fmt.Fprintln(w, string(b))
+		return nil
 	}
+
+	posts, _ := st.ListTeamPosts(ctx, rootID)
+	approvals, _ := st.ListApprovals(ctx, "", 500)
 
 	totalUSD := 0.0
 	for _, p := range peers {
@@ -385,11 +413,11 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 	if totalUSD == 0 {
 		totalUSD = r.CostUSD
 	}
-	fmt.Printf("=== %s [%s · %s] status=%s turns=%d spend=$%.2f ===\n",
+	fmt.Fprintf(w, "=== %s [%s · %s] status=%s turns=%d spend=$%.2f ===\n",
 		r.ID, projName, r.Mode, r.Status, len(r.Turns), totalUSD)
-	fmt.Printf("Goal: %s\n", trimLine(r.Goal, 160))
+	fmt.Fprintf(w, "Goal: %s\n", trimLine(r.Goal, 160))
 	if errTxt := runErrorSnippet(r); errTxt != "" {
-		fmt.Printf("Error: %s\n", errTxt)
+		fmt.Fprintf(w, "Error: %s\n", errTxt)
 	}
 	if len(peers) > 1 {
 		parts := make([]string, 0, len(peers)-1)
@@ -403,7 +431,7 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 			}
 			parts = append(parts, fmt.Sprintf("%s=%s", lbl, p.Status))
 		}
-		fmt.Printf("Peers: %s\n", strings.Join(parts, ", "))
+		fmt.Fprintf(w, "Peers: %s\n", strings.Join(parts, ", "))
 	}
 	if len(tasks) > 0 {
 		done := 0
@@ -412,29 +440,32 @@ func cmdShow(ctx context.Context, st *store.Store, args []string) {
 				done++
 			}
 		}
-		fmt.Printf("Tasks: %d/%d done\n", done, len(tasks))
+		fmt.Fprintf(w, "Tasks: %d/%d done\n", done, len(tasks))
 	}
 
-	if *allTurns && len(r.Turns) > 0 {
-		for _, t := range r.Turns {
-			fmt.Printf("\n--- Turn #%d (%s) ---\n", t.Seq, t.CreatedBy)
+	if allTurns && len(r.Turns) > 0 {
+		for i, t := range r.Turns {
+			fmt.Fprintf(w, "\n--- Turn #%d (%s) ---\n", t.Seq, t.CreatedBy)
+			fmt.Fprintf(w, "[编排] %s\n", formatTurnOrchestrationLine(r, t, i, peers, tasks, posts, approvals))
 			if out := strings.TrimSpace(t.Output); out != "" {
-				fmt.Println(out)
+				fmt.Fprintln(w, out)
 			} else if t.Error != "" {
-				fmt.Printf("error: %s\n", t.Error)
+				fmt.Fprintf(w, "error: %s\n", t.Error)
 			} else {
-				fmt.Println("(no output)")
+				fmt.Fprintln(w, "(no output)")
 			}
 		}
-		return
+		return nil
 	}
 
-	fmt.Println()
+	turn, turnIdx := latestOutputTurn(r)
+	fmt.Fprintf(w, "\n[编排] %s\n", formatTurnOrchestrationLine(r, turn, turnIdx, peers, tasks, posts, approvals))
 	if out := latestTurnOutput(r); out != "" {
-		fmt.Println(out)
+		fmt.Fprintln(w, out)
 	} else {
-		fmt.Println("(no output yet)")
+		fmt.Fprintln(w, "(no output yet)")
 	}
+	return nil
 }
 
 func cmdProjectSetBudget(ctx context.Context, st *store.Store, args []string) {

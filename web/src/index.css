@@ -525,12 +525,16 @@ html[data-macos="true"] .nova-titlebar {
   position: absolute;
   top: -9px;
   left: 12px;
+  max-width: calc(100% - 20px);
+  overflow: hidden;
   padding: 0 6px;
   border-radius: 4px;
   background: var(--surface);
   color: var(--subtle-foreground);
   font-size: 9.5px;
   letter-spacing: 0.02em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .topo-swimlane {
@@ -555,11 +559,12 @@ html[data-macos="true"] .nova-titlebar {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 4px;
-  padding: 10px 14px;
+  gap: 2px;
+  padding: 8px 12px;
   border-right: 1px dashed color-mix(in srgb, var(--border-strong) 75%, transparent);
   background: color-mix(in srgb, var(--surface-elevated) 75%, transparent);
   border-radius: 9px 0 0 9px;
+  overflow: hidden;
 }
 
 .topo-edge.tone-green {

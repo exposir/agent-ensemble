@@ -103,12 +103,17 @@ func IsRateLimitError(err error, output string) bool {
 	return false
 }
 
-// AdaptModelForAgent resolves the effective model (defaulting to store.DefaultModel = "group/deepseek1214",
-// i.e. DeepSeek-V4.1-Flash-1214 via magpie) and formats it for each underlying peer agent CLI.
+// AdaptModelForAgent resolves the effective model (defaulting to store.DefaultModel = "gemini-4-neon-high"
+// for agy, and legacyNonAgyDefaultModel = "group/deepseek1214" for claude/codex/dst/pi when empty)
+// and formats it for each underlying peer agent CLI.
 func AdaptModelForAgent(agent, raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		raw = store.DefaultModel
+		if agent == "" || agent == store.DefaultAgent {
+			raw = store.DefaultModel
+		} else {
+			raw = legacyNonAgyDefaultModel
+		}
 	}
 	base, eff := raw, ""
 	if idx := strings.IndexByte(raw, '#'); idx >= 0 {

@@ -268,16 +268,20 @@ func TestSwarmGatewayHumanPromptSettledAllowsSwarmPost(t *testing.T) {
 		{ID: "run_w1", ParentRunID: "run_root", Depth: 1, Mode: store.RunModeSwarm, Status: store.RunDone},
 	}
 	settled := formatSwarmGatewayHumanPrompt("run_root", []store.Post{{FromRun: "human", Body: "补查模块 C"}}, "", map[string]string{}, nil, settledPeers)
-	if !strings.Contains(settled, "swarm-post") || strings.Contains(settled, "Do NOT") {
-		t.Fatalf("settled follow-up prompt must allow swarm-post:\n%s", settled)
+	if !strings.Contains(settled, "swarm-post") || !strings.Contains(settled, "ensemble approve --category external_write") || !strings.Contains(settled, "--exec") || strings.Contains(settled, "Do NOT") || strings.Contains(settled, "(Read-Only)") {
+		t.Fatalf("settled follow-up prompt must allow swarm-post and depth-0 host approve without read-only wording:\n%s", settled)
 	}
 	activePeers := []store.Run{
 		{ID: "run_root", Depth: 0, Mode: store.RunModeSwarm, Status: store.RunIdle},
 		{ID: "run_w1", ParentRunID: "run_root", Depth: 1, Mode: store.RunModeSwarm, Status: store.RunRunning},
 	}
 	active := formatSwarmGatewayHumanPrompt("run_root", []store.Post{{FromRun: "human", Body: "进度?"}}, "", map[string]string{}, nil, activePeers)
-	if strings.Contains(active, "swarm-post") || !strings.Contains(active, "Do NOT") {
-		t.Fatalf("active observe prompt must stay read-only:\n%s", active)
+	if strings.Contains(active, "swarm-post") || strings.Contains(active, "ensemble approve") || strings.Contains(active, "Do NOT") || !strings.Contains(active, "(Read-Only)") {
+		t.Fatalf("active observe prompt must stay read-only without defensive Do NOT wording:\n%s", active)
+	}
+	quiesced := buildSwarmQuiescencePrompt(settledPeers[0], settledPeers, nil, nil, nil)
+	if strings.Contains(quiesced, "Do NOT") {
+		t.Fatalf("quiescence synthesis prompt must not contain defensive Do NOT wording:\n%s", quiesced)
 	}
 }
 

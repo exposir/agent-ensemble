@@ -19,4 +19,6 @@ members:
   swarm_gateway_cli_test.go: Swarm 自动模式、swarm-launch 权限校验、board 只读流与 hook 分阶段裁决单测套件
   team_cli.go: 平级团队与无组长蜂群运行时杠杆子命令（swarm 自动模式、swarm-launch 一次性派发、peers、task 依赖池自认领、msg 点对点信箱、team retry-failed 与 close）
   team_notify.go: 轮内未读信箱随路提示与共享任务板活跃任务去重提示旁路输出器
+  turn_orchestration.go: 按轮次与波次时间窗口归因工蜂/队友参与、DAG 依赖、交叉质询与宿主执行的纯函数摘要与格式化器
+  turn_orchestration_test.go: 轮次编排事实推导全场景（直答、宿主执行、首波派发、定向唤醒、静默收口、组长编排、子成员视角）与 show 输出回归单测套件
 protocol: 变更时更新此头部，然后检查 AGENTS.md

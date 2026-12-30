@@ -137,6 +137,9 @@ func TestDelegateHookCLIAgyPreToolSwarmGatewayPhases(t *testing.T) {
 	check("observe", `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble msg inbox"}}}`, "deny")
 	check("observe", `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble msg inbox --ack=false"}}}`, "allow")
 	check("settled", `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble swarm-post \"Check edge case\""}}}`, "allow")
+	check("settled", `{"toolCall":{"name":"read_file","args":{"Path":"/Users/expo/.gemini/config/skills/cf-page/SKILL.md"}}}`, "allow")
+	check("settled", `{"toolCall":{"name":"run_command","args":{"CommandLine":"ensemble approve --category external_write --title deploy --context cf-page --exec \"echo ok\" --dir /tmp --wait"}}}`, "allow")
+	check("settled", `{"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main"}}}`, "deny")
 	check("observe", `{"toolCall":{"name":"write_to_file","args":{}}}`, "deny")
 
 	// Missing phase with swarm-gateway role must fail closed.

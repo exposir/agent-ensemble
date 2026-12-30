@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 react、lucide-react、../../lib/topology-layout、../../lib/utils、../ApprovalCard 与 ../ui 基础组件
-// [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件（支持拖拽/一键加宽、无嵌套小框整栏滚动、Turn 运行/报错态与 Swarm Gateway 角色标签）
-// [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、任务依赖、审批审计与信箱报文，消除嵌套小框截断与下方死白
+// [INPUT]: 依赖 react、lucide-react、../../lib/run-display、../../lib/topology-layout、../../lib/utils、../../store/use-ensemble-store、../ApprovalCard、../ui 基础组件与 ./TopologyRunMetaCard
+// [OUTPUT]: 导出 TopologyInspectorDrawer 侧滑详情与快捷指令抽屉组件（集成运行态元数据面板、活跃流日志尾、持久化拖拽/一键加宽与 Swarm Gateway 角色标签）
+// [POS]: web/src/components/topology 的右侧检视面板，展示节点/边协议详情、结构化运行态元数据、实时流日志、任务依赖、审批审计与信箱报文
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { type FormEvent, type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from "react";
 import {
@@ -8,7 +8,6 @@ import {
   ChevronDown,
   ChevronUp,
   ListTodo,
-  LoaderCircle,
   Mail,
   Maximize2,
   Minimize2,
@@ -18,22 +17,35 @@ import {
   Zap,
 } from "lucide-react";
 
+import { runDisplayTitle } from "../../lib/run-display";
 import {
   type TopologyEdge,
   type TopologyNode,
-  topologySandboxLabel,
 } from "../../lib/topology-layout";
-import { isSwarmGatewayRun, runRootGoal, statusTone } from "../../lib/utils";
+import {
+  isActivelyRunningStatus,
+  isSwarmGatewayRun,
+  statusTone,
+} from "../../lib/utils";
+import { useEnsembleStore } from "../../store/use-ensemble-store";
 import type { Post } from "../../types";
-import { ApprovalCard } from "../ApprovalCard";
+import { ApprovalAuditList } from "../ApprovalCard";
 import { MarkdownView } from "../ui/MarkdownView";
 import { Badge, Button, Input } from "../ui/primitives";
+import {
+  TopologyLiveActivity,
+  TopologyRunMetaCard,
+} from "./TopologyRunMetaCard";
+
+const EMPTY_HEADLINES: Record<string, string> = {};
 
 export function TopologyInspectorDrawer({
   inspectedNode,
   inspectedEdge,
   posts,
   runLabelMap,
+  nowMs,
+  liveHeadlines = EMPTY_HEADLINES,
   quickMessage,
   sendingQuick,
   onChangeQuickMessage,
@@ -46,6 +58,8 @@ export function TopologyInspectorDrawer({
   inspectedEdge: TopologyEdge | null;
   posts: Post[];
   runLabelMap: Map<string, string>;
+  nowMs?: number;
+  liveHeadlines?: Record<string, string>;
   quickMessage: string;
   sendingQuick: boolean;
   onChangeQuickMessage: (val: string) => void;
@@ -54,8 +68,9 @@ export function TopologyInspectorDrawer({
   onClose: () => void;
   onRefresh: () => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const [customWidth, setCustomWidth] = useState<number | null>(null);
+  const expanded = useEnsembleStore((s) => s.topologyPrefs.drawerExpanded);
+  const customWidth = useEnsembleStore((s) => s.topologyPrefs.drawerWidth);
+  const setTopologyPrefs = useEnsembleStore((s) => s.setTopologyPrefs);
   const [promptExpanded, setPromptExpanded] = useState(false);
   const [outputExpanded, setOutputExpanded] = useState(false);
   const [expandedPostSeqs, setExpandedPostSeqs] = useState<Record<number, boolean>>({});
@@ -94,8 +109,7 @@ export function TopologyInspectorDrawer({
       const next = Math.round(
         Math.min(maxWidth, Math.max(360, startWidth + (startX - ev.clientX))),
       );
-      setExpanded(false);
-      setCustomWidth(next);
+      setTopologyPrefs({ drawerExpanded: false, drawerWidth: next });
     };
     const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
@@ -177,19 +191,8 @@ export function TopologyInspectorDrawer({
                 ? inspectedNode.task?.title
                 : inspectedNode?.kind === "convergence"
                   ? `${inspectedNode.projectName} · 静默收敛与门禁审计`
-                  : inspectedNode?.run?.label ||
-                    runRootGoal(inspectedNode?.run).split("\n")[0]}
+                  : runDisplayTitle(inspectedNode?.run)}
           </div>
-          {inspectedNode?.run &&
-            (inspectedNode.kind === "lead" ||
-              inspectedNode.kind === "peer" ||
-              inspectedNode.kind === "turn") && (
-              <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-[var(--subtle-foreground)]">
-                <span data-testid="topology-inspector-sandbox">
-                  sandbox: {topologySandboxLabel(inspectedNode.run)}
-                </span>
-              </div>
-            )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {inspectedNode?.run && (
@@ -208,8 +211,7 @@ export function TopologyInspectorDrawer({
             title={expanded ? "还原抽屉宽度" : "加宽抽屉"}
             data-testid="topology-drawer-expand"
             onClick={() => {
-              setCustomWidth(null);
-              setExpanded((prev) => !prev);
+              setTopologyPrefs({ drawerWidth: null, drawerExpanded: !expanded });
             }}
             className="cursor-pointer rounded p-1 text-[var(--subtle-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
           >
@@ -234,6 +236,16 @@ export function TopologyInspectorDrawer({
         data-topo-drawer-scroll
         className="min-h-0 flex-1 space-y-3 overflow-x-hidden overflow-y-auto px-3.5 py-3"
       >
+        {inspectedNode?.run &&
+          (inspectedNode.kind === "lead" ||
+            inspectedNode.kind === "peer" ||
+            inspectedNode.kind === "turn") && (
+            <TopologyRunMetaCard
+              node={inspectedNode}
+              nowMs={nowMs ?? Date.now()}
+            />
+          )}
+
         {inspectedEdge && (
           <div className="space-y-2">
             <div className="text-[10.5px] font-semibold uppercase tracking-wider text-[var(--subtle-foreground)]">
@@ -299,7 +311,7 @@ export function TopologyInspectorDrawer({
             !hasError &&
             Boolean(
               inspectedNode.run &&
-                (inspectedNode.run.status === "running" ||
+                (isActivelyRunningStatus(inspectedNode.run.status) ||
                   inspectedNode.run.status === "pending") &&
                 (inspectedNode.run.turns?.length || 0) === turn.seq,
             );
@@ -373,14 +385,12 @@ export function TopologyInspectorDrawer({
                     <MarkdownView content={turn.output!} />
                   </div>
                 </div>
-              ) : isTurnRunning ? (
-                <div
-                  data-testid="topology-turn-running"
-                  className="flex items-center gap-2 rounded-md border border-[var(--green)]/30 bg-[var(--green-bg)]/50 px-3 py-2.5 text-[11.5px] text-[var(--green)]"
-                >
-                  <LoaderCircle className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                  <span>本轮正在执行中，产出生成后将自动刷新；可点击右上角「工作台对话」查看实时日志。</span>
-                </div>
+              ) : isTurnRunning && inspectedNode.run ? (
+                <TopologyLiveActivity
+                  run={inspectedNode.run}
+                  headline={liveHeadlines[inspectedNode.run.id]}
+                  testId="topology-turn-running"
+                />
               ) : null}
             </div>
           );
@@ -458,14 +468,13 @@ export function TopologyInspectorDrawer({
               <ShieldCheck className="h-3 w-3 text-[var(--green)]" />
               安全门禁与 Auto 审批审计 ({inspectedNode.approvals.length})
             </div>
-            {inspectedNode.approvals.map((apr) => (
-              <ApprovalCard
-                key={apr.id}
-                approval={apr}
-                compact
-                onDecided={onRefresh}
-              />
-            ))}
+            <ApprovalAuditList
+              approvals={inspectedNode.approvals}
+              onDecided={onRefresh}
+              mode="compact"
+              maxInitial={5}
+              compactCard
+            />
           </div>
         )}
 
@@ -566,6 +575,17 @@ export function TopologyInspectorDrawer({
 
         {inspectedNode &&
           (inspectedNode.kind === "lead" || inspectedNode.kind === "peer") &&
+          inspectedNode.run &&
+          !inspectedNode.run.output?.trim() &&
+          isActivelyRunningStatus(inspectedNode.run.status) && (
+            <TopologyLiveActivity
+              run={inspectedNode.run}
+              headline={liveHeadlines[inspectedNode.run.id]}
+            />
+          )}
+
+        {inspectedNode &&
+          (inspectedNode.kind === "lead" || inspectedNode.kind === "peer") &&
           inspectedNode.run?.output && (() => {
             const fullOutput = inspectedNode.run!.output!;
             const isLongOutput = fullOutput.length > 4000;
@@ -615,7 +635,7 @@ export function TopologyInspectorDrawer({
               inspectedNode.kind === "convergence" ||
               inspectedNode.kind === "task"
                 ? "向全队广播指令或事实..."
-                : `直接向 ${inspectedNode.run.label || inspectedNode.run.id} 发信或纠偏...`
+                : `直接向 ${runDisplayTitle(inspectedNode.run)} 发信或纠偏...`
             }
             className="flex-1 text-[11.5px]"
           />

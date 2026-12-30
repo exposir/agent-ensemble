@@ -306,6 +306,17 @@ func (s *Store) ClaimApproval(ctx context.Context, id string, status ApprovalSta
 	if err != nil {
 		return Approval{}, err
 	}
+	// If the run is actively held by a live daemon worker (blocked on `--wait`) and has no
+	// other pending approvals, restore `running` immediately so host-exec execution is not
+	// misreported as `waiting_approval` / "1 待批".
+	if apr.RunID != "" {
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status='running', updated_at=?
+			WHERE id=? AND status='waiting_approval' AND claimed_by<>''
+			  AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending')`,
+			nowStr, apr.RunID)
+	}
 	if err := tx.Commit(); err != nil {
 		return Approval{}, err
 	}
@@ -339,11 +350,19 @@ func (s *Store) FinalizeApproval(ctx context.Context, id, execOutput string) (Ap
 		apr.DecidedAt = &now
 	}
 	if apr.RunID != "" {
+		// Actively claimed runs (blocked synchronously on `--wait`) return to `running` while
+		// keeping their daemon claim intact; unclaimed paused runs wake onto `pending` for scheduling.
+		_, _ = tx.ExecContext(ctx, `
+			UPDATE runs
+			SET status='running', updated_at=?
+			WHERE id=? AND status='waiting_approval' AND claimed_by<>''
+			  AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending')`,
+			nowStr, apr.RunID)
 		_, _ = tx.ExecContext(ctx, `
 			UPDATE runs
 			SET status='pending', priority=CASE WHEN priority<90 THEN 90 ELSE priority END,
 			    claimed_by='', finished_at='', updated_at=?
-			WHERE id=? AND status='waiting_approval'
+			WHERE id=? AND status='waiting_approval' AND claimed_by=''
 			  AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=runs.id AND a.status='pending')`,
 			nowStr, apr.RunID)
 	}

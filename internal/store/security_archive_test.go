@@ -274,6 +274,72 @@ func TestApprovalClaimCASConcurrentAndRecoverWaiting(t *testing.T) {
 	}
 }
 
+func TestClaimApprovalRestoresRunningForLiveClaimedRun(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	proj, err := st.UpsertProject(ctx, Project{Name: "live-host-exec", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an actively claimed live daemon run calling `ensemble approve --exec --wait`.
+	liveRun, err := st.CreateRun(ctx, Run{ProjectID: proj.ID, Depth: 0, Mode: RunModeSwarm, Goal: "deploy", Status: RunPending})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimedRun, err := st.ClaimNextRun(ctx, "daemon-worker-1")
+	if err != nil || claimedRun == nil || claimedRun.ID != liveRun.ID {
+		t.Fatalf("ClaimNextRun = %+v err=%v", claimedRun, err)
+	}
+	if err := st.UpdateRunStatus(ctx, liveRun.ID, RunRunning, "", "", "", "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	apr1, err := st.CreateApproval(ctx, Approval{ProjectID: proj.ID, RunID: liveRun.ID, Title: "Deploy v7", ExecCmd: "echo deploying"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	apr2, err := st.CreateApproval(ctx, Approval{ProjectID: proj.ID, RunID: liveRun.ID, Title: "Second pending", ExecCmd: "echo second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetRun(ctx, liveRun.ID); got.Status != RunWaitingApproval || got.ClaimedBy != "daemon-worker-1" {
+		t.Fatalf("expected waiting_approval with claim preserved, got status=%s claimed=%q", got.Status, got.ClaimedBy)
+	}
+
+	// Claiming apr1 while apr2 is still pending must keep the run in waiting_approval.
+	if _, err := st.ClaimApproval(ctx, apr1.ID, ApprovalApproved, "auto-approved", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.GetRun(ctx, liveRun.ID); got.Status != RunWaitingApproval {
+		t.Fatalf("run with another pending approval must stay waiting_approval, got %s", got.Status)
+	}
+
+	// Once the final pending approval (apr2) is claimed for host exec, run must immediately flip back to running (0 waiting_runs / 0 pending_approvals).
+	if _, err := st.ClaimApproval(ctx, apr2.ID, ApprovalApproved, "auto-approved", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	gotExec, _ := st.GetRun(ctx, liveRun.ID)
+	if gotExec.Status != RunRunning || gotExec.ClaimedBy != "daemon-worker-1" {
+		t.Fatalf("expected live claimed run restored to running during host exec, got status=%s claimed=%q", gotExec.Status, gotExec.ClaimedBy)
+	}
+	stats, err := st.Stats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.WaitingRuns != 0 || stats.PendingApprovals != 0 || stats.RunningRuns != 1 {
+		t.Fatalf("expected waiting=0 pending_apr=0 running=1 during host exec, got %+v", stats)
+	}
+
+	// Finalizing the host exec must keep the live claimed run `running` with its claim intact (never resetting to `pending` while turn is alive).
+	if _, err := st.FinalizeApproval(ctx, apr2.ID, "deploy ok"); err != nil {
+		t.Fatal(err)
+	}
+	gotFinal, _ := st.GetRun(ctx, liveRun.ID)
+	if gotFinal.Status != RunRunning || gotFinal.ClaimedBy != "daemon-worker-1" {
+		t.Fatalf("expected live claimed run to stay running after FinalizeApproval, got status=%s claimed=%q", gotFinal.Status, gotFinal.ClaimedBy)
+	}
+}
+
 func TestSwarmSteerGatewayVsBlackboardSemantics(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)

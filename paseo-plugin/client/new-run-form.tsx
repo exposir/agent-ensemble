@@ -3,7 +3,15 @@ import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { Project, Run } from "../shared/contracts";
-import { resetIncompatibleModel, sortProjectsByActivity } from "../shared/helpers";
+import {
+  clearRememberedNewRunGoalDraft,
+  getRememberedNewRunFormPrefs,
+  rememberNewRunFormPrefs,
+  sortProjectsByActivity,
+  type NewRunAgent,
+  type NewRunMode,
+  type NewRunSandbox,
+} from "../shared/helpers";
 import { ChoiceChip, ConsoleButton, textSize } from "./ui-kit";
 import { errorText, useEnsembleActions } from "./use-ensemble";
 
@@ -19,8 +27,8 @@ export interface NewRunFormProps {
 }
 
 const MODE_OPTIONS = [
-  { value: "swarm", label: "无组长蜂群", hint: "入口 agy 自动定人数 · 工蜂 claude 自治 · 收官结构化终稿" },
-  { value: "team", label: "组长协作", hint: "组长 agy 纯编排派队 · 队友 claude 并行落地" },
+  { value: "swarm", label: "无组长蜂群", hint: "入口自动编队 · 全员默认 agy / Neon High 自治协作 · 收官结构化终稿" },
+  { value: "team", label: "组长协作", hint: "组长编排拆解 · 全员默认 agy / Neon High 并行落地" },
 ] as const;
 
 const WORKER_OPTIONS = [
@@ -90,13 +98,13 @@ export function NewRunForm({
   );
   const [projectSearch, setProjectSearch] = useState("");
   const [showProjectSearch, setShowProjectSearch] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [mode, setMode] = useState<"swarm" | "team">("swarm");
-  const [workers, setWorkers] = useState<number>(0);
-  const [agent, setAgent] = useState<string>("");
-  const [model, setModel] = useState<string>("");
-  const [sandbox, setSandbox] = useState<string>("");
-  const [goal, setGoal] = useState<string>(presetGoal ?? "");
+  const [showAdvanced, setShowAdvanced] = useState<boolean>(() => getRememberedNewRunFormPrefs().showAdvanced);
+  const [mode, setMode] = useState<NewRunMode>(() => getRememberedNewRunFormPrefs().mode);
+  const [workers, setWorkers] = useState<number>(() => getRememberedNewRunFormPrefs().workers);
+  const [agent, setAgent] = useState<NewRunAgent>(() => getRememberedNewRunFormPrefs().agent);
+  const [model, setModel] = useState<string>(() => getRememberedNewRunFormPrefs().model);
+  const [sandbox, setSandbox] = useState<NewRunSandbox>(() => getRememberedNewRunFormPrefs().sandbox);
+  const [goal, setGoal] = useState<string>(() => presetGoal ?? getRememberedNewRunFormPrefs().goalDraft);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const lastDefaultProjectRef = useRef<string | null | undefined>(defaultProjectId);
 
@@ -121,7 +129,10 @@ export function NewRunForm({
   }, [projects, sortedProjects, projectId, defaultProjectId]);
 
   useEffect(() => {
-    if (presetGoal !== undefined) setGoal(presetGoal);
+    if (presetGoal !== undefined) {
+      setGoal(presetGoal);
+      rememberNewRunFormPrefs({ goalDraft: presetGoal });
+    }
   }, [presetGoal]);
 
   const filteredProjects = useMemo(() => {
@@ -134,18 +145,41 @@ export function NewRunForm({
 
   const selectedProject = projects.find((p) => p.id === projectId) ?? null;
 
-  const handleAgentChange = (nextAgent: string) => {
-    setAgent(nextAgent);
-    setModel((current) => resetIncompatibleModel(nextAgent, current));
+  const handleModeChange = (nextMode: NewRunMode) => {
+    const next = rememberNewRunFormPrefs({ mode: nextMode });
+    setMode(next.mode);
+  };
+
+  const handleWorkersChange = (nextWorkers: number) => {
+    const next = rememberNewRunFormPrefs({ workers: nextWorkers });
+    setWorkers(next.workers);
+  };
+
+  const handleAgentChange = (nextAgent: NewRunAgent) => {
+    const next = rememberNewRunFormPrefs({ agent: nextAgent });
+    setAgent(next.agent);
+    setModel(next.model);
   };
 
   const handleModelChange = (nextModel: string) => {
-    setModel(nextModel);
-    if (nextModel && resetIncompatibleModel(agent, nextModel) === "") {
-      if (nextModel.startsWith("gemini-")) setAgent("");
-      else if (nextModel.startsWith("group/deepseek") || nextModel.startsWith("claude-")) setAgent("claude");
-      else if (nextModel.startsWith("gpt-")) setAgent("codex");
-    }
+    const next = rememberNewRunFormPrefs({ model: nextModel });
+    setModel(next.model);
+    setAgent(next.agent);
+  };
+
+  const handleSandboxChange = (nextSandbox: NewRunSandbox) => {
+    const next = rememberNewRunFormPrefs({ sandbox: nextSandbox });
+    setSandbox(next.sandbox);
+  };
+
+  const handleToggleAdvanced = () => {
+    const next = rememberNewRunFormPrefs({ showAdvanced: !showAdvanced });
+    setShowAdvanced(next.showAdvanced);
+  };
+
+  const handleGoalChange = (nextGoal: string) => {
+    setGoal(nextGoal);
+    rememberNewRunFormPrefs({ goalDraft: nextGoal });
   };
 
   const submit = () => {
@@ -170,6 +204,7 @@ export function NewRunForm({
         sandboxMode: sandbox || undefined,
       })
       .then((result) => {
+        clearRememberedNewRunGoalDraft();
         setGoal("");
         onCreated(result.run);
       })
@@ -259,7 +294,7 @@ export function NewRunForm({
         <FieldTitle theme={theme}>任务目标</FieldTitle>
         <TextInput
           value={goal}
-          onChangeText={setGoal}
+          onChangeText={handleGoalChange}
           multiline
           placeholder="直接描述要查证、分析或开发的目标…"
           placeholderTextColor={theme.colors.foregroundMuted}
@@ -288,7 +323,7 @@ export function NewRunForm({
               compact={false}
               label={option.label}
               selected={mode === option.value}
-              onPress={() => setMode(option.value)}
+              onPress={() => handleModeChange(option.value)}
             />
           ))}
         </View>
@@ -298,7 +333,7 @@ export function NewRunForm({
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: showAdvanced }}
-        onPress={() => setShowAdvanced((v) => !v)}
+        onPress={handleToggleAdvanced}
         style={{
           paddingHorizontal: 10,
           paddingVertical: 8,
@@ -343,7 +378,7 @@ export function NewRunForm({
                     compact={false}
                     label={option.label}
                     selected={workers === option.value}
-                    onPress={() => setWorkers(option.value)}
+                    onPress={() => handleWorkersChange(option.value)}
                   />
                 ))}
               </View>
@@ -351,7 +386,7 @@ export function NewRunForm({
           ) : null}
 
           <View style={{ gap: 6 }}>
-            <FieldTitle theme={theme}>主控/入口引擎（子工蜂自动 claude）</FieldTitle>
+            <FieldTitle theme={theme}>Agent 引擎（全员默认 agy）</FieldTitle>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {AGENT_OPTIONS.map((option) => (
                 <ChoiceChip
@@ -367,7 +402,7 @@ export function NewRunForm({
           </View>
 
           <View style={{ gap: 6 }}>
-            <FieldTitle theme={theme}>主控/入口模型</FieldTitle>
+            <FieldTitle theme={theme}>模型（全员默认 Neon High）</FieldTitle>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {MODEL_OPTIONS.map((option) => (
                 <ChoiceChip
@@ -392,7 +427,7 @@ export function NewRunForm({
                   compact={false}
                   label={option.label}
                   selected={sandbox === option.value}
-                  onPress={() => setSandbox(option.value)}
+                  onPress={() => handleSandboxChange(option.value)}
                 />
               ))}
             </View>

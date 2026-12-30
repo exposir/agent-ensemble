@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 react、motion/react、@dnd-kit/sortable、lucide-react、../lib/utils、../types 与 ./ui/primitives
+// [INPUT]: 依赖 react、motion/react、@dnd-kit/sortable、lucide-react、../lib/run-display、../lib/utils、../types 与 ./ui/primitives
 // [OUTPUT]: 导出 SortableWorkspaceItem 工作区可拖拽会话树项组件与 formatRunRowTitle 标题格式化器
 // [POS]: web/src/components 左侧栏的工作区会话树渲染单元，以目录-根会话-子成员三级缩进导轨、字号与语义色区分层级，支持子智能体折叠与终态根会话悬停软归档
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -15,12 +15,12 @@ import {
   Radar,
 } from "lucide-react";
 
+import { runDisplayTitle } from "../lib/run-display";
 import {
   cn,
   isActivelyRunningStatus,
   isTerminalStatus,
   relTime,
-  runRootGoal,
 } from "../lib/utils";
 import type { Project, Run } from "../types";
 import { StatusDot } from "./ui/primitives";
@@ -63,12 +63,12 @@ function buildRunTreeGroups(runs: Run[]): RunTreeGroup[] {
 }
 
 export function formatRunRowTitle(r: Run): string {
-  const baseGoal = runRootGoal(r);
+  const title = runDisplayTitle(r);
   const turnCnt =
     Array.isArray(r.turns) && r.turns.length > 1
       ? ` (${r.turns.length}轮)`
       : "";
-  return (r.label ? `${r.label} · ${baseGoal}` : baseGoal) + turnCnt;
+  return title + turnCnt;
 }
 
 export function SortableWorkspaceItem({
@@ -136,7 +136,7 @@ export function SortableWorkspaceItem({
     >
       <div
         className={cn(
-          "group flex h-7 items-center gap-1.5 rounded-[var(--radius-md)] px-1.5 text-[12.5px] font-semibold transition-colors",
+          "group relative flex h-7 items-center gap-1 rounded-[var(--radius-md)] pr-1 pl-3 text-[12.5px] font-semibold transition-colors",
           isProjSelected
             ? "bg-[var(--surface-active)] text-[var(--foreground)]"
             : "text-[var(--foreground)] hover:bg-[var(--surface-hover)]",
@@ -147,7 +147,7 @@ export function SortableWorkspaceItem({
           {...attributes}
           {...listeners}
           title="拖拽调整工作区顺序"
-          className="grid h-5 w-4 shrink-0 cursor-grab place-items-center text-[var(--subtle-foreground)] opacity-0 transition-opacity group-hover:opacity-100 active:cursor-grabbing"
+          className="absolute top-1/2 left-0 grid h-5 w-3 -translate-y-1/2 cursor-grab place-items-center text-[var(--subtle-foreground)] opacity-0 transition-opacity group-hover:opacity-100 active:cursor-grabbing"
         >
           <GripVertical className="h-3 w-3" />
         </button>
@@ -158,8 +158,8 @@ export function SortableWorkspaceItem({
             if (hasRuns) onToggleCollapse();
             onSelectProject();
           }}
-          title={`${project.name} (${project.default_agent || "claude"} · ${project.default_model || "group/deepseek1214"})`}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+          title={`${project.name} (${project.default_agent || "agy"} · ${project.default_model || "gemini-4-neon-high"})`}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
         >
           <span
             style={{ backgroundColor: color }}
@@ -219,7 +219,7 @@ export function SortableWorkspaceItem({
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.14 }}
-            className="mt-0.5 ml-[34px] space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-2.5"
+            className="mt-0.5 ml-[19px] space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-1.5"
           >
             {groups.map(({ root, descendants }) => {
               const childCount = descendants.length;
@@ -258,7 +258,7 @@ export function SortableWorkspaceItem({
                 <div key={root.id} className="space-y-0.5">
                   <div
                     className={cn(
-                      "group/run flex h-6.5 w-full items-center gap-1 rounded-[var(--radius-md)] px-1.5 text-[11.5px] transition-colors",
+                      "group/run flex h-6.5 w-full items-center gap-1 rounded-[var(--radius-md)] px-1 text-[11.5px] transition-colors",
                       rootActive
                         ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
                         : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
@@ -267,7 +267,7 @@ export function SortableWorkspaceItem({
                     <button
                       type="button"
                       onClick={() => onSelectRun(root.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
                     >
                       <StatusDot status={effectiveDotStatus} />
                       {root.mode === "swarm" && (
@@ -368,7 +368,7 @@ export function SortableWorkspaceItem({
                         animate={{ height: "auto", opacity: 1 }}
                         exit={{ height: 0, opacity: 0 }}
                         transition={{ duration: 0.13 }}
-                        className="ml-2.5 space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-1.5"
+                        className="ml-[7px] space-y-0.5 overflow-hidden border-l border-[var(--border)] pl-1"
                       >
                         {descendants.map((c) => {
                           const active = selectedRunId === c.id;
@@ -378,10 +378,10 @@ export function SortableWorkspaceItem({
                               type="button"
                               onClick={() => onSelectRun(c.id)}
                               style={{
-                                paddingLeft: `${8 + Math.max(0, c.depth - 1) * 10}px`,
+                                paddingLeft: `${4 + Math.max(0, c.depth - 1) * 8}px`,
                               }}
                               className={cn(
-                                "flex h-6 w-full cursor-pointer items-center gap-2 rounded-[var(--radius-md)] pr-1.5 text-left text-[11px] transition-all active:scale-[0.985]",
+                                "flex h-6 w-full cursor-pointer items-center gap-1.5 rounded-[var(--radius-md)] pr-1 text-left text-[11px] transition-all active:scale-[0.985]",
                                 active
                                   ? "bg-[var(--surface-active)] font-medium text-[var(--foreground)]"
                                   : "text-[var(--subtle-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",

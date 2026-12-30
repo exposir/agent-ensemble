@@ -7,15 +7,23 @@ import type { Approval, Project, Run } from "../shared/contracts";
 import {
   extractRunConclusion,
   formatRelativeTime,
+  formatRunDisplayTitle,
   formatTokensCompact,
   formatUsd,
+  getRememberedConsolePrefs,
   groupRunFamilies,
   isActiveStatus,
+  normalizeProjectFilter,
+  rememberConsoleListScope,
+  rememberConsoleProjectFilter,
+  rememberConsoleSelectedRunId,
   resolveFamilyStatus,
   runDisplayAgent,
   runDisplayModel,
   sortProjectsByActivity,
+  stripSwarmGoalBoilerplate,
   type RunFamilyGroup,
+  type RunListScope,
 } from "../shared/helpers";
 import { stripMarkdownToPlain } from "../shared/markdown";
 import { NewRunForm } from "./new-run-form";
@@ -54,7 +62,6 @@ export function EnsembleConsoleScreen({ theme, layout, params, openSettings }: E
 }
 
 type CompactTab = "runs" | "detail" | "new";
-type RunListScope = "all" | "active" | "archived";
 
 export function EnsembleConsole({
   theme,
@@ -67,9 +74,13 @@ export function EnsembleConsole({
   onRelockProject,
   openSettings,
 }: EnsembleConsoleProps) {
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId ?? null);
-  const [projectFilter, setProjectFilter] = useState<string>(lockedProjectId ?? initialProjectId ?? "all");
-  const [listScope, setListScope] = useState<RunListScope>("all");
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(
+    () => initialRunId ?? getRememberedConsolePrefs().selectedRunId,
+  );
+  const [projectFilter, setProjectFilter] = useState<string>(
+    () => lockedProjectId ?? initialProjectId ?? getRememberedConsolePrefs().projectFilter,
+  );
+  const [listScope, setListScope] = useState<RunListScope>(() => getRememberedConsolePrefs().listScope);
   const [searchQuery, setSearchQuery] = useState("");
   const [compactTab, setCompactTab] = useState<CompactTab>(initialRunId ? "detail" : "runs");
   const [desktopPane, setDesktopPane] = useState<"detail" | "new">("detail");
@@ -80,7 +91,7 @@ export function EnsembleConsole({
 
   useEffect(() => {
     if (!initialRunId) return;
-    setSelectedRunId(initialRunId);
+    setSelectedRunId(rememberConsoleSelectedRunId(initialRunId));
     setCompactTab("detail");
     setDesktopPane("detail");
   }, [initialRunId]);
@@ -90,12 +101,29 @@ export function EnsembleConsole({
       setProjectFilter(lockedProjectId);
       return;
     }
-    if (initialProjectId) setProjectFilter(initialProjectId);
+    if (initialProjectId) {
+      setProjectFilter(rememberConsoleProjectFilter(initialProjectId));
+    }
   }, [lockedProjectId, initialProjectId]);
 
   const projects = overview?.projects ?? [];
   const runs = overview?.runs ?? [];
   const archivedRuns = overview?.archived_runs ?? [];
+
+  useEffect(() => {
+    if (lockedProjectId || !overview) return;
+    const valid = normalizeProjectFilter(projectFilter, overview.projects);
+    if (valid !== projectFilter) {
+      setProjectFilter(rememberConsoleProjectFilter(valid));
+    }
+  }, [lockedProjectId, overview, projectFilter]);
+
+  const projectNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of projects) map.set(p.id, p.name);
+    return map;
+  }, [projects]);
+
   const approvals = useMemo<Approval[]>(
     () => (overview ? overview.approvals.filter((a) => a.status === "pending") : []),
     [overview],
@@ -129,14 +157,23 @@ export function EnsembleConsole({
     if (!q) return base;
     return base.filter((g) => {
       const conclusion = extractRunConclusion(g.root);
-      const hay = `${g.root.id} ${g.root.goal || ""} ${g.root.label || ""} ${conclusion}`.toLowerCase();
+      const displayTitle = formatRunDisplayTitle(g.root);
+      const hay = `${g.root.id} ${displayTitle} ${g.root.goal || ""} ${g.root.label || ""} ${conclusion}`.toLowerCase();
       return hay.includes(q);
     });
   }, [listScope, activeGroups, archivedGroups, searchQuery]);
 
+  const handleListScopeChange = useCallback((next: RunListScope) => {
+    setListScope(rememberConsoleListScope(next));
+  }, []);
+
+  const handleFilterChange = useCallback((next: string) => {
+    setProjectFilter(rememberConsoleProjectFilter(next));
+  }, []);
+
   const selectRun = useCallback(
     (runId: string) => {
-      setSelectedRunId(runId);
+      setSelectedRunId(rememberConsoleSelectedRunId(runId));
       if (compact) setCompactTab("detail");
       else setDesktopPane("detail");
     },
@@ -150,7 +187,7 @@ export function EnsembleConsole({
 
   const handleCreated = useCallback(
     (run: Run) => {
-      setSelectedRunId(run.id);
+      setSelectedRunId(rememberConsoleSelectedRunId(run.id));
       if (compact) setCompactTab("detail");
       else setDesktopPane("detail");
       void refresh();
@@ -195,6 +232,7 @@ export function EnsembleConsole({
         runId={selectedRunId}
         compact={compact}
         liveHeadlines={liveHeadlines}
+        approvals={overview?.approvals}
         onBack={compact ? () => setCompactTab("runs") : undefined}
       />
     </PluginErrorBoundary>
@@ -230,9 +268,9 @@ export function EnsembleConsole({
       lockedProjectId={lockedProjectId ?? null}
       selectedRunId={selectedRunId}
       liveHeadlines={liveHeadlines}
-      onListScopeChange={setListScope}
+      onListScopeChange={handleListScopeChange}
       onSearchChange={setSearchQuery}
-      onFilterChange={setProjectFilter}
+      onFilterChange={handleFilterChange}
       onSelectRun={selectRun}
     />
   );
@@ -298,12 +336,14 @@ export function EnsembleConsole({
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap", flex: 1 }}>
           <MetaChip theme={theme} label={`${activeCount} 活跃`} />
-          <MetaChip
-            theme={theme}
-            label={`${approvals.length} 待审`}
-            color={approvals.length > 0 ? theme.colors.statusWarning : undefined}
-          />
-          <MetaChip theme={theme} label={formatUsd(totalSpend)} />
+          {approvals.length > 0 ? (
+            <MetaChip
+              theme={theme}
+              label={`${approvals.length} 待审`}
+              color={theme.colors.statusWarning}
+            />
+          ) : null}
+          {totalSpend > 0 ? <MetaChip theme={theme} label={formatUsd(totalSpend)} /> : null}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <Pressable
@@ -460,7 +500,12 @@ export function EnsembleConsole({
                     {approval.title}
                   </Text>
                   {approval.category ? <MetaChip theme={theme} label={approval.category} /> : null}
-                  {approval.project_id ? <MetaChip theme={theme} label={approval.project_id} /> : null}
+                  {approval.project_id ? (
+                    <MetaChip
+                      theme={theme}
+                      label={projectNameById.get(approval.project_id) || approval.project_id}
+                    />
+                  ) : null}
                 </View>
                 {approval.context ? (
                   <Text
@@ -798,8 +843,9 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
   const root = group.root;
   const { effectiveStatus, familyActive } = resolveFamilyStatus(root, [root, ...group.children]);
   const failedChildren = group.children.filter((c) => c.status === "failed").length;
-  const conclusion = stripMarkdownToPlain(extractRunConclusion(root));
+  const conclusion = stripMarkdownToPlain(stripSwarmGoalBoilerplate(extractRunConclusion(root)));
   const relTime = formatRelativeTime(root.updated_at || root.created_at);
+  const title = formatRunDisplayTitle(root);
   return (
     <Pressable
       accessibilityRole="button"
@@ -825,7 +871,7 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
             flex: 1,
           }}
         >
-          {root.goal || root.label || root.id}
+          {title}
         </Text>
         {relTime ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>{relTime}</Text>
@@ -862,8 +908,10 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         {failedChildren > 0 ? (
           <MetaChip theme={theme} label={`${failedChildren} 失败`} color={theme.colors.statusWarning} />
         ) : null}
-        <MetaChip theme={theme} label={formatUsd(group.totalCostUsd)} />
-        <MetaChip theme={theme} label={`${formatTokensCompact(group.totalTokens)} tok`} />
+        {group.totalCostUsd > 0 ? <MetaChip theme={theme} label={formatUsd(group.totalCostUsd)} /> : null}
+        {group.totalTokens > 0 ? (
+          <MetaChip theme={theme} label={`${formatTokensCompact(group.totalTokens)} tok`} />
+        ) : null}
       </View>
     </Pressable>
   );

@@ -335,7 +335,7 @@ func (s *Store) CreateSwarm(ctx context.Context, req SwarmRequest) (root Run, wo
 
 	// Spawn N completely equal peer workers (no Lead!).
 	workerGoal := swarmWorkerGoal(root.Goal, workerCnt)
-	workerAgent, workerModel := workerInheritedAgentModel(req.AgentCLI, req.Model)
+	workerAgent, workerModel := workerInheritedAgentModel(root.AgentCLI, root.Model)
 	workers = make([]Run, 0, workerCnt)
 	for i := 1; i <= workerCnt; i++ {
 		w, werr := insertRunExec(ctx, tx, Run{
@@ -366,7 +366,7 @@ func (s *Store) CreateSwarm(ctx context.Context, req SwarmRequest) (root Run, wo
 }
 
 func swarmWorkerGoal(goal string, workerCnt int) string {
-	return fmt.Sprintf("Leaderless Peer Swarm Mission (%d equal peers, NO Lead):\n%s\n\nCheck `ensemble task list`, atomically claim an open task (or create & claim a lock task so peers don't collide), verify thoroughly, and mark done.", workerCnt, goal)
+	return fmt.Sprintf("Leaderless Peer Swarm Mission (%d equal peers):\n%s\n\nCheck `ensemble task list`, claim one open task (or create & claim an orthogonal lock card), cross-verify peers' findings, publish evidence, mark `task done`, and yield to `idle` (Swarm Gateway handles final synthesis).", workerCnt, goal)
 }
 
 // LaunchSwarmWorkers is the one-shot gateway entry: it atomically verifies the caller is a swarm

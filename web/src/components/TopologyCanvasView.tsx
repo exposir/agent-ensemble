@@ -58,6 +58,8 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
   const searchQuery = useEnsembleStore((s) => s.searchQuery);
   const topologyHideCompleted = useEnsembleStore((s) => s.topologyHideCompleted);
   const setTopologyHideCompleted = useEnsembleStore((s) => s.setTopologyHideCompleted);
+  const topologyPrefs = useEnsembleStore((s) => s.topologyPrefs);
+  const setTopologyPrefs = useEnsembleStore((s) => s.setTopologyPrefs);
   const selectRun = useEnsembleStore((s) => s.selectRun);
   const setViewMode = useEnsembleStore((s) => s.setViewMode);
   const pushToast = useToastStore((s) => s.pushToast);
@@ -71,16 +73,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
     [curRun, overview.runs],
   );
 
-  const [visualMode, setVisualMode] = useState<TopologyVisualMode>("dag");
-  const [scope, setScope] = useState<TopologyScope>(() =>
-    focusedRoot ? "focused" : "all",
-  );
-  const [showDispatchEdges, setShowDispatchEdges] = useState(true);
-  const [showPeerMailEdges, setShowPeerMailEdges] = useState(true);
-  const [showTaskEdges, setShowTaskEdges] = useState(true);
-  const [showConvergeEdges, setShowConvergeEdges] = useState(true);
-  const [showMinimap, setShowMinimap] = useState(true);
-  const [projectOnly, setProjectOnly] = useState(false);
+  const { visualMode, scope, showDispatchEdges, showPeerMailEdges, showTaskEdges, showConvergeEdges, showMinimap, projectOnly } = topologyPrefs;
 
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [inspectedNodeId, setInspectedNodeId] = useState<string | null>(null);
@@ -411,7 +404,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
   const switchScope = (next: TopologyScope) => {
     invalidateAutoFit();
     setPinnedClusterOrder([]);
-    setScope(next);
+    setTopologyPrefs({ scope: next });
   };
 
   const switchVisualMode = (next: TopologyVisualMode) => {
@@ -423,7 +416,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
     setClusterOffsetsState({});
     setInspectedNodeId(null);
     setInspectedEdgeId(null);
-    setVisualMode(next);
+    setTopologyPrefs({ visualMode: next });
   };
 
   const rawInspectedNode = inspectedNodeId
@@ -717,13 +710,13 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
         showConvergeEdges={showConvergeEdges}
         onSwitchVisualMode={switchVisualMode}
         onSwitchScope={switchScope}
-        onToggleDispatch={() => setShowDispatchEdges((v) => !v)}
-        onTogglePeerMail={() => setShowPeerMailEdges((v) => !v)}
-        onToggleTask={() => setShowTaskEdges((v) => !v)}
-        onToggleConverge={() => setShowConvergeEdges((v) => !v)}
+        onToggleDispatch={() => setTopologyPrefs({ showDispatchEdges: !showDispatchEdges })}
+        onTogglePeerMail={() => setTopologyPrefs({ showPeerMailEdges: !showPeerMailEdges })}
+        onToggleTask={() => setTopologyPrefs({ showTaskEdges: !showTaskEdges })}
+        onToggleConverge={() => setTopologyPrefs({ showConvergeEdges: !showConvergeEdges })}
         onToggleProjectOnly={() => {
           invalidateAutoFit();
-          setProjectOnly((v) => !v);
+          setTopologyPrefs({ projectOnly: !projectOnly });
         }}
         hideCompleted={topologyHideCompleted}
         onToggleHideCompleted={() => setTopologyHideCompleted(!topologyHideCompleted)}
@@ -763,18 +756,13 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
         inspectedEdge={inspectedEdge}
         posts={overview.posts}
         runLabelMap={runLabelMap}
+        nowMs={nowMs} liveHeadlines={liveHeadlines}
         quickMessage={quickMessage}
         sendingQuick={sendingQuick}
         onChangeQuickMessage={setQuickMessage}
         onQuickSend={handleQuickSend}
-        onOpenInWorkspace={(runId) => {
-          selectRun(runId);
-          setViewMode("workspace");
-        }}
-        onClose={() => {
-          setInspectedNodeId(null);
-          setInspectedEdgeId(null);
-        }}
+        onOpenInWorkspace={(runId) => { selectRun(runId); setViewMode("workspace"); }}
+        onClose={() => { setInspectedNodeId(null); setInspectedEdgeId(null); }}
         onRefresh={onRefresh}
       />
 
@@ -790,7 +778,7 @@ export function TopologyCanvasView({ onRefresh }: { onRefresh: () => void }) {
         onZoomBy={(factor) => zoomBy(factor)}
         onResetZoom100={() => setViewport((prev) => ({ ...prev, scale: 1 }))}
         onFitView={fitView}
-        onToggleMinimap={() => setShowMinimap((v) => !v)}
+        onToggleMinimap={() => setTopologyPrefs({ showMinimap: !showMinimap })}
         onResetLayout={resetLayout}
       />
     </div>

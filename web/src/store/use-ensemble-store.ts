@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo 与 ../types 领域实体及 SseEvent 类型
-// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById 懒加载缓存、runFamilyById 归档家族快照、liveHeadlines、子智能体折叠与拓扑隐藏已完成偏好、默认空值分层的 Agent/模型选型与 composerModelVersion v2 迁移、O(1) applySseEvent 增量合并器）、normalizeSwarmWorkers 与 useSelectedRunFamily 选择器
-// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流、持久化 UI 偏好与归档家族按需加载
+// [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo、../lib/api（SteerDeliver 类型）、../types 领域实体与 SseEvent 类型及 ./prefs-normalize 归一化纯函数
+// [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById、runFamilyById、liveHeadlines、拓扑/黑板/归档/选型持久化偏好、按会话分桶的内存草稿、O(1) applySseEvent 增量合并器）、useSelectedRunFamily 及偏好归一化函数重导出
+// [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流、持久化 UI 偏好、会话草稿保活与归档家族按需加载
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import { useMemo } from "react";
 import { create } from "zustand";
@@ -42,6 +42,7 @@ const safeStorage: StateStorage = {
   },
 };
 
+import type { SteerDeliver } from "../lib/api";
 import type {
   OverviewData,
   OverviewStats,
@@ -51,18 +52,39 @@ import type {
   SandboxMode,
   SseDeltaEvent,
 } from "../types";
+import {
+  DEFAULT_TOPOLOGY_PREFS,
+  mergeBoundedRecord,
+  normalizeArchivedOpen,
+  normalizeBoardScope,
+  normalizeNullableId,
+  normalizeSandboxMode,
+  normalizeSwarmDeliver,
+  normalizeSwarmWakeWorkers,
+  normalizeSwarmWorkers,
+  normalizeTopologyPrefs,
+  upsertBoundedRecord,
+  upsertComposerDraft,
+  type BoardScope,
+  type TopologyPrefs,
+} from "./prefs-normalize";
+
+export {
+  DEFAULT_TOPOLOGY_PREFS,
+  normalizeArchivedOpen,
+  normalizeBoardScope,
+  normalizeSandboxMode,
+  normalizeSwarmDeliver,
+  normalizeSwarmWakeWorkers,
+  normalizeSwarmWorkers,
+  normalizeTopologyPrefs,
+  type BoardScope,
+  type TopologyPrefs,
+};
 
 export type ViewMode = "workspace" | "topology" | "board";
 export type InspectorTab = "progress" | "autopilot" | "board" | "state";
 export type ThemeMode = "dark" | "light";
-
-const VALID_SWARM_WORKERS = new Set([0, 2, 3, 4, 6]);
-
-// 0 means the Swarm Gateway entry agent picks worker count automatically; old persisted 2/3/4/6 stay manual.
-export function normalizeSwarmWorkers(value: unknown): number {
-  const n = typeof value === "number" ? value : Number(value);
-  return VALID_SWARM_WORKERS.has(n) ? n : 0;
-}
 
 const emptyOverview: OverviewData = {
   approval_mode: "auto",
@@ -158,6 +180,12 @@ interface EnsembleState {
   composerMode: "lead" | "goal" | "steer";
   notifyEnabled: boolean;
   topologyHideCompleted: boolean;
+  topologyPrefs: TopologyPrefs;
+  boardScope: BoardScope;
+  archivedOpen: boolean;
+
+  // Session-bucketed composer drafts (memory-only, FIFO bounded)
+  composerDrafts: Record<string, string>;
 
   // Drag & Drop workspace organization (persisted)
   pinnedProjectIds: string[];
@@ -171,6 +199,8 @@ interface EnsembleState {
   boardFilter: string;
   runMode: RunMode;
   swarmWorkers: number;
+  swarmDeliver: SteerDeliver;
+  swarmWakeWorkers: number;
   agentCli: string;
   model: string;
   composerModelVersion: number;
@@ -190,6 +220,11 @@ interface EnsembleState {
   setComposerMode: (mode: "lead" | "goal" | "steer") => void;
   setNotifyEnabled: (on: boolean) => void;
   setTopologyHideCompleted: (hide: boolean) => void;
+  setTopologyPrefs: (patch: Partial<TopologyPrefs>) => void;
+  setBoardScope: (scope: BoardScope) => void;
+  setArchivedOpen: (open: boolean) => void;
+  setComposerDraft: (key: string, value: string) => void;
+  clearComposerDraft: (key: string) => void;
   togglePinProject: (projId: string) => void;
   setProjectOrder: (orderedIds: string[]) => void;
   toggleCollapseProject: (projId: string) => void;
@@ -199,6 +234,8 @@ interface EnsembleState {
   setBoardFilter: (q: string) => void;
   setRunMode: (m: RunMode) => void;
   setSwarmWorkers: (n: number) => void;
+  setSwarmDeliver: (deliver: SteerDeliver) => void;
+  setSwarmWakeWorkers: (n: number) => void;
   setAgentCli: (a: string) => void;
   setModel: (m: string) => void;
   setSandboxMode: (s: SandboxMode) => void;
@@ -278,10 +315,10 @@ export const useEnsembleStore = create<EnsembleState>()(
         set({
           overview: normalized,
           runFamilyById: nextFamily,
-          liveHeadlines: {
-            ...cur.liveHeadlines,
-            ...(data?.live_headlines || {}),
-          },
+          liveHeadlines: mergeBoundedRecord(
+            cur.liveHeadlines,
+            data?.live_headlines || {},
+          ),
           selectedRunId: nextRunId,
           selectedProjId: nextProjId,
           composerMode: nextRunId ? nextComposer : "goal",
@@ -289,7 +326,7 @@ export const useEnsembleStore = create<EnsembleState>()(
       },
       cacheFullRun: (run) =>
         set((s) => ({
-          fullRunsById: { ...s.fullRunsById, [run.id]: run },
+          fullRunsById: upsertBoundedRecord(s.fullRunsById, run.id, run),
         })),
       cacheRunFamily: (runId, detail) => {
         const run = detail?.run;
@@ -307,10 +344,10 @@ export const useEnsembleStore = create<EnsembleState>()(
         };
         set((s) => ({
           runFamilyById: { ...s.runFamilyById, [runId]: normalized },
-          fullRunsById: {
-            ...s.fullRunsById,
-            ...Object.fromEntries(normalized.family_runs.map((r) => [r.id, r])),
-          },
+          fullRunsById: mergeBoundedRecord(
+            s.fullRunsById,
+            normalized.family_runs.map((r) => [r.id, r] as const),
+          ),
         }));
       },
       applySseEvent: (ev) => {
@@ -320,7 +357,11 @@ export const useEnsembleStore = create<EnsembleState>()(
         if (ev.type === "run.live" && ev.ref_id) {
           if (ev.headline) {
             set({
-              liveHeadlines: { ...cur.liveHeadlines, [ev.ref_id]: ev.headline },
+              liveHeadlines: upsertBoundedRecord(
+                cur.liveHeadlines,
+                ev.ref_id,
+                ev.headline,
+              ),
             });
           }
           return true;
@@ -530,6 +571,10 @@ export const useEnsembleStore = create<EnsembleState>()(
       composerMode: "goal",
       notifyEnabled: false,
       topologyHideCompleted: true,
+      topologyPrefs: { ...DEFAULT_TOPOLOGY_PREFS },
+      boardScope: "session",
+      archivedOpen: false,
+      composerDrafts: {},
 
       pinnedProjectIds: [],
       projectOrder: [],
@@ -541,6 +586,8 @@ export const useEnsembleStore = create<EnsembleState>()(
       boardFilter: "",
       runMode: "team",
       swarmWorkers: 0,
+      swarmDeliver: "gateway",
+      swarmWakeWorkers: 1,
       agentCli: "",
       model: "",
       composerModelVersion: 2,
@@ -591,6 +638,27 @@ export const useEnsembleStore = create<EnsembleState>()(
       setNotifyEnabled: (notifyEnabled) => set({ notifyEnabled }),
       setTopologyHideCompleted: (topologyHideCompleted) =>
         set({ topologyHideCompleted }),
+      setTopologyPrefs: (patch) =>
+        set((s) => ({
+          topologyPrefs: normalizeTopologyPrefs({
+            ...s.topologyPrefs,
+            ...patch,
+          }),
+        })),
+      setBoardScope: (boardScope) =>
+        set({ boardScope: normalizeBoardScope(boardScope) }),
+      setArchivedOpen: (archivedOpen) =>
+        set({ archivedOpen: normalizeArchivedOpen(archivedOpen) }),
+      setComposerDraft: (key, value) =>
+        set((s) => {
+          const next = upsertComposerDraft(s.composerDrafts, key, value);
+          return next === s.composerDrafts ? s : { composerDrafts: next };
+        }),
+      clearComposerDraft: (key) =>
+        set((s) => {
+          const next = upsertComposerDraft(s.composerDrafts, key, "");
+          return next === s.composerDrafts ? s : { composerDrafts: next };
+        }),
       togglePinProject: (projId) =>
         set((s) => {
           const exists = s.pinnedProjectIds.includes(projId);
@@ -622,9 +690,14 @@ export const useEnsembleStore = create<EnsembleState>()(
       setRunMode: (runMode) => set({ runMode }),
       setSwarmWorkers: (swarmWorkers) =>
         set({ swarmWorkers: normalizeSwarmWorkers(swarmWorkers) }),
+      setSwarmDeliver: (swarmDeliver) =>
+        set({ swarmDeliver: normalizeSwarmDeliver(swarmDeliver) }),
+      setSwarmWakeWorkers: (swarmWakeWorkers) =>
+        set({ swarmWakeWorkers: normalizeSwarmWakeWorkers(swarmWakeWorkers) }),
       setAgentCli: (agentCli) => set({ agentCli }),
       setModel: (model) => set({ model }),
-      setSandboxMode: (sandboxMode) => set({ sandboxMode }),
+      setSandboxMode: (sandboxMode) =>
+        set({ sandboxMode: normalizeSandboxMode(sandboxMode) }),
       setVerifyOpen: (verifyOpen) => set({ verifyOpen }),
       setVerifyCmd: (verifyCmd) => set({ verifyCmd }),
     }),
@@ -640,6 +713,19 @@ export const useEnsembleStore = create<EnsembleState>()(
           ...saved,
         };
         merged.swarmWorkers = normalizeSwarmWorkers(merged.swarmWorkers);
+        merged.swarmDeliver = normalizeSwarmDeliver(merged.swarmDeliver);
+        merged.swarmWakeWorkers = normalizeSwarmWakeWorkers(
+          merged.swarmWakeWorkers,
+        );
+        merged.sandboxMode = normalizeSandboxMode(merged.sandboxMode);
+        merged.topologyPrefs = normalizeTopologyPrefs(merged.topologyPrefs);
+        merged.boardScope = normalizeBoardScope(merged.boardScope);
+        merged.archivedOpen = normalizeArchivedOpen(merged.archivedOpen);
+        merged.selectedProjId = normalizeNullableId(merged.selectedProjId);
+        merged.selectedRunId = normalizeNullableId(merged.selectedRunId);
+        if (merged.selectedRunId && merged.composerMode === "goal") {
+          merged.composerMode = "lead";
+        }
         const savedVersion =
           typeof saved.composerModelVersion === "number"
             ? saved.composerModelVersion
@@ -657,8 +743,13 @@ export const useEnsembleStore = create<EnsembleState>()(
         viewMode: s.viewMode,
         inspectorOpen: s.inspectorOpen,
         rightTab: s.rightTab,
+        selectedProjId: s.selectedProjId,
+        selectedRunId: s.selectedRunId,
         notifyEnabled: s.notifyEnabled,
         topologyHideCompleted: s.topologyHideCompleted,
+        topologyPrefs: s.topologyPrefs,
+        boardScope: s.boardScope,
+        archivedOpen: s.archivedOpen,
         pinnedProjectIds: s.pinnedProjectIds,
         projectOrder: s.projectOrder,
         collapsedProjects: s.collapsedProjects,
@@ -666,9 +757,12 @@ export const useEnsembleStore = create<EnsembleState>()(
         expandedRunTeams: s.expandedRunTeams,
         runMode: s.runMode,
         swarmWorkers: s.swarmWorkers,
+        swarmDeliver: s.swarmDeliver,
+        swarmWakeWorkers: s.swarmWakeWorkers,
         agentCli: s.agentCli,
         model: s.model,
         composerModelVersion: s.composerModelVersion,
+        sandboxMode: s.sandboxMode,
       }),
     },
   ),

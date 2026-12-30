@@ -9,7 +9,6 @@ import { EnsembleSettingsScreen } from "./client/settings";
 import {
   EnsembleComposerPill,
   EnsembleSidebarItem,
-  EnsembleWorkspaceBadge,
 } from "./client/sidebar";
 import { EnsembleWorkspacePanel } from "./client/workspace-panel";
 import { createRunRpc, getOverviewRpc } from "./shared/contracts";
@@ -40,13 +39,6 @@ export default function contribute(client: PluginClientContext) {
     id: "ensemble",
     title: "Agent Ensemble",
     Component: EnsembleSidebarItem,
-  });
-
-  const stopBadge = client.addWorkspaceRowBadgeItem({
-    id: "ensemble-badge",
-    title: "Agent Ensemble",
-    icon: "Hexagon",
-    Component: EnsembleWorkspaceBadge,
   });
 
   const stopPanel = client.addWorkspacePanel({
@@ -133,7 +125,6 @@ export default function contribute(client: PluginClientContext) {
     void stopCommand();
     void stopPill();
     void stopPanel();
-    void stopBadge();
     void stopSidebar();
     void stopScreen();
   };

@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 internal/store 的 Run/Project 与默认常量，以及标准库 fmt、strings
 // [OUTPUT]: 导出 EffectiveAgentForRequest、AdaptModelForRequest、splitModelAndEffort 与 appendAgyStepUpdateTail
-// [POS]: internal/runner 的异构分层解析与 agy stream-json 实时尾解析层，根主控默认 agy/gemini-4-neon-high、工蜂默认 claude/group/deepseek1214
+// [POS]: internal/runner 的 Agent/Model 默认解析与 agy stream-json 实时尾解析层，主控与工蜂全员统一默认 agy/gemini-4-neon-high，并兼容历史 claude/codex 热话题
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package runner
 
@@ -87,29 +87,38 @@ func EffectiveAgentForRequest(req Request) string {
 	return store.DefaultAgent
 }
 
-// AdaptModelForRequest resolves the effective model with heterogeneous tiers:
-//   - explicit Run.Model always wins;
-//   - agy defaults to store.DefaultRootModel and passes non-DeepSeek models through verbatim
-//     (no synthetic #high/#medium effort suffix);
-//   - other agents fall back to the project/global model plus role-aware effort tiering.
+const legacyNonAgyDefaultModel = "group/deepseek1214"
+
+// AdaptModelForRequest resolves the effective model:
+//   - explicit Run.Model always wins (except deepseek aliases on agy, which fall back to DefaultModel);
+//   - agy defaults to project/global DefaultModel (gemini-4-neon-high) without synthetic effort suffix;
+//   - non-agy agents (explicit overrides or resumed legacy claude/codex topics) ignore agy's gemini-*
+//     project default and fall back to legacyNonAgyDefaultModel with role-aware effort tiering.
 func AdaptModelForRequest(agent string, req Request) string {
 	raw := strings.TrimSpace(req.Run.Model)
-	if raw == "" {
-		if agent == store.DefaultRootAgent {
-			raw = store.DefaultRootModel
-		} else {
-			raw = strings.TrimSpace(req.Project.DefaultModel)
-			if raw == "" {
+	if agent == store.DefaultAgent {
+		if raw == "" {
+			projModel := strings.TrimSpace(req.Project.DefaultModel)
+			lowProj := strings.ToLower(strings.TrimSuffix(strings.Split(projModel, "#")[0], "[1m]"))
+			if projModel != "" && !strings.HasPrefix(lowProj, "group/deepseek") && lowProj != "deepseek1214" && lowProj != "deepseek-flash-1214" && !strings.HasPrefix(lowProj, "claude-") && !strings.HasPrefix(lowProj, "gpt-") {
+				raw = projModel
+			} else {
 				raw = store.DefaultModel
 			}
 		}
-	}
-	if agent == store.DefaultRootAgent {
 		low := strings.ToLower(strings.TrimSuffix(strings.Split(raw, "#")[0], "[1m]"))
 		if low == "group/deepseek1214" || low == "deepseek1214" || low == "deepseek-flash-1214" {
-			return store.DefaultRootModel
+			return store.DefaultModel
 		}
 		return AdaptModelForAgent(agent, raw)
+	}
+	if raw == "" {
+		projModel := strings.TrimSpace(req.Project.DefaultModel)
+		if projModel != "" && !strings.HasPrefix(strings.ToLower(projModel), "gemini-") {
+			raw = projModel
+		} else {
+			raw = legacyNonAgyDefaultModel
+		}
 	}
 	if !strings.Contains(raw, "#") {
 		raw = raw + "#" + DefaultEffortForRun(req.Run)

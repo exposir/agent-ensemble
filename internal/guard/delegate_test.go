@@ -195,31 +195,52 @@ func TestEvaluateDelegateHookDeniesEveryOtherTool(t *testing.T) {
 	}
 }
 
-func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
-	for _, want := range []string{
-		"Delegate Mode",
-		"不派生子代理",
-		"paseo-progress",
-		"零工具直接回答",
-		"ensemble task add -q",
-		"--blocked-by",
-		"--assignee",
-		"ensemble spawn",
-		"idle",
-		"STATE.md",
-		"ensemble approve",
-		"--category external_write",
-		"--exec",
-		"--dir",
-	} {
-		if !strings.Contains(DelegateModeSystemPrompt, want) {
-			t.Fatalf("system prompt missing %q", want)
+func assertNoDefensiveProse(t *testing.T, label, text string) {
+	t.Helper()
+	lower := strings.ToLower(text)
+	for _, bad := range []string{"never", "do not", "严禁", "绝不", "禁止", "不要", "切勿", "must remain untouched", "untrusted"} {
+		if strings.Contains(lower, bad) {
+			t.Fatalf("%s must not contain defensive wording %q:\n%s", label, bad, text)
 		}
 	}
-	for _, want := range []string{"上报", "ensemble approve", "--exec", "--dir", "组长或蜂群入口", "验证证据"} {
-		if !strings.Contains(WorkerAutonomySystemPrompt, want) {
-			t.Fatalf("WorkerAutonomySystemPrompt missing %q", want)
+}
+
+func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prompt string
+		wants  []string
+	}{
+		{
+			name:   "DelegateModeSystemPrompt",
+			prompt: DelegateModeSystemPrompt,
+			wants:  []string{"Delegate Mode", "不派生子代理", "paseo-progress", "零工具直接回答", "DAG", "idle", "ensemble approve"},
+		},
+		{
+			name:   "WorkerAutonomySystemPrompt",
+			prompt: WorkerAutonomySystemPrompt,
+			wants:  []string{"自治成员", "不派生子代理", "paseo-progress", "交叉证伪", "上报", "ensemble approve"},
+		},
+	} {
+		if len(tc.prompt) > 600 {
+			t.Fatalf("%s exceeds 600-byte budget: got %d bytes", tc.name, len(tc.prompt))
 		}
+		assertNoDefensiveProse(t, tc.name, tc.prompt)
+		for _, want := range tc.wants {
+			if !strings.Contains(tc.prompt, want) {
+				t.Fatalf("%s missing %q:\n%s", tc.name, want, tc.prompt)
+			}
+		}
+	}
+	for _, reason := range []string{
+		DelegateBashDenyReason,
+		DelegateReadDenyReason,
+		SwarmGatewayLaunchBashDenyReason,
+		SwarmGatewayObserveBashDenyReason,
+		SwarmGatewaySettledBashDenyReason,
+		SwarmGatewayReadDenyReason,
+	} {
+		assertNoDefensiveProse(t, "DenyReason", reason)
 	}
 }
 
@@ -699,7 +720,11 @@ func TestEvaluateSwarmGatewayHookReadAndToolBoundary(t *testing.T) {
 }
 
 func TestSwarmGatewaySystemPromptCoversPhasesAndBoundaries(t *testing.T) {
-	for _, want := range []string{"Swarm Gateway", "swarm-launch", "swarm-post", "--workers", "--peers", "workers", "2..16", "idle", "只读", "ensemble show", "STATE.md", "paseo-progress", "ensemble approve", "--category external_write", "--exec", "--dir"} {
+	if len(SwarmGatewaySystemPrompt) > 600 {
+		t.Fatalf("SwarmGatewaySystemPrompt exceeds 600-byte budget: got %d bytes", len(SwarmGatewaySystemPrompt))
+	}
+	assertNoDefensiveProse(t, "SwarmGatewaySystemPrompt", SwarmGatewaySystemPrompt)
+	for _, want := range []string{"Swarm Gateway", "不派生子代理", "paseo-progress", "正交", "idle", "只读", "ensemble approve"} {
 		if !strings.Contains(SwarmGatewaySystemPrompt, want) {
 			t.Fatalf("SwarmGatewaySystemPrompt missing %q", want)
 		}

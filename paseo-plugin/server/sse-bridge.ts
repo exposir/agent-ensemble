@@ -1,10 +1,11 @@
-// [INPUT]: 依赖 @getpaseo/plugin/server 通知类型、ensemble-client 回环地址校验与标准库 fetch/ReadableStream/AbortController
+// [INPUT]: 依赖 @getpaseo/plugin/server 通知类型、ensemble-client 回环地址校验、shared/helpers.ts 标题清洗与标准库 fetch/ReadableStream/AbortController
 // [OUTPUT]: 导出 EnsembleEventBridge、WatchEvent 与通知去重/重连/广播能力
 // [POS]: Paseo 插件 Server 运行时的后台 SSE 桥接层，把本机 Agent Ensemble /api/events 转成订阅事件与手机推送
 import type {
   PluginNotificationSendInput,
   PluginNotificationSendResult,
 } from "@getpaseo/plugin/server";
+import { formatRunDisplayTitle, stripSwarmGoalBoilerplate } from "../shared/helpers.ts";
 import { normalizeEnsembleBaseUrl } from "./ensemble-client.ts";
 
 const DEFAULT_BACKOFF_MS = [1_000, 2_000, 5_000, 10_000];
@@ -403,18 +404,25 @@ export class EnsembleEventBridge {
       : `ensemble:${outcome}:${refId}`;
     if (!this.rememberKey(key)) return;
 
-    const label = nonEmptyString(run?.label) ?? nonEmptyString(run?.id) ?? refId;
-    const goal = nonEmptyString(run?.goal);
+    const runId = nonEmptyString(run?.id) ?? refId;
+    const rawGoal = nonEmptyString(run?.goal);
+    const cleanGoal = stripSwarmGoalBoilerplate(rawGoal);
+    const displayTitle =
+      formatRunDisplayTitle({
+        id: runId,
+        label: nonEmptyString(run?.label),
+        goal: rawGoal,
+      }) || runId;
     const lastError = nonEmptyString(run?.last_error);
     const body =
       outcome === "failed"
-        ? clipText(lastError || message || goal || `会话 ${refId} 执行失败`, 180)
-        : clipText(message || goal || `会话 ${refId} 已完成`, 180);
+        ? clipText(lastError || message || cleanGoal || `会话 ${refId} 执行失败`, 180)
+        : clipText(message || cleanGoal || `会话 ${refId} 已完成`, 180);
     await this.sendNotificationSafe({
       title:
         outcome === "failed"
-          ? `Agent Ensemble 失败 · ${clipText(label, 60)}`
-          : `Agent Ensemble 已完成 · ${clipText(label, 60)}`,
+          ? `Agent Ensemble 失败 · ${clipText(displayTitle, 60)}`
+          : `Agent Ensemble 已完成 · ${clipText(displayTitle, 60)}`,
       body,
       key,
       open: {

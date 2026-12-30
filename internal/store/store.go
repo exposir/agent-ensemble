@@ -135,8 +135,8 @@ CREATE TABLE IF NOT EXISTS projects (
 	id TEXT PRIMARY KEY,
 	name TEXT UNIQUE NOT NULL,
 	path TEXT NOT NULL,
-	default_agent TEXT NOT NULL DEFAULT 'claude',
-	default_model TEXT NOT NULL DEFAULT 'group/deepseek1214',
+	default_agent TEXT NOT NULL DEFAULT 'agy',
+	default_model TEXT NOT NULL DEFAULT 'gemini-4-neon-high',
 	sandbox_mode TEXT NOT NULL DEFAULT 'worktree',
 	max_parallel INTEGER NOT NULL DEFAULT 4,
 	max_depth INTEGER NOT NULL DEFAULT 3,
@@ -303,6 +303,12 @@ CREATE TABLE IF NOT EXISTS settings (
 		`CREATE INDEX IF NOT EXISTS idx_runs_archived_updated ON runs(archived_at, updated_at DESC)`,
 	} {
 		_, _ = s.db.Exec(stmt)
+	}
+	// One-shot upgrade for pre-existing workspaces still carrying the legacy claude/deepseek default.
+	var migrated string
+	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key='migration_default_agy_v1'`).Scan(&migrated); err != nil || migrated != "1" {
+		_, _ = s.db.Exec(`UPDATE projects SET default_agent=?, default_model=? WHERE default_agent='claude' AND default_model='group/deepseek1214'`, DefaultAgent, DefaultModel)
+		_, _ = s.db.Exec(`INSERT OR REPLACE INTO settings(key, value) VALUES('migration_default_agy_v1', '1')`)
 	}
 	return nil
 }

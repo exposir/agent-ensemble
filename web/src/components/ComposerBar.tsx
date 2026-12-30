@@ -1,6 +1,6 @@
-// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/composer-options、../lib/utils、../store/use-toast-store 与 ./ui/NovaSelect
-// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群只读问入口/收口补查/黑板投递切换（复用 getSwarmDeliverCopy 文案）与多模态附件上传输入栏组件
-// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，检视子成员时默认锚定当前会话组长，蜂群会话默认只读询问入口代理且切换会话自动回落，主输入框收口横向溢流
+// [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/composer-options、../lib/run-display、../lib/utils、../store/use-ensemble-store、../store/use-toast-store 与 ./ui/NovaSelect
+// [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群入口/黑板投递切换、按目标分桶保活草稿与多模态附件上传输入栏组件
+// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，按会话/目标分桶读写内存草稿，蜂群会话持久化记忆上次入口/黑板投递与唤醒人数选择，主输入框收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -22,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 
-import { api, type SteerDeliver } from "../lib/api";
+import { api } from "../lib/api";
 import { appendAttachmentsToPrompt, fmtFileSize } from "../lib/attachments";
 import {
   COMPOSER_AGENT_OPTIONS,
@@ -34,6 +34,7 @@ import {
   SWARM_WAKE_OPTIONS,
   getSwarmDeliverCopy,
 } from "../lib/composer-options";
+import { runDisplayTitle } from "../lib/run-display";
 import { cn, resolveRootRun } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
@@ -62,12 +63,14 @@ export function ComposerBar({
   curProj,
   draftSeed,
   onDraftConsumed,
+  onMessageSent,
   onRefresh,
 }: {
   curRun: Run | null;
   curProj: Project | null;
   draftSeed?: string;
   onDraftConsumed?: () => void;
+  onMessageSent?: () => void;
   onRefresh: () => void;
 }) {
   const overviewRuns = useEnsembleStore((s) => s.overview.runs);
@@ -79,6 +82,10 @@ export function ComposerBar({
   const setRunMode = useEnsembleStore((s) => s.setRunMode);
   const swarmWorkers = useEnsembleStore((s) => s.swarmWorkers);
   const setSwarmWorkers = useEnsembleStore((s) => s.setSwarmWorkers);
+  const swarmDeliver = useEnsembleStore((s) => s.swarmDeliver);
+  const setSwarmDeliver = useEnsembleStore((s) => s.setSwarmDeliver);
+  const swarmWakeWorkers = useEnsembleStore((s) => s.swarmWakeWorkers);
+  const setSwarmWakeWorkers = useEnsembleStore((s) => s.setSwarmWakeWorkers);
   const agentCli = useEnsembleStore((s) => s.agentCli);
   const setAgentCli = useEnsembleStore((s) => s.setAgentCli);
   const model = useEnsembleStore((s) => s.model);
@@ -89,14 +96,13 @@ export function ComposerBar({
   const setVerifyOpen = useEnsembleStore((s) => s.setVerifyOpen);
   const verifyCmd = useEnsembleStore((s) => s.verifyCmd);
   const setVerifyCmd = useEnsembleStore((s) => s.setVerifyCmd);
+  const setComposerDraft = useEnsembleStore((s) => s.setComposerDraft);
+  const clearComposerDraft = useEnsembleStore((s) => s.clearComposerDraft);
   const pushToast = useToastStore((s) => s.pushToast);
 
-  const [promptText, setPromptText] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
-  const [swarmDeliver, setSwarmDeliver] = useState<SteerDeliver>("gateway");
-  const [swarmWakeWorkers, setSwarmWakeWorkers] = useState<number>(1);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadSeqRef = useRef(0);
@@ -115,6 +121,15 @@ export function ComposerBar({
         (composerMode === "steer" && !isChildView)),
   );
   const targetLeadRun = isIntervenePeer ? curRun : rootRun || curRun;
+  const draftKey =
+    isIntervenePeer && curRun
+      ? `steer:${curRun.id}`
+      : isSessionLead && targetLeadRun
+        ? `lead:${targetLeadRun.id}`
+        : `goal:${curProj?.id || "__default__"}`;
+  const promptText = useEnsembleStore((s) => s.composerDrafts[draftKey] ?? "");
+  const curRunTitle = runDisplayTitle(curRun);
+  const targetLeadTitle = runDisplayTitle(targetLeadRun);
   const swarmSessionRunId =
     isSessionLead && targetLeadRun?.mode === "swarm" ? targetLeadRun.id : null;
   const isSwarmSession = Boolean(swarmSessionRunId);
@@ -132,11 +147,6 @@ export function ComposerBar({
   const hasText = promptText.trim().length > 0;
   const hasVerify = Boolean(verifyCmd.trim());
 
-  // Any switch to another session must fall back to read-only gateway queries before paint so a stray Enter can't wake workers.
-  useLayoutEffect(() => {
-    setSwarmDeliver("gateway");
-    setSwarmWakeWorkers(1);
-  }, [swarmSessionRunId]);
   const readyAttachments = useMemo(
     () =>
       attachments.flatMap((item) =>
@@ -152,10 +162,10 @@ export function ComposerBar({
   // Accept one-click starter prompt from empty state
   useEffect(() => {
     if (!draftSeed) return;
-    setPromptText(draftSeed);
+    setComposerDraft(draftKey, draftSeed);
     onDraftConsumed?.();
     requestAnimationFrame(() => textareaRef.current?.focus());
-  }, [draftSeed, onDraftConsumed]);
+  }, [draftKey, draftSeed, onDraftConsumed, setComposerDraft]);
 
   // Smooth auto-resize textarea up to 220px
   useLayoutEffect(() => {
@@ -291,16 +301,17 @@ export function ComposerBar({
         } else {
           await api.steerRun(targetLeadRun.id, text);
         }
-        setPromptText("");
+        clearComposerDraft(draftKey);
         setAttachments([]);
         pushToast(
           isSwarmSession
             ? swarmCopy.toast
             : isIntervenePeer
-              ? `已向子成员 ${targetLeadRun.label || targetLeadRun.id} 发送插话指令`
-              : `已发送给会话组长 ${targetLeadRun.label || targetLeadRun.id}`,
+              ? `已向子成员 ${targetLeadTitle} 发送插话指令`
+              : `已发送给会话组长 ${targetLeadTitle}`,
           isSwarmBlackboard ? "amber" : "green",
         );
+        onMessageSent?.();
         onRefresh();
       } else {
         if (!curProj) {
@@ -318,7 +329,7 @@ export function ComposerBar({
           verify_cmd:
             verifyOpen && verifyCmd.trim() ? verifyCmd.trim() : undefined,
         });
-        setPromptText("");
+        clearComposerDraft(draftKey);
         setAttachments([]);
         setVerifyCmd("");
         selectRun(created.id);
@@ -330,6 +341,7 @@ export function ComposerBar({
             : `已在 ${curProj.name} 启动新会话组长`,
           "green",
         );
+        onMessageSent?.();
         onRefresh();
       }
     } catch (err) {
@@ -362,7 +374,7 @@ export function ComposerBar({
           onChange={handleFileInputChange}
         />
         {curRun && (
-          <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 text-[11px]">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 text-[11px]">
             <div className="flex min-w-0 items-center gap-1.5 text-[var(--subtle-foreground)]">
               {isIntervenePeer ? (
                 <>
@@ -370,7 +382,7 @@ export function ComposerBar({
                   <span className="truncate" data-testid="composer-peer-banner">
                     插话干预子成员{" "}
                     <span className="font-medium text-[var(--foreground)]">
-                      {curRun.label || curRun.id}
+                      {curRunTitle}
                     </span>
                   </span>
                 </>
@@ -382,7 +394,7 @@ export function ComposerBar({
                       <>
                         {swarmCopy.label}{" "}
                         <span className={cn("font-medium", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--foreground)]")}>
-                          {targetLeadRun.label || targetLeadRun.id}
+                          {targetLeadTitle}
                         </span>
                         {" · "}
                         {swarmCopy.banner}
@@ -391,10 +403,10 @@ export function ComposerBar({
                       <>
                         发给当前会话组长{" "}
                         <span className="font-medium text-[var(--foreground)]">
-                          {targetLeadRun.label || targetLeadRun.id}
+                          {targetLeadTitle}
                         </span>
                         {isChildView
-                          ? `（正在检视 ${curRun.label || curRun.id}，对话仍默认归口本会话组长）`
+                          ? `（正在检视 ${curRunTitle}，对话仍默认归口本会话组长）`
                           : "（独立分支与热上下文 · 自动直答或按需拉队）"}
                       </>
                     )}
@@ -558,7 +570,7 @@ export function ComposerBar({
           ref={textareaRef}
           rows={1}
           value={promptText}
-          onChange={(e) => setPromptText(e.target.value)}
+          onChange={(e) => setComposerDraft(draftKey, e.target.value)}
           onPaste={handlePaste}
           onKeyDown={(e) => {
             if (
@@ -572,11 +584,11 @@ export function ComposerBar({
           }}
           placeholder={
             isIntervenePeer && curRun
-              ? `向子成员 ${curRun.label || curRun.id} 追加纠偏或补充要求…`
+              ? `向子成员 ${curRunTitle} 追加纠偏或补充要求…`
               : isSessionLead && targetLeadRun
                 ? isSwarmSession
                   ? `${swarmCopy.banner}…`
-                  : `向当前会话组长 ${targetLeadRun.label || targetLeadRun.id} 继续追问或追加任务…`
+                  : `向当前会话组长 ${targetLeadTitle} 继续追问或追加任务…`
                 : normalizedRunMode === "swarm"
                   ? swarmWorkers === 0
                     ? `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（入口代理自动评估人数，工蜂全自主协作，收官结构化汇总）…`

@@ -113,7 +113,7 @@ export function TopologyWorldPlane({
               <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--foreground)]">
                 {title}
               </span>
-              <span className="shrink-0 font-mono text-[10px] text-[var(--subtle-foreground)] tabular">
+              <span className="min-w-0 max-w-[60%] truncate font-mono text-[10px] text-[var(--subtle-foreground)] tabular">
                 {cluster.rollup.projectName} · {cluster.rollup.totalAgents} Agent
                 · {cluster.rollup.totalTurns} 轮调度
                 {cluster.rollup.tasksTotal > 0
@@ -172,8 +172,18 @@ export function TopologyWorldPlane({
                   {statusLabel(lane.status)}
                 </Badge>
               </div>
-              <div className="truncate text-[12px] font-semibold text-[var(--foreground)]">
+              <div
+                className="truncate text-[12px] font-semibold text-[var(--foreground)]"
+                title={lane.label}
+              >
                 {lane.label}
+              </div>
+              <div
+                data-testid={`swimlane-agent-model-${lane.run?.id || lane.id}`}
+                className="truncate font-mono text-[9.5px] text-[var(--muted-foreground)]"
+                title={`${lane.agentLabel} · ${lane.modelLabel}`}
+              >
+                {lane.agentLabel} · {lane.modelLabel}
               </div>
               <div className="truncate font-mono text-[9.5px] text-[var(--subtle-foreground)]">
                 sandbox: {lane.sandboxLabel}

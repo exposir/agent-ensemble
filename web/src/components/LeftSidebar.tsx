@@ -1,8 +1,8 @@
-// [INPUT]: 依赖 react、motion/react、@dnd-kit/*、lucide-react、../lib/api、../store/use-ensemble-store 与 ./ui/*
-// [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与支持搜索过滤计数的已归档会话折叠区导航栏组件
+// [INPUT]: 依赖 react、motion/react、@dnd-kit/*、lucide-react、../lib/api、../lib/run-display、../store/use-ensemble-store 与 ./ui/*
+// [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与持久化/自动展开的已归档会话折叠区导航栏组件
 // [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤匹配与预算计量栏，纵向滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   closestCenter,
@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 
 import { api } from "../lib/api";
+import { runDisplayTitle } from "../lib/run-display";
 import { cn, relTime, runRootGoal, WORKSPACE_COLORS } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
@@ -69,10 +70,11 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("");
   const [adding, setAdding] = useState(false);
-  const [archivedOpen, setArchivedOpen] = useState(false);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
 
   const overview = useEnsembleStore((s) => s.overview);
+  const archivedOpen = useEnsembleStore((s) => s.archivedOpen);
+  const setArchivedOpen = useEnsembleStore((s) => s.setArchivedOpen);
   const searchQuery = useEnsembleStore((s) => s.searchQuery);
   const setSearchQuery = useEnsembleStore((s) => s.setSearchQuery);
   const selectedProjId = useEnsembleStore((s) => s.selectedProjId);
@@ -114,6 +116,20 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
       ),
     [overview.archived_runs],
   );
+
+  const isSelectedArchived = useMemo(
+    () =>
+      Boolean(
+        selectedRunId && archivedRuns.some((r) => r.id === selectedRunId),
+      ),
+    [archivedRuns, selectedRunId],
+  );
+
+  useEffect(() => {
+    if (isSelectedArchived) {
+      setArchivedOpen(true);
+    }
+  }, [isSelectedArchived, selectedRunId, setArchivedOpen]);
 
   const q = searchQuery.trim().toLowerCase();
 
@@ -253,7 +269,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     try {
       await api.archiveRun(root.id, true);
       pushToast(
-        `已归档会话「${root.label || runRootGoal(root).slice(0, 24)}」`,
+        `已归档会话「${runDisplayTitle(root).slice(0, 24)}」`,
         "green",
       );
       if (runFamilyContains(activeRuns, selectedRunId, root.id)) {
@@ -278,7 +294,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     try {
       await api.archiveRun(root.id, false);
       pushToast(
-        `已恢复会话「${root.label || runRootGoal(root).slice(0, 24)}」`,
+        `已恢复会话「${runDisplayTitle(root).slice(0, 24)}」`,
         "green",
       );
       await onRefresh();
@@ -440,7 +456,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
           <button
             type="button"
             data-testid="archived-runs-toggle"
-            onClick={() => setArchivedOpen((v) => !v)}
+            onClick={() => setArchivedOpen(!archivedOpen)}
             className="flex h-6 w-full cursor-pointer items-center justify-between rounded-[var(--radius-md)] px-1.5 text-[11px] font-medium text-[var(--subtle-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
           >
             <span className="inline-flex items-center gap-1.5">
@@ -598,8 +614,8 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
             />
           </div>
           <p className="text-[11px] text-[var(--subtle-foreground)]">
-            默认绑定 <code>Peer · claude</code> +{" "}
-            <code>group/deepseek1214</code> 与独立 <code>worktree</code>{" "}
+            默认绑定 <code>Peer · agy</code> +{" "}
+            <code>gemini-4-neon-high</code> 与独立 <code>worktree</code>{" "}
             分支隔离。
           </p>
         </form>

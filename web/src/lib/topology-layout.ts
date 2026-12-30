@@ -47,7 +47,7 @@ import {
   TURN_W,
   type TurnChip,
 } from "./topology-types";
-import { runRootGoal, statusTone } from "./utils";
+import { runAgentLabel, runModelLabel, runRootGoal, statusTone } from "./utils";
 
 export * from "./topology-types";
 
@@ -153,6 +153,8 @@ function layoutSwimlaneCluster(fam: TeamFamily): RawCluster {
       run: m,
       label: m.label || (m.depth === 0 ? runRootGoal(m).slice(0, 22) : m.id),
       roleLabel: topologyRoleLabel(m),
+      agentLabel: runAgentLabel(m),
+      modelLabel: runModelLabel(m),
       sandboxLabel: topologySandboxLabel(m),
       status: m.status,
       x: CLUSTER_PAD_X,

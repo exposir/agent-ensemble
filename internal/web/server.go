@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store、internal/daemon、embed 静态资源包、同包安全中间件与标准库 net/http、compress/gzip、strconv
-// [OUTPUT]: 导出 Server、NewServer、ListenAndServe，以及回环安全中间件、SPA 静态托管、Slim+Gzip /api/overview、/api/projects、/api/runs 与带 Last-Event-ID 续传的 /api/events SSE 流
+// [INPUT]: 依赖 internal/store、internal/daemon、embed 静态资源包、同包安全中间件与标准库 net/http、compress/gzip、os、strconv、sync/atomic
+// [OUTPUT]: 导出 Server、NewServer、ListenAndServe，以及回环安全中间件、SPA 静态托管、带 X-Ensemble-Boot-ID 实例标识的 Slim+Gzip /api/overview、/api/projects、/api/runs 与带 Last-Event-ID 续传的 /api/events SSE 流
 // [POS]: internal/web 的 HTTP 控制平面核心服务器，与 handlers_actions.go 共同承载桌面端及浏览器的 API 边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -24,9 +26,12 @@ import (
 //go:embed all:static/dist
 var staticFS embed.FS
 
+var serverBootSeq atomic.Uint64
+
 type Server struct {
 	store      *store.Store
 	daemon     *daemon.Daemon
+	bootID     string
 	mux        *http.ServeMux
 	staticRoot fs.FS
 	fileServer http.Handler
@@ -40,6 +45,7 @@ func NewServer(st *store.Store, d *daemon.Daemon) *Server {
 	s := &Server{
 		store:      st,
 		daemon:     d,
+		bootID:     fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), serverBootSeq.Add(1)),
 		mux:        http.NewServeMux(),
 		staticRoot: sub,
 		fileServer: http.FileServer(http.FS(sub)),
@@ -150,6 +156,7 @@ func writeJSONCompressed(w http.ResponseWriter, r *http.Request, code int, v any
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Ensemble-Boot-ID", s.bootID)
 	ctx := r.Context()
 	slimMode := r.URL.Query().Get("slim") == "1" || r.Header.Get("X-Ensemble-Slim") == "1"
 	focusID := strings.TrimSpace(r.URL.Query().Get("focus"))

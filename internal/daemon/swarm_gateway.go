@@ -154,13 +154,14 @@ func (d *Daemon) finalizeSwarmFallback(ctx context.Context, projectID, rootID, n
 
 func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText string, peerNames map[string]string, tasks []store.TeamTask, peers []store.Run) string {
 	var b strings.Builder
-	b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
 	workerCount, allTerminal := swarmWorkerStats(peers)
 	if workerCount > 0 && allTerminal {
-		b.WriteString("All workers are settled/terminal. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
-		b.WriteString("Evaluate with your own judgment: answer directly if no worker execution is needed (or if the request is a host-only action like `git push`/`deploy` blocked in worker sandboxes). Otherwise choose the exact wake count/targets and call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once (e.g. `--workers 1` or `--peers peer-6` for a focused task, `--workers 2..N` for parallel/QA, `--workers all` only for broad exploration).\n")
+		b.WriteString("### Swarm Gateway — Post-Convergence Human Follow-up\n")
+		b.WriteString("All workers are settled. Inspect via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+		b.WriteString("Answer clarifications directly; run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for sign-off); for repo follow-ups, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once.\n")
 	} else {
-		b.WriteString("Do NOT launch workers, message peers, or modify tasks/board. Observe latest state with `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+		b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
+		b.WriteString("Observe live state read-only via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
 	}
 	if rosterText != "" {
 		b.WriteString("\n### Team Roster\n")
@@ -172,7 +173,7 @@ func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText 
 	}
 	b.WriteString("\n\n### Incoming Human Message\n")
 	b.WriteString(formatIncomingMailSection(mail, peerNames))
-	b.WriteString("\n\nAnswer concisely for the human from verified state, then end this turn back to `idle`.")
+	b.WriteString("\n\nAnswer concisely for the human from verified state, then yield to `idle`.")
 	return b.String()
 }
 
@@ -251,7 +252,7 @@ func buildSwarmQuiescencePrompt(root store.Run, peers []store.Run, tasks []store
 	}
 	b.WriteString("\n### Read-Only Inspection\n")
 	fmt.Fprintf(&b, "Full originals & code changes are available via `ensemble show <peer_id>`, `ensemble diff %s`, `ensemble board --run %s`, `ensemble task list`, `ensemble peers`, `ensemble meter`.\n", root.ID, root.ID)
-	b.WriteString("\nReturn the final verified answer (key conclusions, evidence/artifacts, tests, unresolved risks or failed tasks). Do NOT call `ensemble swarm-launch` or modify the board/tasks; end this turn and the host will close the swarm atomically.")
+	b.WriteString("\nReturn the final verified answer (conclusions, evidence/artifacts, tests, open risks); end this turn and the host closes the swarm atomically.")
 	return b.String()
 }
 

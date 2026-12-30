@@ -184,7 +184,7 @@ export function runDisplayAgent(r: Run): string {
   if (lm.startsWith("gpt-")) {
     return "codex";
   }
-  return r.depth === 0 ? "agy" : "claude";
+  return "agy";
 }
 
 export function extractRunConclusion(r: Run | null | undefined): string {
@@ -270,11 +270,206 @@ export function formatTurnTitle(turn: RunTurn): string {
   if (actor.startsWith("peer:")) return `队友消息 (${actor.slice(5)})`;
   const prompt = (turn.prompt || "").trim();
   if (!prompt) return "人工指令";
-  const firstLine = prompt.split("\n").find((l) => l.trim().length > 0)?.trim() ?? prompt;
+  const cleaned = extractCleanTurnPrompt(turn) || stripSwarmGoalBoilerplate(prompt);
+  const firstLine = (cleaned || prompt)
+    .split("\n")
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!firstLine) return "人工追问";
+  if (/^###\s*Swarm Quiescence/i.test(firstLine)) return "全队收敛汇总";
   if (firstLine.startsWith("### Swarm Gateway") || firstLine.startsWith("### Team Roster")) {
     return "人工追问";
   }
   return firstLine.length > 48 ? `${firstLine.slice(0, 48)}…` : firstLine;
+}
+
+const GENERIC_SWARM_LABEL_RE =
+  /^无组长蜂群(?:\s*[（(](?:网关自动编队|\d+\s*工蜂(?:[^）)]*)?)[）)])?$/;
+const WORKER_AUTO_LABEL_RE = /^peer-\d+$/i;
+
+export function isGenericSwarmLabel(label: string | undefined | null): boolean {
+  const trimmed = (label ?? "").trim();
+  if (!trimmed) return false;
+  return GENERIC_SWARM_LABEL_RE.test(trimmed);
+}
+
+/**
+ * Strips daemon-injected prompt wrappers (`Leaderless Peer Swarm Mission (...)`,
+ * `### Team Roster`, `### Swarm Gateway`, and `无组长蜂群自动汇总（0 Lead Token）` fallback headers)
+ * so list titles, notifications, turn prompts, and summary snippets surface the real human task.
+ */
+export function stripSwarmGoalBoilerplate(text: string | undefined | null): string {
+  const raw = (text ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!raw) return "";
+
+  let body = raw;
+
+  // Unwrap daemon Swarm Gateway / Team Lead mail wrapper if present
+  const gatewayMatch =
+    /###\s+(?:Incoming Human Message|Incoming Peer Messages?|Unread Teammate Reports & Mail)[^\n]*\n([\s\S]*)/i.exec(
+      body,
+    );
+  if (gatewayMatch) {
+    const extracted: string[] = [];
+    for (const line of gatewayMatch[1].split("\n")) {
+      const trimmed = line.trim();
+      if (/^###\s+/.test(trimmed)) break;
+      if (
+        /^Answer concisely for the human/i.test(trimmed) ||
+        /^Answer the human directly/i.test(trimmed) ||
+        /^Reply concisely/i.test(trimmed) ||
+        /^Do NOT launch workers/i.test(trimmed)
+      ) {
+        break;
+      }
+      if (/^-\s+\[#\d+\s+/.test(trimmed)) continue;
+      extracted.push(line.replace(/^ {2}/, ""));
+    }
+    const clean = extracted.join("\n").trim();
+    if (clean) body = clean;
+  } else if (/^###\s*Swarm Gateway\b/i.test(body)) {
+    const marker = body.indexOf("Human follow-up:");
+    if (marker >= 0) {
+      body = body.slice(marker + "Human follow-up:".length).trim();
+    } else {
+      return "";
+    }
+  } else if (/^###\s*Swarm Quiescence\b/i.test(body)) {
+    return "";
+  }
+
+  // Strip "Leaderless Peer Swarm Mission (...):" prefix and trailing worker protocol scaffolding
+  if (/^Leaderless Peer Swarm Mission\b/i.test(body)) {
+    body = body.replace(/^Leaderless Peer Swarm Mission(?:\s*\([^)]*\))?\s*[:：]?\s*/i, "");
+    body = body.replace(
+      /\n+\s*(?:Check\s+`?ensemble task list`?|Use\s+`?ensemble\b|Coordinate via\b|You are peer-\d+|###\s+(?:Team Roster|Swarm|Board|Rules|Protocol))[\s\S]*$/i,
+      "",
+    );
+  }
+
+  // Strip leading "### Team Roster" block (heading + roster bullets)
+  if (/^###\s*Team Roster\b/i.test(body)) {
+    const lines = body.split("\n");
+    let i = 1;
+    while (i < lines.length) {
+      const trimmed = lines[i].trim();
+      if (trimmed === "" || /^[-*]\s+/.test(trimmed)) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    body = lines.slice(i).join("\n").trim();
+    if (!body) return "";
+  }
+
+  // Strip host fallback auto-summary headings & inline banner prefixes
+  const cleanedLines: string[] = [];
+  for (const rawLine of body.split("\n")) {
+    let line = rawLine.trim();
+    if (!line) {
+      if (cleanedLines.length > 0) cleanedLines.push("");
+      continue;
+    }
+    if (/^(?:#+\s*)?无组长蜂群自动汇总(?:\s*[（(][^）)]*[）)])?\s*$/.test(line)) {
+      continue;
+    }
+    if (/^>?\s*收口兜底说明[：:]?.*$/.test(line)) {
+      continue;
+    }
+    line = line
+      .replace(/^(?:#+\s*)?无组长蜂群自动汇总(?:\s*[（(][^）)]*[）)])?\s*/g, "")
+      .replace(/^>?\s*收口兜底说明[：:]\s*\S+\s*/g, "")
+      .trim();
+    if (line) cleanedLines.push(line);
+  }
+
+  return cleanedLines
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function firstDisplayLine(text: string): string {
+  for (const rawLine of text.split("\n")) {
+    const cleaned = rawLine
+      .trim()
+      .replace(/^#+\s+/, "")
+      .replace(/^>\s+/, "")
+      .replace(/^[-*]\s+/, "")
+      .trim();
+    if (!cleaned) continue;
+    if (/^###\s*(?:Team Roster|Swarm Gateway|Swarm Quiescence)/i.test(cleaned)) continue;
+    return cleaned;
+  }
+  return "";
+}
+
+export interface RunTitleInput {
+  id?: string;
+  label?: string;
+  goal?: string;
+  turns?: RunTurn[];
+}
+
+/**
+ * Resolves a human-meaningful single-line display title for a run, skipping generic daemon swarm
+ * labels (`无组长蜂群（网关自动编队）` / `无组长蜂群 (3工蜂)`) and prompt boilerplate.
+ */
+export function formatRunDisplayTitle(run: RunTitleInput | null | undefined): string {
+  if (!run) return "";
+  const rawLabel = (run.label ?? "").trim();
+  const cleanGoal = firstDisplayLine(stripSwarmGoalBoilerplate(run.goal));
+
+  if (rawLabel && !isGenericSwarmLabel(rawLabel)) {
+    if (WORKER_AUTO_LABEL_RE.test(rawLabel) && cleanGoal) {
+      return `${rawLabel} · ${cleanGoal}`;
+    }
+    const cleanLabel = firstDisplayLine(stripSwarmGoalBoilerplate(rawLabel));
+    if (cleanLabel && !isGenericSwarmLabel(cleanLabel)) {
+      return cleanLabel;
+    }
+  }
+
+  if (cleanGoal) return cleanGoal;
+
+  const firstTurn = run.turns?.[0];
+  if (firstTurn) {
+    const cleanTurn = firstDisplayLine(
+      extractCleanTurnPrompt(firstTurn) || stripSwarmGoalBoilerplate(firstTurn.prompt),
+    );
+    if (cleanTurn) return cleanTurn;
+  }
+
+  if (rawLabel) return rawLabel;
+  return (run.id ?? "").trim();
+}
+
+/**
+ * Maps a raw run ID (or special actor like `human`/`system`) to a readable display name using
+ * the family runs list, avoiding bare `run_xxx` IDs and generic swarm gateway placeholder labels.
+ */
+export function formatMemberDisplayName(
+  id: string | undefined | null,
+  runs: Run[] = [],
+): string {
+  const raw = (id ?? "").trim();
+  if (!raw || raw === "system") return "系统";
+  if (raw === "human") return "人工";
+
+  const hit = runs.find((r) => r.id === raw);
+  if (hit) {
+    const label = (hit.label ?? "").trim();
+    if (hit.depth === 0) {
+      if (label && !isGenericSwarmLabel(label)) return label;
+      return hit.mode === "swarm" ? "主控入口" : "主控";
+    }
+    if (label && !isGenericSwarmLabel(label)) return label;
+    return hit.id;
+  }
+
+  if (raw === "swarm-gateway") return "主控入口";
+  return raw;
 }
 
 export function extractCleanTurnPrompt(turn: RunTurn): string {
@@ -307,19 +502,19 @@ export function extractCleanTurnPrompt(turn: RunTurn): string {
       extracted.push(line.replace(/^ {2}/, ""));
     }
     const clean = extracted.join("\n").trim();
-    if (clean) return clean;
+    if (clean) return stripSwarmGoalBoilerplate(clean);
   }
 
   const marker = raw.indexOf("Human follow-up:");
   if (marker >= 0) {
-    return raw.slice(marker + "Human follow-up:".length).trim();
+    return stripSwarmGoalBoilerplate(raw.slice(marker + "Human follow-up:".length).trim());
   }
   const msgMarker = raw.indexOf("### Unread Messages");
   if (msgMarker >= 0) {
     const tail = raw.slice(msgMarker).split("\n").slice(1).join("\n").trim();
-    if (tail) return tail;
+    if (tail) return stripSwarmGoalBoilerplate(tail);
   }
-  return raw;
+  return stripSwarmGoalBoilerplate(raw);
 }
 
 export function formatRelativeTime(iso: string | undefined | null, nowMs = Date.now()): string {
@@ -416,12 +611,96 @@ export function summarizeProjectActivity(
   return { project, activeRuns, pendingApprovals };
 }
 
+export interface ComposerPillDisplay {
+  label: string;
+  icon: "Hexagon" | "ShieldAlert";
+  projectId: string | null;
+}
+
+/**
+ * Resolves the workspace composer pill state. When the workspace matches a registered project,
+ * counts strictly reflect that project (never falling back to global active runs). When unmatched,
+ * the pill stays clean without duplicating global sidebar counts.
+ */
+export function resolveComposerPillDisplay(
+  overview: OverviewData | null | undefined,
+  online: boolean,
+  workspaceDirectory: string | undefined | null,
+): ComposerPillDisplay {
+  if (!online && !overview) {
+    return { label: "Ensemble", icon: "Hexagon", projectId: null };
+  }
+  const { project, activeRuns, pendingApprovals } = summarizeProjectActivity(
+    overview ?? undefined,
+    workspaceDirectory,
+  );
+  if (!project) {
+    return { label: "Ensemble", icon: "Hexagon", projectId: null };
+  }
+  if (pendingApprovals > 0) {
+    return { label: `Ensemble · ${pendingApprovals} 待审`, icon: "ShieldAlert", projectId: project.id };
+  }
+  if (activeRuns > 0) {
+    return { label: `Ensemble · ${activeRuns} 运行中`, icon: "Hexagon", projectId: project.id };
+  }
+  return { label: "Ensemble", icon: "Hexagon", projectId: project.id };
+}
+
 export function isSwarmDeliverSettled(root: Run, children: Run[]): boolean {
   if (root.mode !== "swarm") return false;
   return isTerminalStatus(root.status) && children.every((c) => isTerminalStatus(c.status));
 }
 
-export function getSwarmDeliverLabel(deliver: "gateway" | "blackboard", settled: boolean): string {
+export type SwarmDeliverMode = "gateway" | "blackboard";
+
+const VALID_SWARM_WAKE_WORKERS = new Set([1, 2, -1]);
+
+export function normalizeSwarmDeliver(value: unknown): SwarmDeliverMode {
+  return value === "blackboard" ? "blackboard" : "gateway";
+}
+
+export function normalizeSwarmWakeWorkers(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return VALID_SWARM_WAKE_WORKERS.has(n) ? n : 1;
+}
+
+export function resolveEffectiveSwarmDeliver(
+  deliver: SwarmDeliverMode,
+  canDeliverBlackboard: boolean,
+): SwarmDeliverMode {
+  if (!canDeliverBlackboard) return "gateway";
+  return normalizeSwarmDeliver(deliver);
+}
+
+let rememberedSwarmDeliver: SwarmDeliverMode = "gateway";
+let rememberedSwarmWakeWorkers = 1;
+
+export function getRememberedSwarmDeliverPrefs(): {
+  deliver: SwarmDeliverMode;
+  wakeWorkers: number;
+} {
+  return {
+    deliver: rememberedSwarmDeliver,
+    wakeWorkers: rememberedSwarmWakeWorkers,
+  };
+}
+
+export function rememberSwarmDeliver(deliver: SwarmDeliverMode): SwarmDeliverMode {
+  rememberedSwarmDeliver = normalizeSwarmDeliver(deliver);
+  return rememberedSwarmDeliver;
+}
+
+export function rememberSwarmWakeWorkers(wakeWorkers: number): number {
+  rememberedSwarmWakeWorkers = normalizeSwarmWakeWorkers(wakeWorkers);
+  return rememberedSwarmWakeWorkers;
+}
+
+export function resetRememberedSwarmDeliverPrefs(): void {
+  rememberedSwarmDeliver = "gateway";
+  rememberedSwarmWakeWorkers = 1;
+}
+
+export function getSwarmDeliverLabel(deliver: SwarmDeliverMode, settled: boolean): string {
   if (deliver === "blackboard") return "投递黑板";
   return settled ? "问入口/补查" : "只读问入口";
 }
@@ -438,4 +717,260 @@ export function resetIncompatibleModel(nextAgent: string, currentModel: string):
     return "";
   }
   return currentModel;
+}
+
+export type NewRunMode = "swarm" | "team";
+export type NewRunAgent = "" | "claude" | "codex";
+export type NewRunSandbox = "" | "readonly";
+
+export interface NewRunFormPrefs {
+  mode: NewRunMode;
+  workers: number;
+  agent: NewRunAgent;
+  model: string;
+  sandbox: NewRunSandbox;
+  showAdvanced: boolean;
+  goalDraft: string;
+}
+
+const VALID_NEW_RUN_WORKERS = new Set([0, 2, 3, 4, 6]);
+const VALID_NEW_RUN_MODELS = new Set([
+  "",
+  "gemini-4-neon-xhigh",
+  "gemini-4-neon-medium",
+  "group/deepseek1214",
+]);
+
+export function normalizeNewRunMode(value: unknown): NewRunMode {
+  return value === "team" ? "team" : "swarm";
+}
+
+export function normalizeNewRunWorkers(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return VALID_NEW_RUN_WORKERS.has(n) ? n : 0;
+}
+
+export function normalizeNewRunAgent(value: unknown): NewRunAgent {
+  if (value === "claude" || value === "codex") return value;
+  return "";
+}
+
+export function normalizeNewRunModel(value: unknown): string {
+  return typeof value === "string" && VALID_NEW_RUN_MODELS.has(value) ? value : "";
+}
+
+export function normalizeNewRunSandbox(value: unknown): NewRunSandbox {
+  return value === "readonly" ? "readonly" : "";
+}
+
+function inferCompatibleAgentForModel(currentAgent: NewRunAgent, model: string): NewRunAgent {
+  if (!model || resetIncompatibleModel(currentAgent, model) !== "") return currentAgent;
+  const lm = model.toLowerCase();
+  if (lm.startsWith("gemini-")) return "";
+  if (lm.startsWith("group/deepseek") || lm.startsWith("claude-")) return "claude";
+  if (lm.startsWith("gpt-")) return "codex";
+  return currentAgent;
+}
+
+function defaultNewRunFormPrefs(): NewRunFormPrefs {
+  return {
+    mode: "swarm",
+    workers: 0,
+    agent: "",
+    model: "",
+    sandbox: "",
+    showAdvanced: false,
+    goalDraft: "",
+  };
+}
+
+let rememberedNewRunFormPrefs: NewRunFormPrefs = defaultNewRunFormPrefs();
+
+export function getRememberedNewRunFormPrefs(): NewRunFormPrefs {
+  return { ...rememberedNewRunFormPrefs };
+}
+
+export function rememberNewRunFormPrefs(patch: Partial<NewRunFormPrefs>): NewRunFormPrefs {
+  const next: NewRunFormPrefs = { ...rememberedNewRunFormPrefs };
+  if (patch.mode !== undefined) next.mode = normalizeNewRunMode(patch.mode);
+  if (patch.workers !== undefined) next.workers = normalizeNewRunWorkers(patch.workers);
+  if (patch.sandbox !== undefined) next.sandbox = normalizeNewRunSandbox(patch.sandbox);
+  if (patch.showAdvanced !== undefined) next.showAdvanced = Boolean(patch.showAdvanced);
+  if (patch.goalDraft !== undefined) {
+    next.goalDraft = typeof patch.goalDraft === "string" ? patch.goalDraft : "";
+  }
+
+  const hasAgentPatch = patch.agent !== undefined;
+  const hasModelPatch = patch.model !== undefined;
+  if (hasAgentPatch && hasModelPatch) {
+    next.agent = normalizeNewRunAgent(patch.agent);
+    next.model = resetIncompatibleModel(next.agent, normalizeNewRunModel(patch.model));
+  } else if (hasAgentPatch) {
+    next.agent = normalizeNewRunAgent(patch.agent);
+    next.model = resetIncompatibleModel(next.agent, next.model);
+  } else if (hasModelPatch) {
+    next.model = normalizeNewRunModel(patch.model);
+    next.agent = inferCompatibleAgentForModel(next.agent, next.model);
+  }
+
+  rememberedNewRunFormPrefs = next;
+  return { ...rememberedNewRunFormPrefs };
+}
+
+export function clearRememberedNewRunGoalDraft(): void {
+  rememberedNewRunFormPrefs = { ...rememberedNewRunFormPrefs, goalDraft: "" };
+}
+
+export function resetRememberedNewRunFormPrefs(): void {
+  rememberedNewRunFormPrefs = defaultNewRunFormPrefs();
+}
+
+export type RunListScope = "all" | "active" | "archived";
+
+export interface ConsolePrefs {
+  listScope: RunListScope;
+  projectFilter: string;
+  selectedRunId: string | null;
+}
+
+export function normalizeRunListScope(value: unknown): RunListScope {
+  if (value === "active" || value === "archived") return value;
+  return "all";
+}
+
+export function normalizeProjectFilter(value: unknown, projects?: Project[]): string {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed || trimmed === "all") return "all";
+  if (projects && projects.length > 0 && !projects.some((p) => p.id === trimmed)) {
+    return "all";
+  }
+  return trimmed;
+}
+
+let rememberedConsolePrefs: ConsolePrefs = {
+  listScope: "all",
+  projectFilter: "all",
+  selectedRunId: null,
+};
+
+export function getRememberedConsolePrefs(): ConsolePrefs {
+  return { ...rememberedConsolePrefs };
+}
+
+export function rememberConsoleListScope(scope: RunListScope): RunListScope {
+  const normalized = normalizeRunListScope(scope);
+  rememberedConsolePrefs = { ...rememberedConsolePrefs, listScope: normalized };
+  return normalized;
+}
+
+export function rememberConsoleProjectFilter(projectFilter: string): string {
+  const normalized = normalizeProjectFilter(projectFilter);
+  rememberedConsolePrefs = { ...rememberedConsolePrefs, projectFilter: normalized };
+  return normalized;
+}
+
+export function rememberConsoleSelectedRunId(runId: string | null): string | null {
+  const normalized = typeof runId === "string" && runId.trim() ? runId.trim() : null;
+  rememberedConsolePrefs = { ...rememberedConsolePrefs, selectedRunId: normalized };
+  return normalized;
+}
+
+export function resetRememberedConsolePrefs(): void {
+  rememberedConsolePrefs = {
+    listScope: "all",
+    projectFilter: "all",
+    selectedRunId: null,
+  };
+}
+
+export type DetailSection = "summary" | "turns" | "members" | "board";
+
+export function normalizeDetailSection(value: unknown): DetailSection {
+  if (value === "turns" || value === "members" || value === "board") return value;
+  return "summary";
+}
+
+const MAX_REMEMBERED_STEER_DRAFTS = 32;
+let rememberedDetailSection: DetailSection = "summary";
+const rememberedSteerDrafts = new Map<string, string>();
+
+export function getRememberedDetailSection(): DetailSection {
+  return rememberedDetailSection;
+}
+
+export function rememberDetailSection(section: DetailSection): DetailSection {
+  rememberedDetailSection = normalizeDetailSection(section);
+  return rememberedDetailSection;
+}
+
+export function getRememberedSteerDraft(runId: string): string {
+  const key = (runId ?? "").trim();
+  if (!key) return "";
+  return rememberedSteerDrafts.get(key) ?? "";
+}
+
+export function rememberSteerDraft(runId: string, text: string): void {
+  const key = (runId ?? "").trim();
+  if (!key) return;
+  if (!text) {
+    rememberedSteerDrafts.delete(key);
+    return;
+  }
+  rememberedSteerDrafts.delete(key);
+  rememberedSteerDrafts.set(key, text);
+  while (rememberedSteerDrafts.size > MAX_REMEMBERED_STEER_DRAFTS) {
+    const oldest = rememberedSteerDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedSteerDrafts.delete(oldest);
+  }
+}
+
+export function clearRememberedSteerDraft(runId: string): void {
+  const key = (runId ?? "").trim();
+  if (!key) return;
+  rememberedSteerDrafts.delete(key);
+}
+
+export function getRememberedSteerDraftCount(): number {
+  return rememberedSteerDrafts.size;
+}
+
+export function resetRememberedRunDetailPrefs(): void {
+  rememberedDetailSection = "summary";
+  rememberedSteerDrafts.clear();
+}
+
+const MAX_REMEMBERED_WORKSPACE_PREFS = 64;
+const rememberedWorkspaceShowGlobal = new Map<string, boolean>();
+
+export function getRememberedWorkspaceShowGlobal(workspaceId: string): boolean {
+  const key = (workspaceId ?? "").trim();
+  if (!key) return false;
+  return rememberedWorkspaceShowGlobal.get(key) === true;
+}
+
+export function rememberWorkspaceShowGlobal(workspaceId: string, showGlobal: boolean): boolean {
+  const key = (workspaceId ?? "").trim();
+  const normalized = Boolean(showGlobal);
+  if (!key) return normalized;
+  rememberedWorkspaceShowGlobal.delete(key);
+  rememberedWorkspaceShowGlobal.set(key, normalized);
+  while (rememberedWorkspaceShowGlobal.size > MAX_REMEMBERED_WORKSPACE_PREFS) {
+    const oldest = rememberedWorkspaceShowGlobal.keys().next().value;
+    if (oldest === undefined) break;
+    rememberedWorkspaceShowGlobal.delete(oldest);
+  }
+  return normalized;
+}
+
+export function resetRememberedWorkspacePrefs(): void {
+  rememberedWorkspaceShowGlobal.clear();
+}
+
+export function resetAllRememberedUiPrefs(): void {
+  resetRememberedSwarmDeliverPrefs();
+  resetRememberedNewRunFormPrefs();
+  resetRememberedConsolePrefs();
+  resetRememberedRunDetailPrefs();
+  resetRememberedWorkspacePrefs();
 }
