@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,7 +18,6 @@ import (
 	"github.com/exposir/agent-ensemble/internal/runner"
 	"github.com/exposir/agent-ensemble/internal/sandbox"
 	"github.com/exposir/agent-ensemble/internal/store"
-	"github.com/exposir/agent-ensemble/internal/verifier"
 )
 
 type Event struct {
@@ -163,6 +163,8 @@ func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
 	d.mu.Unlock()
 	if cancelFn != nil {
 		cancelFn()
+	} else if dr, ok := d.runner.(runner.DetachedCapable); ok {
+		_ = dr.CancelAttempt(d.store.HomeDir(), runID)
 	}
 	// If cancelling a team root, also cancel any non-terminal teammates so idle peers don't linger.
 	if r.Depth == 0 {
@@ -178,6 +180,8 @@ func (d *Daemon) CancelRun(ctx context.Context, runID string) error {
 				d.mu.Unlock()
 				if childCancel != nil {
 					childCancel()
+				} else if dr, ok := d.runner.(runner.DetachedCapable); ok {
+					_ = dr.CancelAttempt(d.store.HomeDir(), p.ID)
 				}
 			}
 		}
@@ -297,7 +301,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	} else {
 		defer cleanupPID()
 	}
-	if recovered, err := d.store.RecoverInterruptedRuns(ctx); err == nil && recovered > 0 {
+	reattached := d.reattachDetachedRuns(ctx)
+	if recovered, err := d.store.RecoverInterruptedRunsExcluding(ctx, reattached); err == nil && recovered > 0 {
 		d.logger.Printf("[ensemble-daemon] self-healed %d interrupted run(s) back to pending", recovered)
 	}
 	d.logger.Printf("[ensemble-daemon] started (runner=%s, max_global=%d, poll=%s)", d.runner.Name(), d.cfg.MaxGlobal, d.cfg.PollInterval)
@@ -593,7 +598,18 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		}
 	}
 
-	runCtx, cancelRun := context.WithCancel(ctx)
+	dr, isDetached := d.runner.(runner.DetachedCapable)
+	var (
+		runCtx    context.Context
+		cancelRun context.CancelFunc
+	)
+	if isDetached {
+		// Decouple explicit cancellation (CancelRun / CloseTeam) from daemon shutdown SIGTERM
+		// so upgrading or restarting the daemon leaves detached worker shims alive.
+		runCtx, cancelRun = context.WithCancel(context.Background())
+	} else {
+		runCtx, cancelRun = context.WithCancel(ctx)
+	}
 	d.registerActive(run.ID, cancelRun)
 	defer func() {
 		d.unregisterActive(run.ID)
@@ -647,7 +663,7 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 	}
 
 	meter, _ := d.store.GetMeter(ctx, proj.ID, run.ID)
-	resp, runErr := d.runner.Run(runCtx, runner.Request{
+	req := runner.Request{
 		HomeDir:         d.store.HomeDir(),
 		Project:         proj,
 		Run:             execRun,
@@ -656,84 +672,26 @@ func (d *Daemon) executeRun(ctx context.Context, run store.Run) {
 		Meter:           meter,
 		SwarmHasWorkers: swarmHasWorkers,
 		SwarmPhase:      swarmPhase,
-	})
-	_ = d.store.AddProjectSpend(ctx, proj.ID, resp.CostUSD)
-	if resp.SessionID != "" {
-		_ = d.store.SetRunClaudeSessionID(ctx, run.ID, resp.SessionID)
 	}
 
-	if runCtx.Err() != nil {
-		if latest, err := d.store.GetRun(ctx, run.ID); err == nil && latest.Status.IsTerminal() {
-			_ = d.store.UpdateRunMetrics(ctx, run.ID, latest.Status, recLease.WorkDir, recLease.BranchName, resp.Output, latest.LastError, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
-			if latest.Status == store.RunCancelled {
-				d.cleanupFailedRun(ctx, run)
-			} else {
-				d.cleanupEmptyWorktreeIfUnused(ctx, run.ID, recLease)
+	var (
+		resp   runner.Response
+		runErr error
+	)
+	if isDetached {
+		if startErr := dr.StartDetached(req, buildAttemptLease(lease, recLease, swarmGateway)); startErr != nil {
+			runErr = startErr
+		} else {
+			resp, runErr = dr.WaitDetached(ctx, runCtx, d.store.HomeDir(), run.ID)
+			if errors.Is(runErr, runner.ErrDaemonDetaching) {
+				d.logger.Printf("[ensemble-daemon] detaching from live worker %s on shutdown (shim kept alive)", run.ID)
+				return
 			}
-			return
+			dr.CleanupAttempt(d.store.HomeDir(), run.ID)
 		}
+	} else {
+		resp, runErr = d.runner.Run(runCtx, req)
 	}
 
-	if runErr != nil {
-		if runCtx.Err() == nil && runner.IsRateLimitError(runErr, resp.Output) {
-			now := time.Now()
-			// AIMD shrinks the congestion window by one per 429 wave; feeding a transient
-			// slot count below the current window would collapse it to 1 and starve retries
-			// behind unrelated in-flight runs.
-			observed := max(len(d.sem), d.limiter.EffectiveLimit(now))
-			if retryOK, attempt, delay, capNow := d.limiter.OnRateLimit(now, run.ID, observed); retryOK {
-				note := fmt.Sprintf("[429 rate-limited, warm retry #%d in %s, aimd_cap=%d] %s", attempt, delay.Round(10*time.Millisecond), capNow, runErr.Error())
-				if requeued, rerr := d.store.RequeueRateLimitedRun(ctx, run.ID, recLease.WorkDir, recLease.BranchName, note, resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds()); rerr == nil && requeued {
-					d.logger.Printf("[aimd-429] suspended %s (attempt=%d, backoff=%s, cap=%d)", run.ID, attempt, delay, capNow)
-					d.publishRunEvent(ctx, "run.updated", proj.ID, run.ID, note)
-					time.AfterFunc(delay, func() {
-						if ctx.Err() == nil {
-							d.Notify()
-						}
-					})
-					return
-				}
-			}
-		}
-		d.limiter.ClearRun(run.ID)
-		if swarmGateway && d.handleSwarmGatewayFailure(ctx, proj, run, resp, runErr) {
-			return
-		}
-		_, _ = d.store.ReleaseOwnerTasks(ctx, run.ID)
-		_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunFailed, recLease.WorkDir, recLease.BranchName, resp.Output, runErr.Error(), resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
-		d.cleanupFailedRun(ctx, run)
-		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, runErr.Error())
-		return
-	}
-	d.limiter.ClearRun(run.ID)
-
-	// Hard outer wall 3: out-of-band protected-path check + optional deterministic verify_cmd.
-	// The read-only Swarm Gateway never edits code; shard verify_cmd already gates every worker.
-	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunVerifying, recLease.WorkDir, recLease.BranchName, resp.Output, "", resp.CostUSD, resp.InputTokens, resp.OutputTokens, resp.Duration.Milliseconds())
-	verifyCmd := run.VerifyCmd
-	if swarmGateway {
-		verifyCmd = ""
-	}
-	vres := verifier.Run(runCtx, lease, policy, verifyCmd)
-	if !vres.Passed {
-		_ = d.store.UpdateRunStatus(ctx, run.ID, store.RunFailed, recLease.WorkDir, recLease.BranchName, resp.Output, vres.Output, 0, resp.Duration.Milliseconds())
-		d.cleanupFailedRun(ctx, run)
-		d.publishRunEvent(ctx, "run.failed", proj.ID, run.ID, "verify failed: "+vres.Output)
-		if len(vres.ProtectedViolation) > 0 {
-			if apr, aerr := d.store.CreateApproval(ctx, store.Approval{
-				ProjectID:   proj.ID,
-				RunID:       run.ID,
-				Category:    "protected_path",
-				Title:       fmt.Sprintf("Protected path modified in %s", run.ID),
-				Context:     vres.Output,
-				Options:     []string{"A (Recommended): Reject and discard worktree", "B: Inspect changes manually"},
-				Recommended: "A",
-			}); aerr == nil {
-				d.notifyApprovalCreated(apr, vres.Output)
-			}
-		}
-		return
-	}
-
-	d.finishRunTurn(ctx, proj, run, recLease, resp)
+	d.finalizeRunResult(ctx, runCtx, proj, run, policy, lease, recLease, swarmGateway, resp, runErr)
 }

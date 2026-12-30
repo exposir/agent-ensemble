@@ -73,6 +73,10 @@ func IsRateLimitError(err error, output string) bool {
 	if errors.As(err, &exitErr) && exitErr.ExitCode() == 4 {
 		return true
 	}
+	var codeErr *ExitCodeError
+	if errors.As(err, &codeErr) && codeErr.Code == 4 {
+		return true
+	}
 	combined := strings.ToLower(err.Error() + "\n" + output)
 	for _, needle := range []string{
 		"http 429",

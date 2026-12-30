@@ -295,11 +295,11 @@ export function edgeToneForRun(run: Run): { tone: EdgeTone; animated: boolean } 
     case "running":
     case "claimed":
     case "verifying":
-      return { tone: "green", animated: true };
+      return { tone: "blue", animated: true };
     case "idle":
       return { tone: "purple", animated: false };
     case "pending":
-      return { tone: "blue", animated: true };
+      return { tone: "amber", animated: false };
     case "waiting_approval":
       return { tone: "amber", animated: true };
     case "failed":

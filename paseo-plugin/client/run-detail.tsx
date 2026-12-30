@@ -944,7 +944,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                 </Text>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
                   {children.length > 0 ? "工蜂" : "成员"} {memberProg.done}/{memberProg.total} 完成
-                  {memberProg.active > 0 ? ` · ${memberProg.active} 运行中` : ""}
+                  {memberProg.running > 0 ? ` · ${memberProg.running} 运行中` : ""}
+                  {memberProg.queued > 0 ? ` · ${memberProg.queued} 排队` : ""}
                   {memberProg.failed > 0 ? ` · ${memberProg.failed} 失败` : ""}
                   {taskProg.total > 0 ? ` · 任务 ${taskProg.done}/${taskProg.total}` : ""}
                 </Text>

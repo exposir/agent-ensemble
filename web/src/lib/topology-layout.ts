@@ -223,14 +223,15 @@ function layoutSwimlaneCluster(fam: TeamFamily): RawCluster {
         if (pt.ts <= item.ts + 1000) spawner = pt;
       }
       if (spawner) {
+        const dispatchLive = !item.turn.finished_at && isRunLive(item.run.status);
         edges.push({
           id: `cspawn:${spawner.nodeId}->${item.nodeId}`,
           clusterId: root.id,
           fromId: spawner.nodeId,
           toId: item.nodeId,
           kind: "dispatch",
-          tone: "green",
-          animated: !item.turn.finished_at && isRunLive(item.run.status),
+          tone: dispatchLive ? "blue" : "green",
+          animated: dispatchLive,
           label: "派生",
         });
       }

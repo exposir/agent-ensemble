@@ -7,6 +7,8 @@ members:
   broker_pid_test.go: Broker 环形回放、溢出 resync、Session ID 持久化与 daemon.pid 原子写入单测套件
   daemon.go: 零轮询事件驱动守护进程主循环、并发槽位调度、沙盒验收编排与活跃运行排除
   daemon_test.go: 守护进程调度、崩溃恢复、Auto 审批与 approval.created 去重、唤醒防风暴与团队静默收敛测试套件
+  detached.go: 脱管 worker 重启 Re-attach 续接（reattachDetachedRuns/reattachRun）、AttemptLease 转换与共享收尾状态机 finalizeRunResult
+  detached_test.go: 脱管 worker 跨重启存活 Re-attach、离线完结收割、显式 Cancel 进程组击杀与孤儿自愈真实进程集成测试套件
   live_tail.go: 活跃流日志偏移游标增量读取器 LiveTailTracker 与本地 Unix 唤醒套接字收发器
   live_tail_test.go: LiveTailTracker 隔离 peer 目录优先命中、旧 ~/.peer 回落与显式 PEER_HOME 单测套件
   peercore_integration_test.go: peercore 共享 AIMD 限流防抖与组长紧急唤醒策略同构回归单测

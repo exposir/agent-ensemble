@@ -1045,4 +1045,80 @@ describe("Swarm Gateway topology labeling", () => {
     expect(chiefLane.sandboxLabel).toBe("shared-wt");
     expect(buildTurnChips(chiefRoot)[0].label).toBe("T1 拆解");
   });
+
+  it("separates running (animated blue) from done (static green) edges across DAG and swimlane modes", () => {
+    const root = mkRun("run_lead", {
+      depth: 0,
+      status: "running",
+      turns: [
+        {
+          seq: 1,
+          prompt: "Lead goal",
+          created_by: "human",
+          created_at: "2026-12-30T10:00:00Z",
+        },
+      ],
+    });
+    const activeWorker = mkRun("run_active", {
+      parent_run_id: "run_lead",
+      depth: 1,
+      status: "running",
+      turns: [
+        {
+          seq: 1,
+          prompt: "Active worker",
+          created_by: "run_lead",
+          created_at: "2026-12-30T10:01:00Z",
+        },
+      ],
+    });
+    const doneWorker = mkRun("run_done", {
+      parent_run_id: "run_lead",
+      depth: 1,
+      status: "done",
+      turns: [
+        {
+          seq: 1,
+          prompt: "Completed worker",
+          created_by: "run_lead",
+          created_at: "2026-12-30T10:01:00Z",
+          finished_at: "2026-12-30T10:05:00Z",
+        },
+      ],
+    });
+
+    const dag = buildTopologyGraph(
+      [root, activeWorker, doneWorker],
+      [baseProj],
+      [],
+      [],
+      { visualMode: "dag", scope: "focused", focusedRootId: "run_lead" },
+    );
+    const activeDagEdge = dag.edges.find(
+      (e) => e.fromId === "run_lead" && e.toId === "run_active",
+    )!;
+    const doneDagEdge = dag.edges.find(
+      (e) => e.fromId === "run_lead" && e.toId === "run_done",
+    )!;
+    expect(activeDagEdge.tone).toBe("blue");
+    expect(activeDagEdge.animated).toBe(true);
+    expect(doneDagEdge.tone).toBe("green");
+    expect(doneDagEdge.animated).toBe(false);
+
+    const sw = buildTopologyGraph(
+      [root, activeWorker, doneWorker],
+      [baseProj],
+      [],
+      [],
+      { visualMode: "swimlane", scope: "focused", focusedRootId: "run_lead" },
+    );
+    const activeSwEdge = sw.edges.find(
+      (e) => e.toId === "turn:run_active:1",
+    )!;
+    const doneSwEdge = sw.edges.find((e) => e.toId === "turn:run_done:1")!;
+    expect(activeSwEdge.tone).toBe("blue");
+    expect(activeSwEdge.animated).toBe(true);
+    expect(doneSwEdge.tone).toBe("green");
+    expect(doneSwEdge.animated).toBe(false);
+  });
 });

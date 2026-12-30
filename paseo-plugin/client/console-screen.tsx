@@ -6,6 +6,7 @@ import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { Approval, Project, Run } from "../shared/contracts";
 import {
   extractRunConclusion,
+  formatConsoleActivitySummary,
   formatRelativeTime,
   formatRunDisplayTitle,
   formatTokensCompact,
@@ -129,11 +130,6 @@ export function EnsembleConsole({
     [overview],
   );
   const effectiveFilter = lockedProjectId ? lockedProjectId : projectFilter;
-  const scopedRuns = useMemo(
-    () => (effectiveFilter === "all" ? runs : runs.filter((r) => r.project_id === effectiveFilter)),
-    [runs, effectiveFilter],
-  );
-  const activeCount = useMemo(() => scopedRuns.filter((r) => isActiveStatus(r.status)).length, [scopedRuns]);
   const totalSpend = overview?.stats.total_spend_usd ?? 0;
   const approvalMode = overview?.approval_mode === "manual" ? "manual" : "auto";
   const lockedProject = lockedProjectId ? projects.find((p) => p.id === lockedProjectId) ?? null : null;
@@ -142,6 +138,7 @@ export function EnsembleConsole({
     () => groupRunFamilies(runs, effectiveFilter === "all" ? null : effectiveFilter),
     [runs, effectiveFilter],
   );
+  const headerActivityLabel = useMemo(() => formatConsoleActivitySummary(activeGroups), [activeGroups]);
   const archivedGroups = useMemo(
     () => groupRunFamilies(archivedRuns, effectiveFilter === "all" ? null : effectiveFilter),
     [archivedRuns, effectiveFilter],
@@ -335,7 +332,11 @@ export function EnsembleConsole({
           ) : null}
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap", flex: 1 }}>
-          <MetaChip theme={theme} label={`${activeCount} 活跃`} />
+          <MetaChip
+            theme={theme}
+            label={headerActivityLabel}
+            color={activeGroups.some((g) => g.activeCount > 0) ? theme.colors.accent : undefined}
+          />
           {approvals.length > 0 ? (
             <MetaChip
               theme={theme}
@@ -884,7 +885,9 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         </Text>
       ) : familyActive && !isActiveStatus(root.status) ? (
         <Text numberOfLines={2} style={{ color: theme.colors.accent, fontSize: textSize(theme, "sm"), lineHeight: 17 }}>
-          {`${group.activeCount} 名工蜂正在并行执行黑板波次，点击查看实时进展…`}
+          {group.runningCount > 0
+            ? `${group.runningCount} 名工蜂正在并行执行黑板波次${group.queuedCount > 0 ? `（另有 ${group.queuedCount} 排队）` : ""}，点击查看实时进展…`
+            : `${group.queuedCount || group.activeCount} 名工蜂排队等待调度中，点击查看实时进展…`}
         </Text>
       ) : conclusion ? (
         <Text
@@ -902,8 +905,14 @@ function FamilyCard({ theme, compact, group, selected, headline, onPress }: Fami
         <MetaChip theme={theme} icon="Hexagon" label={modeLabel(root.mode)} />
         <MetaChip theme={theme} icon="Bot" label={`${runDisplayAgent(root)} / ${runDisplayModel(root)}`} />
         {group.children.length > 0 ? <MetaChip theme={theme} label={`${group.children.length} 成员`} /> : null}
-        {group.activeCount > 0 ? (
-          <MetaChip theme={theme} label={`${group.activeCount} 运行中`} color={theme.colors.accent} />
+        {group.runningCount > 0 ? (
+          <MetaChip theme={theme} label={`${group.runningCount} 运行中`} color={theme.colors.accent} />
+        ) : null}
+        {group.queuedCount > 0 ? (
+          <MetaChip theme={theme} label={`${group.queuedCount} 排队`} color={theme.colors.statusWarning} />
+        ) : null}
+        {group.activeCount > 0 && group.runningCount === 0 && group.queuedCount === 0 ? (
+          <MetaChip theme={theme} label={`${group.activeCount} 待处理`} color={theme.colors.statusWarning} />
         ) : null}
         {failedChildren > 0 ? (
           <MetaChip theme={theme} label={`${failedChildren} 失败`} color={theme.colors.statusWarning} />

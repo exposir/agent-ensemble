@@ -23,7 +23,7 @@ import type {
   TopologyScope,
   TopologyVisualMode,
 } from "../../lib/topology-layout";
-import { cn } from "../../lib/utils";
+import { cn, isActivelyRunningStatus } from "../../lib/utils";
 import type { Run } from "../../types";
 import { Button } from "../ui/primitives";
 
@@ -208,7 +208,7 @@ export function TopologyTopToolbar({
               : "text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
           )}
         >
-          <Activity className="h-3 w-3 text-[var(--green)]" />
+          <Activity className="h-3 w-3 text-[var(--blue)]" />
           <span>实时运行</span>
           <span className="rounded-full bg-[var(--surface-hover)] px-1.5 font-mono text-[10px] tabular">
             {counts.activeClusters}
@@ -439,12 +439,16 @@ export function TopologyBottomHud({
                 n.kind === "convergence"
                   ? "var(--amber)"
                   : n.kind === "task"
-                    ? "var(--blue)"
-                    : n.run?.status === "running"
+                    ? n.task?.status === "done"
                       ? "var(--green)"
-                      : n.run?.status === "idle"
-                        ? "var(--purple)"
-                        : "var(--muted-foreground)";
+                      : "var(--blue)"
+                    : n.run && isActivelyRunningStatus(n.run.status)
+                      ? "var(--blue)"
+                      : n.run?.status === "done"
+                        ? "var(--green)"
+                        : n.run?.status === "idle"
+                          ? "var(--purple)"
+                          : "var(--muted-foreground)";
               return (
                 <rect
                   key={n.id}

@@ -1,5 +1,13 @@
 import type { OverviewData, Post, Project, Run, RunTurn, TeamTask } from "./contracts";
 
+export function isExecutingStatus(status: string): boolean {
+  return status === "claimed" || status === "running" || status === "verifying";
+}
+
+export function isQueuedStatus(status: string): boolean {
+  return status === "pending";
+}
+
 export function isActiveStatus(status: string): boolean {
   return (
     status === "pending" ||
@@ -112,9 +120,37 @@ export interface RunFamilyGroup {
   root: Run;
   children: Run[];
   activeCount: number;
+  runningCount: number;
+  queuedCount: number;
   totalCostUsd: number;
   totalTokens: number;
   settled: boolean;
+}
+
+/**
+ * Formats the console header activity pill so session count aligns explicitly with the
+ * `运行中 (N)` filter tab while distinguishing actively executing agents from queued ones.
+ */
+export function formatConsoleActivitySummary(groups: RunFamilyGroup[]): string {
+  let activeSessions = 0;
+  let runningAgents = 0;
+  let queuedAgents = 0;
+  for (const g of groups) {
+    if (g.activeCount > 0) activeSessions++;
+    runningAgents += g.runningCount;
+    queuedAgents += g.queuedCount;
+  }
+  if (activeSessions === 0) return "0 运行中";
+  if (runningAgents > 0 && queuedAgents > 0) {
+    return `${activeSessions} 会话 · ${runningAgents} 运行 / ${queuedAgents} 排队`;
+  }
+  if (runningAgents > 0) {
+    return `${activeSessions} 会话 · ${runningAgents} 运行`;
+  }
+  if (queuedAgents > 0) {
+    return `${activeSessions} 会话 · ${queuedAgents} 排队`;
+  }
+  return `${activeSessions} 会话待处理`;
 }
 
 export function groupRunFamilies(runs: Run[], projectId?: string | null): RunFamilyGroup[] {
@@ -152,16 +188,20 @@ export function groupRunFamilies(runs: Run[], projectId?: string | null): RunFam
     children.sort((a, b) => (a.label || a.id).localeCompare(b.label || b.id));
     const members = [root, ...children];
     let activeCount = 0;
+    let runningCount = 0;
+    let queuedCount = 0;
     let totalCostUsd = 0;
     let totalTokens = 0;
     let settled = isTerminalStatus(root.status);
     for (const m of members) {
       if (isActiveStatus(m.status)) activeCount++;
+      if (isExecutingStatus(m.status)) runningCount++;
+      if (isQueuedStatus(m.status)) queuedCount++;
       totalCostUsd += m.cost_usd || 0;
       totalTokens += (m.input_tokens || 0) + (m.output_tokens || 0);
       if (!isTerminalStatus(m.status)) settled = false;
     }
-    out.push({ root, children, activeCount, totalCostUsd, totalTokens, settled });
+    out.push({ root, children, activeCount, runningCount, queuedCount, totalCostUsd, totalTokens, settled });
   }
 
   out.sort((a, b) => {
@@ -244,20 +284,27 @@ export function summarizeMemberProgress(runs: Run[]): {
   total: number;
   done: number;
   active: number;
+  running: number;
+  queued: number;
   idle: number;
   failed: number;
 } {
   let done = 0;
   let active = 0;
+  let running = 0;
+  let queued = 0;
   let idle = 0;
   let failed = 0;
   for (const r of runs) {
     if (r.status === "done") done++;
     else if (r.status === "failed" || r.status === "cancelled") failed++;
-    else if (isActiveStatus(r.status)) active++;
-    else idle++;
+    else if (isActiveStatus(r.status)) {
+      active++;
+      if (isExecutingStatus(r.status)) running++;
+      if (isQueuedStatus(r.status)) queued++;
+    } else idle++;
   }
-  return { total: runs.length, done, active, idle, failed };
+  return { total: runs.length, done, active, running, queued, idle, failed };
 }
 
 export function formatTurnTitle(turn: RunTurn): string {

@@ -42,6 +42,10 @@ func runMain(args []string) {
 		runDelegateHook(homeDir, args[1:])
 		return
 	}
+	if args[0] == "_worker-shim" {
+		runWorkerShimCLI(args[1:])
+		return
+	}
 
 	st, err := store.Open(homeDir)
 	if err != nil {

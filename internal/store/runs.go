@@ -340,14 +340,46 @@ func (s *Store) UpdateRunStatus(ctx context.Context, id string, status RunStatus
 	return s.UpdateRunMetrics(ctx, id, status, worktree, branch, output, lastErr, costUSD, 0, 0, durMS)
 }
 
+func (s *Store) ListRunsByStatus(ctx context.Context, status RunStatus) ([]Run, error) {
+	rows, err := s.rdb.QueryContext(ctx,
+		`SELECT `+runSelectCols+` FROM runs WHERE status=? ORDER BY updated_at ASC`, string(status))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) RecoverInterruptedRuns(ctx context.Context) (int, error) {
+	return s.RecoverInterruptedRunsExcluding(ctx, nil)
+}
+
+func (s *Store) RecoverInterruptedRunsExcluding(ctx context.Context, keepIDs []string) (int, error) {
 	now := formatTime(time.Now().UTC())
-	res, err := s.db.ExecContext(ctx, `
+	q := `
 		UPDATE runs SET status='pending', claimed_by='', updated_at=?
-		WHERE status IN ('claimed','running','verifying')
+		WHERE (status IN ('claimed','running','verifying')
 		   OR (status='waiting_approval' AND NOT EXISTS (
 		       SELECT 1 FROM approvals a WHERE a.run_id = runs.id AND a.status='pending'
-		   ))`, now)
+		   )))`
+	args := []any{now}
+	if len(keepIDs) > 0 {
+		holders := make([]string, len(keepIDs))
+		for i, id := range keepIDs {
+			holders[i] = "?"
+			args = append(args, id)
+		}
+		q += ` AND id NOT IN (` + strings.Join(holders, ",") + `)`
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return 0, err
 	}

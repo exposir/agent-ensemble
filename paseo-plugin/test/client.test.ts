@@ -20,6 +20,7 @@ const {
   extractConclusionMeta,
   extractLatestWavePosts,
   extractRunConclusion,
+  formatConsoleActivitySummary,
   formatDurationShort,
   formatMemberDisplayName,
   formatRelativeTime,
@@ -37,7 +38,9 @@ const {
   getSwarmDeliverLabel,
   groupRunFamilies,
   isActiveStatus,
+  isExecutingStatus,
   isGenericSwarmLabel,
+  isQueuedStatus,
   isSwarmDeliverSettled,
   isTerminalStatus,
   matchProjectByDirectory,
@@ -591,8 +594,9 @@ test("runDisplayAgent infers claude for legacy depth-0 deepseek runs and extract
     summarizeMemberProgress([
       makeRun({ id: "r1", status: "done" }),
       makeRun({ id: "r2", status: "running" }),
+      makeRun({ id: "r3", status: "pending" }),
     ]),
-    { total: 2, done: 1, active: 1, idle: 0, failed: 0 },
+    { total: 3, done: 1, active: 2, running: 1, queued: 1, idle: 0, failed: 0 },
   );
   assert.equal(
     extractCleanTurnPrompt({
@@ -1420,4 +1424,38 @@ test("EnsembleComposerPill strictly reflects matched project counts without leak
   assert.equal(newRunSrc.includes("队友 claude"), false);
   const consoleSrc = readFileSync(join(CLIENT_DIR, "console-screen.tsx"), "utf8");
   assert.match(consoleSrc, /projectNameById\.get\(approval\.project_id\)/);
+  assert.equal(consoleSrc.includes(" 活跃`"), false);
+});
+
+test("formatConsoleActivitySummary and groupRunFamilies separate sessions, executing agents, and queued agents", () => {
+  assert.equal(isExecutingStatus("running"), true);
+  assert.equal(isExecutingStatus("claimed"), true);
+  assert.equal(isExecutingStatus("verifying"), true);
+  assert.equal(isExecutingStatus("pending"), false);
+  assert.equal(isQueuedStatus("pending"), true);
+  assert.equal(isQueuedStatus("running"), false);
+
+  // 3 active sessions with 5 + 1 + 1 running workers (exact screenshot scenario)
+  const s1Root = makeRun({ id: "s1", status: "idle" });
+  const s1Workers = [1, 2, 3, 4, 5].map((i) =>
+    makeRun({ id: `s1-w${i}`, parent_run_id: "s1", depth: 1, status: "running" }),
+  );
+  const s2Root = makeRun({ id: "s2", status: "idle" });
+  const s2Worker = makeRun({ id: "s2-w1", parent_run_id: "s2", depth: 1, status: "running" });
+  const s3Root = makeRun({ id: "s3", status: "idle" });
+  const s3Worker = makeRun({ id: "s3-w1", parent_run_id: "s3", depth: 1, status: "running" });
+  const s3Queued = makeRun({ id: "s3-q1", parent_run_id: "s3", depth: 1, status: "pending" });
+  const doneRoot = makeRun({ id: "s4", status: "done" });
+
+  const groupsOnlyRunning = groupRunFamilies([s1Root, ...s1Workers, s2Root, s2Worker, s3Root, s3Worker, doneRoot]);
+  assert.equal(formatConsoleActivitySummary(groupsOnlyRunning), "3 会话 · 7 运行");
+
+  const groupsWithQueued = groupRunFamilies([s1Root, ...s1Workers, s2Root, s2Worker, s3Root, s3Worker, s3Queued, doneRoot]);
+  const s3Group = groupsWithQueued.find((g) => g.root.id === "s3")!;
+  assert.equal(s3Group.runningCount, 1);
+  assert.equal(s3Group.queuedCount, 1);
+  assert.equal(s3Group.activeCount, 2);
+  assert.equal(formatConsoleActivitySummary(groupsWithQueued), "3 会话 · 7 运行 / 1 排队");
+
+  assert.equal(formatConsoleActivitySummary(groupRunFamilies([doneRoot])), "0 运行中");
 });

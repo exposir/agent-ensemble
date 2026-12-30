@@ -168,7 +168,7 @@ export function TopologyWorldPlane({
                   {laneLive && <LivePingDot />}
                   {lane.roleLabel}
                 </span>
-                <Badge tone={laneLive ? "green" : statusTone(lane.status)} mono>
+                <Badge tone={statusTone(lane.status)} mono>
                   {statusLabel(lane.status)}
                 </Badge>
               </div>

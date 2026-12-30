@@ -116,10 +116,10 @@ export function TopologyRunMetaCard({
     >
       <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border)]/70 pb-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <Badge tone={isRunning ? "green" : statusTone(run.status)} mono>
+          <Badge tone={statusTone(run.status)} mono>
             {isRunning && (
               <LivePingDot
-                tone={run.status === "verifying" ? "amber" : "green"}
+                tone={run.status === "verifying" ? "amber" : "blue"}
               />
             )}
             {statusLabel(run.status)}
@@ -181,7 +181,7 @@ export function TopologyRunMetaCard({
           </div>
           <div className="mt-0.5 flex items-center gap-1 font-mono text-[10.5px] text-[var(--foreground)] tabular">
             <Clock3
-              className={`h-3 w-3 shrink-0 ${isRunning ? "text-[var(--green)]" : "text-[var(--subtle-foreground)]"}`}
+              className={`h-3 w-3 shrink-0 ${isRunning ? "text-[var(--blue)]" : "text-[var(--subtle-foreground)]"}`}
             />
             <span className="truncate">
               {elapsedText}
@@ -328,10 +328,10 @@ export function TopologyLiveActivity({
   return (
     <section
       data-testid={testId || "topology-live-activity"}
-      className="space-y-2 rounded-lg border border-[var(--green)]/30 bg-[var(--green-bg)]/35 p-2.5"
+      className="space-y-2 rounded-lg border border-[var(--blue-border)] bg-[var(--blue-bg)] p-2.5"
     >
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--green)]">
+        <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-[var(--blue)]">
           {isRunning ? (
             <LiveWaveBars />
           ) : (

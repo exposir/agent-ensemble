@@ -184,7 +184,7 @@ html[data-macos="true"] .nova-titlebar {
 
 @keyframes nova-pulse-ring {
   0% {
-    box-shadow: 0 0 0 0 var(--green-border);
+    box-shadow: 0 0 0 0 var(--blue-border);
   }
   70% {
     box-shadow: 0 0 0 6px transparent;
@@ -238,40 +238,24 @@ html[data-macos="true"] .nova-titlebar {
 }
 
 @keyframes topo-running-breathe {
-  0%,
-  100% {
-    border-color: color-mix(in srgb, var(--green) 44%, var(--border-strong));
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--green) 16%, transparent),
-      0 0 18px color-mix(in srgb, var(--green) 12%, transparent),
-      0 10px 26px rgb(0 0 0 / 30%);
+  0%, 100% {
+    border-color: color-mix(in srgb, var(--blue) 62%, var(--border-strong));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 26%, transparent), 0 0 22px color-mix(in srgb, var(--blue) 20%, transparent), 0 10px 26px rgb(0 0 0 / 32%);
   }
   50% {
-    border-color: color-mix(in srgb, var(--green) 86%, var(--border-strong));
-    box-shadow:
-      0 0 0 1.5px color-mix(in srgb, var(--green) 34%, transparent),
-      0 0 26px color-mix(in srgb, var(--green) 24%, transparent),
-      0 10px 26px rgb(0 0 0 / 30%);
+    border-color: color-mix(in srgb, var(--blue) 96%, #ffffff);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--blue) 44%, transparent), 0 0 32px color-mix(in srgb, var(--blue) 34%, transparent), 0 10px 26px rgb(0 0 0 / 32%);
   }
 }
 
 @keyframes topo-running-selected-breathe {
-  0%,
-  100% {
-    border-color: color-mix(in srgb, var(--green) 62%, var(--foreground));
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--foreground) 32%, transparent),
-      0 0 0 1.5px color-mix(in srgb, var(--green) 26%, transparent),
-      0 0 22px color-mix(in srgb, var(--green) 18%, transparent),
-      0 12px 28px rgb(0 0 0 / 34%);
+  0%, 100% {
+    border-color: color-mix(in srgb, var(--blue) 74%, var(--foreground));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 34%, transparent), 0 0 0 2px color-mix(in srgb, var(--blue) 36%, transparent), 0 0 26px color-mix(in srgb, var(--blue) 26%, transparent), 0 12px 28px rgb(0 0 0 / 36%);
   }
   50% {
-    border-color: color-mix(in srgb, var(--green) 88%, var(--foreground));
-    box-shadow:
-      inset 0 0 0 1px color-mix(in srgb, var(--foreground) 44%, transparent),
-      0 0 0 1.5px color-mix(in srgb, var(--green) 45%, transparent),
-      0 0 30px color-mix(in srgb, var(--green) 30%, transparent),
-      0 12px 28px rgb(0 0 0 / 34%);
+    border-color: color-mix(in srgb, var(--blue) 96%, var(--foreground));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--foreground) 46%, transparent), 0 0 0 2.5px color-mix(in srgb, var(--blue) 54%, transparent), 0 0 36px color-mix(in srgb, var(--blue) 38%, transparent), 0 12px 28px rgb(0 0 0 / 36%);
   }
 }
 
@@ -302,35 +286,27 @@ html[data-macos="true"] .nova-titlebar {
 .nova-running-card {
   position: relative;
   overflow: hidden;
-  border-color: color-mix(in srgb, var(--green) 52%, var(--border-strong));
-  animation: topo-running-breathe 2.7s ease-in-out infinite;
+  border-color: color-mix(in srgb, var(--blue) 68%, var(--border-strong));
+  background: linear-gradient(165deg, color-mix(in srgb, var(--blue) 16%, var(--surface)) 0%, color-mix(in srgb, var(--blue) 7%, var(--surface)) 100%);
+  animation: topo-running-breathe 2.4s ease-in-out infinite;
 }
 
 .nova-running-card::after {
   content: "";
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1.5px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    color-mix(in srgb, var(--green) 35%, transparent) 22%,
-    var(--green) 50%,
-    color-mix(in srgb, var(--blue) 75%, var(--green)) 62%,
-    transparent 100%
-  );
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--blue) 45%, transparent) 22%, var(--blue) 50%, color-mix(in srgb, #38bdf8 80%, var(--blue)) 66%, transparent 100%);
   will-change: transform;
   pointer-events: none;
-  animation: nova-beam-glide 2.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: nova-beam-glide 2.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .nova-live-tool-bar {
   position: relative;
   overflow: hidden;
-  border-color: color-mix(in srgb, var(--green) 32%, var(--border));
-  background: color-mix(in srgb, var(--green-bg) 34%, var(--code-bg));
+  border-color: color-mix(in srgb, var(--blue) 46%, var(--border));
+  background: color-mix(in srgb, var(--blue) 16%, var(--code-bg));
 }
 
 .nova-live-tool-bar::after {
@@ -341,7 +317,7 @@ html[data-macos="true"] .nova-titlebar {
   background: linear-gradient(
     90deg,
     transparent 0%,
-    color-mix(in srgb, var(--green) 14%, transparent) 50%,
+    color-mix(in srgb, var(--blue) 22%, transparent) 50%,
     transparent 100%
   );
   will-change: transform;
@@ -421,10 +397,14 @@ html[data-macos="true"] .nova-titlebar {
   box-shadow: 0 8px 24px rgb(15 23 42 / 6%);
 }
 
-.topo-cluster.is-live.tone-blue,
+.topo-cluster.is-live.tone-blue {
+  border-color: color-mix(in srgb, var(--blue) 56%, var(--border-strong));
+  background: color-mix(in srgb, var(--blue) 8%, var(--surface));
+}
+
 .topo-cluster.is-live.tone-green {
-  border-color: color-mix(in srgb, var(--green) 42%, var(--border-strong));
-  background: color-mix(in srgb, var(--green-bg) 28%, var(--surface));
+  border-color: color-mix(in srgb, var(--green) 36%, var(--border-strong));
+  background: color-mix(in srgb, var(--green-bg) 20%, var(--surface));
 }
 
 .topo-cluster.is-live.tone-purple {
@@ -549,8 +529,13 @@ html[data-macos="true"] .nova-titlebar {
 }
 
 .topo-swimlane.is-live {
-  border-color: color-mix(in srgb, var(--green) 48%, var(--border-strong));
-  background: color-mix(in srgb, var(--green-bg) 16%, var(--surface-elevated));
+  border-color: color-mix(in srgb, var(--blue) 62%, var(--border-strong));
+  background: linear-gradient(90deg, color-mix(in srgb, var(--blue) 14%, var(--surface-elevated)) 0%, color-mix(in srgb, var(--blue) 8%, var(--surface-elevated)) 100%);
+}
+
+:root[data-theme="light"] .topo-swimlane.is-live {
+  border-color: color-mix(in srgb, var(--blue) 52%, #cbd5e1);
+  background: color-mix(in srgb, var(--blue) 8%, #ffffff);
 }
 
 .topo-swimlane-head {
@@ -682,34 +667,35 @@ html[data-macos="true"] .nova-titlebar {
     0 12px 28px rgb(0 0 0 / 34%);
 }
 
+.topo-node.tone-green:not(.is-running) {
+  border-color: color-mix(in srgb, var(--green) 24%, var(--border-strong));
+}
+
 .topo-node.is-running {
-  border-color: color-mix(in srgb, var(--green) 62%, var(--border-strong));
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--green-bg) 38%, var(--surface-elevated)) 0%,
-    var(--surface-elevated) 56%
-  );
-  animation: topo-running-breathe 2.7s ease-in-out infinite;
+  border-color: color-mix(in srgb, var(--blue) 78%, var(--border-strong));
+  background: linear-gradient(160deg, color-mix(in srgb, var(--blue) 24%, var(--surface-elevated)) 0%, color-mix(in srgb, var(--blue) 13%, var(--surface-elevated)) 58%, color-mix(in srgb, var(--blue) 7%, var(--surface-elevated)) 100%);
+  animation: topo-running-breathe 2.4s ease-in-out infinite;
+}
+
+:root[data-theme="light"] .topo-node.is-running {
+  border-color: color-mix(in srgb, var(--blue) 72%, #cbd5e1);
+  background: linear-gradient(160deg, color-mix(in srgb, var(--blue) 14%, #ffffff) 0%, color-mix(in srgb, var(--blue) 6%, #ffffff) 100%);
+}
+
+.topo-node.is-running::before {
+  width: 3.5px;
+  background: var(--blue);
 }
 
 .topo-node.is-running::after {
   content: "";
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 1.75px;
-  background: linear-gradient(
-    90deg,
-    transparent 0%,
-    color-mix(in srgb, var(--green) 30%, transparent) 20%,
-    var(--green) 50%,
-    color-mix(in srgb, var(--blue) 70%, var(--green)) 66%,
-    transparent 100%
-  );
+  top: 0; left: 0; right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--blue) 42%, transparent) 18%, var(--blue) 50%, color-mix(in srgb, #38bdf8 82%, var(--blue)) 68%, transparent 100%);
   will-change: transform;
   pointer-events: none;
-  animation: nova-beam-glide 2.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  animation: nova-beam-glide 2.3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
 .topo-node.is-running.is-selected {

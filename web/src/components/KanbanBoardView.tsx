@@ -119,7 +119,7 @@ function KanbanRunCard({
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {run.mode === "team" && <Badge tone="purple">Team</Badge>}
-          <Badge tone={running ? "green" : statusTone(run.status)}>
+          <Badge tone={statusTone(run.status)}>
             {running && <LiveWaveBars className="mr-0.5" />}
             {statusLabel(run.status)}
           </Badge>
@@ -168,7 +168,7 @@ function KanbanRunCard({
       </div>
 
       <div className="mt-2 flex items-center justify-between border-t border-[var(--border)] pt-2 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
-        <span className={cn(running && "font-medium text-[var(--green)]")}>
+        <span className={cn(running && "font-medium text-[var(--blue)]")}>
           {[
             fmtDur(elapsedMs),
             toks ? fmtTok(toks) : "",

@@ -541,10 +541,11 @@ describe("Agent Ensemble Nova UI", () => {
       "text-[var(--muted-foreground)]",
     );
 
-    // Tier 3: sub-agent row is smaller and subtler
-    const childRow = within(tree)
-      .getByText(/advocate-single-conn/)
-      .closest("button") as HTMLElement;
+    // Tier 3: sub-agent row is collapsed by default; expand explicitly then verify styling
+    fireEvent.click(screen.getByTestId("toggle-team-run_root1"));
+    const childRow = (await within(tree).findByText(/advocate-single-conn/)).closest(
+      "button",
+    ) as HTMLElement;
     expect(childRow).toHaveClass(
       "h-6",
       "text-[11px]",
@@ -848,6 +849,8 @@ describe("Agent Ensemble Nova UI", () => {
       '[data-topo-node="run_root1"]',
     ) as HTMLElement;
     expect(leadCard).toHaveClass("is-running");
+    expect(leadCard).toHaveClass("tone-blue");
+    expect(leadCard).not.toHaveClass("tone-green");
     expect(leadCard).toHaveClass("is-selected");
     expect(leadCard.querySelector(".nova-radar-ring")).toBeTruthy();
     expect(leadCard.querySelector(".nova-wave-bar")).toBeTruthy();
@@ -860,11 +863,13 @@ describe("Agent Ensemble Nova UI", () => {
     // Base 60s + ~10s live turn elapsed => >= 1m 10s
     expect(leadCard.textContent).toMatch(/1m 1\ds/);
 
-    // In-progress Task DAG card also gets .is-running + radar ping
+    // In-progress Task DAG card also gets .is-running + blue tone + radar ping
     const taskCard = canvas.querySelector(
       '[data-topo-node="task:task_1"]',
     ) as HTMLElement;
     expect(taskCard).toHaveClass("is-running");
+    expect(taskCard).toHaveClass("tone-blue");
+    expect(taskCard).not.toHaveClass("tone-green");
     expect(taskCard.querySelector(".nova-radar-ring")).toBeTruthy();
 
     // Kanban view: running card gets .nova-running-card + wave equalizer
@@ -1157,7 +1162,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(overviewCallsAfter).toBe(overviewCallsBefore);
   });
 
-  it("collapses inactive historical subagents by default in LeftSidebar and supports per-team collapse and global hide-subagents toggle", async () => {
+  it("collapses all subagent menus by default, never auto-collapses on run switch or completion, and decouples workspace click from collapse", async () => {
     const now = new Date().toISOString();
     fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -1212,11 +1217,45 @@ describe("Agent Ensemble Nova UI", () => {
     await screen.findByText("Team 自治决策结论");
     const sidebar = document.querySelector("aside")!;
 
-    // 1. Selected root team (run_root1) expands its subagent by default, while unselected finished team (run_hist_root) collapses its subagent!
+    // 1. Both selected/active team (run_root1) and historical team (run_hist_root) default to collapsed
+    expect(sidebar.textContent).not.toContain("advocate-single-conn");
+    expect(sidebar.textContent).not.toContain("hidden-history-worker");
+
+    // 2. Manual toggle expands teams and persists across run switch + status transitioning to done (never auto-collapses!)
+    fireEvent.click(screen.getByTestId("toggle-team-run_root1"));
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("advocate-single-conn");
+    });
+
+    // Switch selection to run_hist_root -> run_root1 stays expanded!
+    const histRootBtn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("history-news-team"),
+    )!;
+    fireEvent.click(histRootBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_hist_root");
     expect(sidebar.textContent).toContain("advocate-single-conn");
     expect(sidebar.textContent).not.toContain("hidden-history-worker");
 
-    // 2. Clicking per-team expand button on run_hist_root reveals hidden-history-worker; clicking per-team collapse on run_root1 collapses advocate-single-conn
+    // Transition run_root1 & run_child1 to done -> run_root1 STILL stays expanded!
+    useEnsembleStore.getState().applySseEvent({
+      type: "run.done",
+      run: {
+        ...useEnsembleStore.getState().overview.runs.find((r) => r.id === "run_root1")!,
+        status: "done",
+      },
+    });
+    useEnsembleStore.getState().applySseEvent({
+      type: "run.done",
+      run: {
+        ...useEnsembleStore.getState().overview.runs.find((r) => r.id === "run_child1")!,
+        status: "done",
+      },
+    });
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("advocate-single-conn");
+    });
+
+    // Manual toggle on run_hist_root expands it; manual toggle on run_root1 collapses it
     fireEvent.click(screen.getByTestId("toggle-team-run_hist_root"));
     await waitFor(() => {
       expect(sidebar.textContent).toContain("hidden-history-worker");
@@ -1227,7 +1266,7 @@ describe("Agent Ensemble Nova UI", () => {
       expect(sidebar.textContent).not.toContain("advocate-single-conn");
     });
 
-    // 3. Global hide-subagents toggle hides ALL subagents across every team in 1 click, and restores them when clicked again
+    // 3. Global hide-subagents toggle hides ALL subagents across every team in 1 click, and restores manual expansions when clicked again
     fireEvent.click(screen.getByTestId("toggle-hide-subagents"));
     await waitFor(() => {
       expect(sidebar.textContent).not.toContain("hidden-history-worker");
@@ -1237,6 +1276,26 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(screen.getByTestId("toggle-hide-subagents"));
     await waitFor(() => {
       expect(sidebar.textContent).toContain("hidden-history-worker");
+    });
+
+    // 4. Clicking workspace name selects workspace WITHOUT collapsing its runs; only the dedicated chevron toggles collapse
+    const projBtn = [...sidebar.querySelectorAll("button")].find((b) =>
+      b.getAttribute("title")?.startsWith("agent-ensemble ("),
+    )!;
+    fireEvent.click(projBtn);
+    expect(useEnsembleStore.getState().selectedProjId).toBe("proj_1");
+    expect(useEnsembleStore.getState().selectedRunId).toBeNull();
+    expect(useEnsembleStore.getState().collapsedProjects["proj_1"]).toBeFalsy();
+    expect(sidebar.textContent).toContain("history-news-team");
+
+    fireEvent.click(screen.getByTestId("toggle-workspace-proj_1"));
+    await waitFor(() => {
+      expect(useEnsembleStore.getState().collapsedProjects["proj_1"]).toBe(true);
+      expect(sidebar.textContent).not.toContain("history-news-team");
+    });
+    fireEvent.click(screen.getByTestId("toggle-workspace-proj_1"));
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("history-news-team");
     });
   });
 
@@ -1453,32 +1512,46 @@ describe("Agent Ensemble Nova UI", () => {
     // 1. Counts ONLY the 2 failed shards (never the cancelled or done siblings)
     expect(retryBtn).toHaveTextContent("补跑失败 (2)");
 
-    // 2. Unselected background team with live running child auto-expands, while finished historical team collapses
-    expect(sidebar.textContent).toContain("live-bg-crawler");
+    // 2. Unselected background team with live running child stays collapsed by default (showing "1运行" badge), and finished historical team stays collapsed
+    expect(sidebar.textContent).not.toContain("live-bg-crawler");
+    expect(sidebar.textContent).toContain("1运行");
     expect(sidebar.textContent).not.toContain("deep-arch-needle");
 
-    // 3. User can still explicitly collapse the live background team
+    // 3. User explicitly expands and collapses the live background team on demand
+    fireEvent.click(screen.getByTestId("toggle-team-run_live_bg_root"));
+    await waitFor(() => {
+      expect(sidebar.textContent).toContain("live-bg-crawler");
+    });
     fireEvent.click(screen.getByTestId("toggle-team-run_live_bg_root"));
     await waitFor(() => {
       expect(sidebar.textContent).not.toContain("live-bg-crawler");
     });
 
-    // 4. Searching a collapsed subagent's label auto-expands its ancestor team; clearing search re-collapses it
+    // 4. Searching a subagent's label filters to its ancestor team without silently mutating collapse state; explicit toggle reveals it and clearing search keeps user's expansion
     const searchInput = screen.getByPlaceholderText("搜索任务或工作区...");
     fireEvent.change(searchInput, { target: { value: "deep-arch-needle" } });
     await waitFor(() => {
       expect(sidebar.textContent).toContain("history-news-team");
+      expect(sidebar.textContent).not.toContain("deep-arch-needle");
+    });
+    fireEvent.click(screen.getByTestId("toggle-team-run_hist_root"));
+    await waitFor(() => {
       expect(sidebar.textContent).toContain("deep-arch-needle");
     });
     fireEvent.change(searchInput, { target: { value: "" } });
     await waitFor(() => {
-      expect(sidebar.textContent).not.toContain("deep-arch-needle");
+      expect(sidebar.textContent).toContain("deep-arch-needle");
     });
 
-    // 5. Select a child shard, trigger retry-failed from child view (still targets team root!), and hide subagents -> active highlight transfers to root row
-    const childBtn = [...sidebar.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("advocate-single-conn"),
-    )!;
+    // 5. Explicitly expand run_root1, select a child shard, trigger retry-failed from child view (still targets team root!), and hide subagents -> active highlight transfers to root row
+    fireEvent.click(screen.getByTestId("toggle-team-run_root1"));
+    const childBtn = await waitFor(() => {
+      const btn = [...sidebar.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes("advocate-single-conn"),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
     fireEvent.click(childBtn);
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_child1");
 
@@ -4310,11 +4383,14 @@ describe("Agent Ensemble Nova UI", () => {
     render(<App />);
     await screen.findByTestId("swarm-badge");
 
-    // 1. Sidebar shows cleaned real goal instead of placeholder & boilerplate
+    // 1. Sidebar shows cleaned real goal instead of placeholder & boilerplate (subagent list expands on explicit toggle)
     const sidebar = document.querySelector("aside")!;
     expect(sidebar).toHaveTextContent("修复数据库连接泄漏");
     expect(sidebar).not.toHaveTextContent("无组长蜂群 (3工蜂)");
-    expect(sidebar).toHaveTextContent("peer-1 · 核查 SQLite 连接池释放路径");
+    fireEvent.click(screen.getByTestId("toggle-team-run_clean_root"));
+    await waitFor(() => {
+      expect(sidebar).toHaveTextContent("peer-1 · 核查 SQLite 连接池释放路径");
+    });
     expect(sidebar).not.toHaveTextContent("Leaderless Peer Swarm Mission");
 
     // 2. Composer banner shows cleaned target title

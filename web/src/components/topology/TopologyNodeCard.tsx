@@ -108,7 +108,7 @@ export function TopologyNodeCard({
       task.status === "done"
         ? "green"
         : taskRunning
-          ? "green"
+          ? "blue"
           : task.status === "failed"
             ? "red"
             : "neutral";
@@ -273,7 +273,7 @@ export function TopologyNodeCard({
         run.status === "claimed" ||
         run.status === "verifying");
     const tone = isRunningNow
-      ? "green"
+      ? "blue"
       : chip?.trigger === "mailbox"
         ? "purple"
         : chip?.trigger === "quiesced"
@@ -316,7 +316,7 @@ export function TopologyNodeCard({
             className={cn(
               "font-mono text-[9.5px] tabular",
               isRunningNow
-                ? "font-medium text-[var(--green)]"
+                ? "font-semibold text-[var(--blue)]"
                 : "text-[var(--subtle-foreground)]",
             )}
           >
@@ -349,7 +349,7 @@ export function TopologyNodeCard({
   const run = node.run!;
   const isLead = node.kind === "lead";
   const isActivelyRunning = isActivelyRunningStatus(run.status);
-  const tone = isActivelyRunning ? "green" : statusTone(run.status);
+  const tone = statusTone(run.status);
   const title = runDisplayTitle(run);
   const liveLine = isActivelyRunning
     ? liveHeadlines[run.id] ||
@@ -398,7 +398,7 @@ export function TopologyNodeCard({
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {isActivelyRunning && (
             <LivePingDot
-              tone={run.status === "verifying" ? "amber" : "green"}
+              tone={run.status === "verifying" ? "amber" : "blue"}
             />
           )}
           <Badge tone={tone} mono>
@@ -411,7 +411,7 @@ export function TopologyNodeCard({
           )}
           {isLead && peerCount > 0 && (
             <Badge
-              tone={node.rollup.runningAgents > 0 ? "green" : "neutral"}
+              tone={node.rollup.runningAgents > 0 ? "blue" : "neutral"}
               mono
             >
               <GitBranch className="h-2.5 w-2.5" />
@@ -456,7 +456,7 @@ export function TopologyNodeCard({
                 className={cn(
                   "rounded px-1.5 py-0.5 font-mono text-[9px] leading-none",
                   isCurrentActiveChip
-                    ? "border border-[var(--green-border)] bg-[var(--green-bg)] font-semibold text-[var(--green)]"
+                    ? "border border-[var(--blue-border)] bg-[var(--blue-bg)] font-semibold text-[var(--blue)]"
                     : c.trigger === "mailbox"
                       ? "bg-[var(--purple-bg)] text-[var(--purple)]"
                       : c.trigger === "quiesced"
@@ -475,7 +475,7 @@ export function TopologyNodeCard({
               className={cn(
                 "font-mono text-[9px]",
                 isActivelyRunning
-                  ? "font-semibold text-[var(--green)]"
+                  ? "font-semibold text-[var(--blue)]"
                   : "text-[var(--subtle-foreground)]",
               )}
             >
@@ -511,7 +511,7 @@ export function TopologyNodeCard({
         <span
           className={cn(
             "inline-flex items-center gap-1",
-            isActivelyRunning && "font-medium text-[var(--green)]",
+            isActivelyRunning && "font-semibold text-[var(--blue)]",
           )}
         >
           <Clock3 className="h-2.5 w-2.5" />

@@ -1,5 +1,5 @@
-// [INPUT]: 依赖 internal/store、internal/daemon、embed 静态资源包、同包安全中间件与标准库 net/http、compress/gzip、os、strconv、sync/atomic
-// [OUTPUT]: 导出 Server、NewServer、ListenAndServe，以及回环安全中间件、SPA 静态托管、带 X-Ensemble-Boot-ID 实例标识的 Slim+Gzip /api/overview、/api/projects、/api/runs 与带 Last-Event-ID 续传的 /api/events SSE 流
+// [INPUT]: 依赖 internal/store、internal/daemon、embed 静态资源包、同包安全中间件与标准库 net/http、compress/gzip、os、path/filepath、strconv、sync/atomic
+// [OUTPUT]: 导出 Server、NewServer、NewServerWithUIDir、ResolveUIDir、ListenAndServe，以及回环安全中间件、磁盘优先热覆盖+内嵌兜底 SPA 托管、带 X-Ensemble-Boot-ID 与 X-Ensemble-UI-Version 的 Slim+Gzip /api/overview、/api/projects、/api/runs 与带 Last-Event-ID 续传的 /api/events SSE 流
 // [POS]: internal/web 的 HTTP 控制平面核心服务器，与 handlers_actions.go 共同承载桌面端及浏览器的 API 边界
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,12 +33,55 @@ type Server struct {
 	store      *store.Store
 	daemon     *daemon.Daemon
 	bootID     string
+	uiDir      string
 	mux        *http.ServeMux
 	staticRoot fs.FS
 	fileServer http.Handler
 }
 
+// ResolveUIDir selects the preferred on-disk static UI override directory for hot reloads
+// without rebuilding or restarting the Go daemon. Priority: explicit flag -> ENSEMBLE_UI_DIR
+// -> <homeDir>/ui/dist (when present) -> sibling repo internal/web/static/dist (dev binary)
+// -> <homeDir>/ui/dist (lazy watch target; falls back to embedded assets when absent).
+func ResolveUIDir(homeDir, explicitDir string) string {
+	if d := strings.TrimSpace(explicitDir); d != "" {
+		return filepath.Clean(d)
+	}
+	if d := strings.TrimSpace(os.Getenv("ENSEMBLE_UI_DIR")); d != "" {
+		return filepath.Clean(d)
+	}
+	homeUI := ""
+	if strings.TrimSpace(homeDir) != "" {
+		homeUI = filepath.Join(homeDir, "ui", "dist")
+		if hasIndexHTML(homeUI) {
+			return homeUI
+		}
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		if realExe, rerr := filepath.EvalSymlinks(exe); rerr == nil && realExe != "" {
+			exe = realExe
+		}
+		repoDist := filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "internal", "web", "static", "dist"))
+		if hasIndexHTML(repoDist) {
+			return repoDist
+		}
+	}
+	return homeUI
+}
+
+func hasIndexHTML(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "index.html"))
+	return err == nil && !info.IsDir()
+}
+
 func NewServer(st *store.Store, d *daemon.Daemon) *Server {
+	return NewServerWithUIDir(st, d, "")
+}
+
+func NewServerWithUIDir(st *store.Store, d *daemon.Daemon, uiDir string) *Server {
 	sub, err := fs.Sub(staticFS, "static/dist")
 	if err != nil {
 		sub = staticFS
@@ -46,12 +90,29 @@ func NewServer(st *store.Store, d *daemon.Daemon) *Server {
 		store:      st,
 		daemon:     d,
 		bootID:     fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), serverBootSeq.Add(1)),
+		uiDir:      strings.TrimSpace(uiDir),
 		mux:        http.NewServeMux(),
 		staticRoot: sub,
 		fileServer: http.FileServer(http.FS(sub)),
 	}
 	s.routes()
 	return s
+}
+
+func (s *Server) activeStaticSource() (fs.FS, http.Handler, string) {
+	if s.uiDir != "" {
+		if info, err := os.Stat(filepath.Join(s.uiDir, "index.html")); err == nil && !info.IsDir() {
+			diskFS := os.DirFS(s.uiDir)
+			ver := fmt.Sprintf("disk-%d-%d", info.ModTime().UnixNano(), info.Size())
+			return diskFS, http.FileServer(http.FS(diskFS)), ver
+		}
+	}
+	return s.staticRoot, s.fileServer, "embedded"
+}
+
+func (s *Server) uiVersion() string {
+	_, _, ver := s.activeStaticSource()
+	return ver
 }
 
 func (s *Server) Handler() http.Handler { return s.securityMiddleware(s.mux) }
@@ -96,19 +157,21 @@ func (s *Server) routes() {
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+	rootFS, fileSrv, uiVer := s.activeStaticSource()
+	w.Header().Set("X-Ensemble-UI-Version", uiVer)
 	p := strings.TrimPrefix(r.URL.Path, "/")
 	if p != "" {
-		if info, err := fs.Stat(s.staticRoot, p); err == nil && !info.IsDir() {
+		if info, err := fs.Stat(rootFS, p); err == nil && !info.IsDir() {
 			if strings.HasPrefix(p, "assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			}
-			s.fileServer.ServeHTTP(w, r)
+			fileSrv.ServeHTTP(w, r)
 			return
 		}
 		http.NotFound(w, r)
 		return
 	}
-	b, err := fs.ReadFile(s.staticRoot, "index.html")
+	b, err := fs.ReadFile(rootFS, "index.html")
 	if err != nil {
 		http.Error(w, "missing ui", http.StatusInternalServerError)
 		return
@@ -157,6 +220,7 @@ func writeJSONCompressed(w http.ResponseWriter, r *http.Request, code int, v any
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Ensemble-Boot-ID", s.bootID)
+	w.Header().Set("X-Ensemble-UI-Version", s.uiVersion())
 	ctx := r.Context()
 	slimMode := r.URL.Query().Get("slim") == "1" || r.Header.Get("X-Ensemble-Slim") == "1"
 	focusID := strings.TrimSpace(r.URL.Query().Get("focus"))

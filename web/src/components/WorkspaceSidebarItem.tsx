@@ -80,7 +80,6 @@ export function SortableWorkspaceItem({
   collapsed,
   hideSubagents,
   expandedRunTeams,
-  hasActiveSearch,
   selectedProjId,
   selectedRunId,
   archivingId,
@@ -99,7 +98,6 @@ export function SortableWorkspaceItem({
   collapsed: boolean;
   hideSubagents: boolean;
   expandedRunTeams: Record<string, boolean>;
-  hasActiveSearch: boolean;
   selectedProjId: string | null;
   selectedRunId: string | null;
   archivingId?: string | null;
@@ -154,10 +152,7 @@ export function SortableWorkspaceItem({
 
         <button
           type="button"
-          onClick={() => {
-            if (hasRuns) onToggleCollapse();
-            onSelectProject();
-          }}
+          onClick={onSelectProject}
           title={`${project.name} (${project.default_agent || "agy"} · ${project.default_model || "gemini-4-neon-high"})`}
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
         >
@@ -200,6 +195,9 @@ export function SortableWorkspaceItem({
         {hasRuns && (
           <button
             type="button"
+            data-testid={`toggle-workspace-${project.id}`}
+            aria-label={collapsed ? "展开工作区" : "折叠工作区"}
+            title={collapsed ? "展开工作区" : "折叠工作区"}
             onClick={onToggleCollapse}
             className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center text-[var(--subtle-foreground)]"
           >
@@ -233,19 +231,10 @@ export function SortableWorkspaceItem({
                 !isActivelyRunningStatus(root.status) && activeDescCount > 0
                   ? "running"
                   : root.status;
-              const teamLive =
-                !isTerminalStatus(root.status) ||
-                descendants.some((c) => !isTerminalStatus(c.status));
-              const explicit = expandedRunTeams[root.id];
-              const autoExpand =
-                hasActiveSearch ||
-                teamLive ||
-                selectedRunId === root.id ||
-                childSelected;
               const isExpanded =
                 !hideSubagents &&
                 childCount > 0 &&
-                (explicit !== undefined ? explicit : autoExpand);
+                Boolean(expandedRunTeams[root.id]);
               const rootActive =
                 selectedRunId === root.id ||
                 ((hideSubagents || !isExpanded) && childSelected);

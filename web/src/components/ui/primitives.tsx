@@ -226,7 +226,7 @@ export function MicroLabel({
 }
 
 export function LivePingDot({
-  tone = "green",
+  tone = "blue",
   className,
 }: {
   tone?: "green" | "blue" | "amber";
@@ -258,7 +258,7 @@ export function LivePingDot({
 }
 
 export function LiveWaveBars({
-  tone = "green",
+  tone = "blue",
   className,
 }: {
   tone?: "green" | "blue";
@@ -296,7 +296,7 @@ export function StatusDot({
   if (status === "running" || status === "claimed" || status === "verifying") {
     return (
       <LivePingDot
-        tone={status === "verifying" ? "amber" : "green"}
+        tone={status === "verifying" ? "amber" : "blue"}
         className={className}
       />
     );

@@ -432,7 +432,6 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
                 collapsed={Boolean(collapsed[project.id])}
                 hideSubagents={hideSubagents}
                 expandedRunTeams={expandedRunTeams}
-                hasActiveSearch={Boolean(q)}
                 selectedProjId={selectedProjId}
                 selectedRunId={selectedRunId}
                 archivingId={busyRunId}

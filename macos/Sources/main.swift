@@ -10,6 +10,7 @@ private let daemonAddr = "127.0.0.1:7337"
 private let daemonOrigin = "http://\(daemonAddr)"
 private let daemonProbeURL = "\(daemonOrigin)/api/overview?slim=1"
 private let bootIDHeader = "X-Ensemble-Boot-ID"
+private let uiVersionHeader = "X-Ensemble-UI-Version"
 private let resetRunQuery = "ae_reset_run=1"
 private let crashWindowSec: TimeInterval = 30.0
 private let crashCircuitThreshold = 2
@@ -26,6 +27,7 @@ struct OverviewProbe: Decodable {
 struct OverviewProbeResult {
     let overview: OverviewProbe
     let bootID: String?
+    let uiVersion: String?
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate {
@@ -34,10 +36,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var statusItem: NSStatusItem!
     private var statusLabelItem: NSMenuItem!
     private var pollTimer: Timer?
-    private var childDaemon: Process?
     private var loadedDashboard = false
     private var daemonWasOffline = false
     private var lastBootID: String?
+    private var lastUIVersion: String?
     private var webContentTerminated = false
     private var recentCrashTimestamps: [Date] = []
     private var crashCircuitTripped = false
@@ -64,9 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         pollTimer?.invalidate()
         recoveryReloadWorkItem?.cancel()
         recoveryReloadWorkItem = nil
-        if let proc = childDaemon, proc.isRunning {
-            proc.terminate()
-        }
+        // The desktop app is a thin presentation shell; never terminate the background daemon on quit.
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -421,7 +421,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             let decoded = (try? JSONDecoder().decode(OverviewProbe.self, from: data)) ?? OverviewProbe(stats: nil)
             let rawBoot = http.value(forHTTPHeaderField: bootIDHeader)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let bootID = (rawBoot?.isEmpty == false) ? rawBoot : nil
-            completion(OverviewProbeResult(overview: decoded, bootID: bootID))
+            let rawUI = http.value(forHTTPHeaderField: uiVersionHeader)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let uiVersion = (rawUI?.isEmpty == false) ? rawUI : nil
+            completion(OverviewProbeResult(overview: decoded, bootID: bootID, uiVersion: uiVersion))
         }.resume()
     }
 
@@ -431,6 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 guard let self = self else { return }
                 if let result = result {
                     if let bid = result.bootID { self.lastBootID = bid }
+                    if let uv = result.uiVersion { self.lastUIVersion = uv }
                     self.openDashboardURL()
                     self.updateStatusBadge(result.overview)
                     return
@@ -460,14 +463,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             svc.waitUntilExit()
 
             if svc.terminationStatus != 0 {
+                // Detached background fallback so closing or quitting the presentation app never kills running tasks.
                 let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: bin)
-                proc.arguments = ["daemon", "--addr", daemonAddr, "--runner", "peer"]
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+                proc.arguments = [bin, "daemon", "--addr", daemonAddr, "--runner", "peer"]
                 proc.environment = env
+                proc.standardInput = FileHandle.nullDevice
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
                 try? proc.run()
-                DispatchQueue.main.async {
-                    self?.childDaemon = proc
-                }
             }
 
             self?.waitForDaemonReady(attemptsLeft: 18)
@@ -480,6 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 guard let self = self else { return }
                 if let result = result {
                     if let bid = result.bootID { self.lastBootID = bid }
+                    if let uv = result.uiVersion { self.lastUIVersion = uv }
                     self.openDashboardURL()
                     self.updateStatusBadge(result.overview)
                 } else if attemptsLeft > 0 {
@@ -514,8 +519,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
                 let recovered = self.daemonWasOffline
                 let bootChanged = self.lastBootID != nil && result.bootID != nil && result.bootID != self.lastBootID
+                let uiChanged = self.lastUIVersion != nil && result.uiVersion != nil && result.uiVersion != self.lastUIVersion
                 if let bid = result.bootID {
                     self.lastBootID = bid
+                }
+                if let uv = result.uiVersion {
+                    self.lastUIVersion = uv
                 }
                 self.daemonWasOffline = false
                 self.updateStatusBadge(result.overview)
@@ -527,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                     if !loadingDaemon {
                         self.openDashboardURL()
                     }
-                } else if recovered || bootChanged {
+                } else if recovered || bootChanged || uiChanged {
                     self.webView.reloadFromOrigin()
                 }
             }

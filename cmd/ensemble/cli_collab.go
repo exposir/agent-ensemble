@@ -512,10 +512,24 @@ func cmdSchedule(ctx context.Context, st *store.Store, args []string) {
 	}
 }
 
+func runWorkerShimCLI(args []string) {
+	fs := flag.NewFlagSet("_worker-shim", flag.ExitOnError)
+	attemptDir := fs.String("attempt-dir", "", "detached attempt directory containing spec.json")
+	_ = fs.Parse(args)
+	if strings.TrimSpace(*attemptDir) == "" {
+		fatal("_worker-shim requires --attempt-dir")
+	}
+	if err := runner.RunWorkerShim(*attemptDir, daemon.NotifyDaemonSocket); err != nil {
+		fatal("_worker-shim: %v", err)
+	}
+}
+
 func cmdDaemon(st *store.Store, args []string) {
 	fs := flag.NewFlagSet("daemon", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:7337", "HTTP control plane listen address (empty to disable)")
+	uiDir := fs.String("ui-dir", "", "optional on-disk static UI dist directory (hot-reload override; falls back to embedded assets)")
 	runnerName := fs.String("runner", "peer", "worker runner backend (peer|claude|shell)")
+	detached := fs.Bool("detached", true, "run workers in independent setsid shims so daemon restarts never kill in-flight runs")
 	interval := fs.Duration("interval", 1*time.Second, "poll interval")
 	maxGlobal := fs.Int("max-global", 8, "max concurrent runs globally")
 	_ = fs.Parse(args)
@@ -531,6 +545,9 @@ func cmdDaemon(st *store.Store, args []string) {
 	default:
 		fatal("unknown runner %q (use peer|claude|shell)", *runnerName)
 	}
+	if *detached {
+		r = runner.NewDetachedRunner(r, "")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -541,9 +558,14 @@ func cmdDaemon(st *store.Store, args []string) {
 	}, log.Default())
 
 	if *addr != "" {
-		srv := web.NewServer(st, d)
+		resolvedUI := web.ResolveUIDir(st.HomeDir(), *uiDir)
+		srv := web.NewServerWithUIDir(st, d, resolvedUI)
 		go func() {
-			log.Printf("[ensemble-web] Control plane & Approval Inbox -> http://%s", *addr)
+			if resolvedUI != "" {
+				log.Printf("[ensemble-web] Control plane & Approval Inbox -> http://%s (ui-override=%s)", *addr, resolvedUI)
+			} else {
+				log.Printf("[ensemble-web] Control plane & Approval Inbox -> http://%s (embedded UI)", *addr)
+			}
 			if err := srv.ListenAndServe(ctx, *addr); err != nil {
 				log.Printf("[ensemble-web] error: %v", err)
 			}

@@ -7,8 +7,9 @@ import { ComposerPill, SidebarRow } from "@getpaseo/plugin/client/ui";
 import React from "react";
 import { Text, View } from "react-native";
 import {
+  formatConsoleActivitySummary,
   formatUsd,
-  isActiveStatus,
+  groupRunFamilies,
   resolveComposerPillDisplay,
 } from "../shared/helpers";
 import { textSize } from "./ui-kit";
@@ -17,7 +18,8 @@ import { useEnsembleOverview, useEnsembleOverviewSnapshot } from "./use-ensemble
 export function EnsembleSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
   const { online, overview, isLoading } = useEnsembleOverview();
 
-  const activeRuns = overview ? overview.runs.filter((r) => isActiveStatus(r.status)) : [];
+  const activeGroups = overview ? groupRunFamilies(overview.runs) : [];
+  const activeSessionCount = activeGroups.filter((g) => g.activeCount > 0).length;
   const pendingApprovals = overview ? overview.approvals.filter((a) => a.status === "pending").length : 0;
 
   let summary = "";
@@ -30,8 +32,8 @@ export function EnsembleSidebarItem({ theme, currentScreen, openScreen }: Plugin
   } else if (pendingApprovals > 0) {
     summary = `${pendingApprovals} 待审`;
     tone = theme.colors.statusWarning;
-  } else if (activeRuns.length > 0) {
-    summary = `${activeRuns.length} 运行中`;
+  } else if (activeSessionCount > 0) {
+    summary = formatConsoleActivitySummary(activeGroups);
     tone = theme.colors.accent;
   } else if (overview) {
     const spend = overview.stats.total_spend_usd;
