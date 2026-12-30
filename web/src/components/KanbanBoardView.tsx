@@ -155,9 +155,14 @@ function KanbanRunCard({
           </span>
         )}
         {run.branch_name && (
-          <span className="inline-flex items-center gap-1 font-mono">
-            <GitBranch className="h-3 w-3" />
-            {run.branch_name.replace("ensemble/", "")}
+          <span
+            title={run.branch_name}
+            className="inline-flex min-w-0 max-w-full items-center gap-1 font-mono"
+          >
+            <GitBranch className="h-3 w-3 shrink-0" />
+            <span className="truncate">
+              {run.branch_name.replace("ensemble/", "")}
+            </span>
           </span>
         )}
       </div>

@@ -44,7 +44,7 @@ export function Badge({
     <span
       title={title}
       className={cn(
-        "inline-flex h-[20px] shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border px-1.5 text-[10.5px] font-medium leading-none whitespace-nowrap",
+        "inline-flex h-[20px] max-w-full shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border px-1.5 text-[10.5px] font-medium leading-none whitespace-nowrap",
         mono && "font-mono tabular",
         badgeToneClasses[tone],
         className,

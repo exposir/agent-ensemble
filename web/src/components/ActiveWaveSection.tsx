@@ -183,7 +183,7 @@ export function ActiveWaveSection({
                   className="flex min-w-0 cursor-pointer flex-col gap-1 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-left transition-colors hover:border-[var(--blue-border)]"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-[12px] font-semibold text-[var(--foreground)]">
+                    <span className="min-w-0 truncate text-[12px] font-semibold text-[var(--foreground)]">
                       {peer.label || peer.id}
                     </span>
                     <Badge tone={statusTone(peer.status)}>
@@ -204,36 +204,50 @@ export function ActiveWaveSection({
                 本波次活跃任务 ({activeWaveTasks.length})
               </div>
               <div className="space-y-1">
-                {activeWaveTasks.slice(0, 6).map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex flex-wrap items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]"
-                  >
-                    <Badge
-                      tone={
-                        t.status === "in_progress"
-                          ? "blue"
-                          : t.status === "failed"
-                            ? "red"
-                            : "neutral"
-                      }
+                {activeWaveTasks.slice(0, 6).map((t) => {
+                  const ownerLabel = t.owner_run_id
+                    ? `@${resolveActor(t.owner_run_id)}`
+                    : "";
+                  return (
+                    <div
+                      key={t.id}
+                      data-testid={`active-wave-task-${t.id}`}
+                      className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px]"
                     >
-                      {t.status === "in_progress"
-                        ? "进行中"
-                        : t.status === "failed"
-                          ? "失败"
-                          : "待认领"}
-                    </Badge>
-                    <span className="min-w-0 flex-1 truncate text-[var(--foreground)]">
-                      {t.title}
-                    </span>
-                    {t.owner_run_id && (
-                      <Badge tone="purple" mono>
-                        @{resolveActor(t.owner_run_id)}
+                      <Badge
+                        tone={
+                          t.status === "in_progress"
+                            ? "blue"
+                            : t.status === "failed"
+                              ? "red"
+                              : "neutral"
+                        }
+                      >
+                        {t.status === "in_progress"
+                          ? "进行中"
+                          : t.status === "failed"
+                            ? "失败"
+                            : "待认领"}
                       </Badge>
-                    )}
-                  </div>
-                ))}
+                      <span
+                        title={t.title}
+                        className="min-w-0 flex-1 truncate text-[var(--foreground)]"
+                      >
+                        {t.title}
+                      </span>
+                      {ownerLabel && (
+                        <Badge
+                          tone="purple"
+                          mono
+                          title={ownerLabel}
+                          className="max-w-[140px]"
+                        >
+                          <span className="truncate">{ownerLabel}</span>
+                        </Badge>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

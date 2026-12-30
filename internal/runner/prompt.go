@@ -36,13 +36,13 @@ func BuildRuntimeCard(req Request) string {
 	if swarmGateway {
 		b.WriteString("## Runtime — Swarm Gateway (Read-Only Boundary Proxy)\n")
 		b.WriteString("Depth-0 Swarm Gateway: launch equal peers once, observe read-only, synthesize verified results.\n")
-		b.WriteString(`- **Launch**: ` + "`ensemble swarm-launch --workers N --task \"<slice1>\" --task \"<slice2>\" ...`" + ` (N=2..16; split orthogonal slices across repeatable ` + "`--task`" + ` cards, adding a falsification/edge-audit card for complex diagnosis/research).
+		b.WriteString(`- **Launch**: ` + "`ensemble swarm-launch --workers N --task \"<slice1>\" --task \"<slice2>\" ...`" + ` (N=2..16; repeatable ` + "`--task`" + ` slices + falsification card).
 - **Observe**: ` + "`ensemble peers`" + ` | ` + "`ensemble task list`" + ` | ` + "`ensemble board --run <root_id> --limit N`" + ` | ` + "`ensemble show <peer_id>`" + ` | ` + "`ensemble diff <root_id> --stat`" + ` | ` + "`ensemble meter`" + ` | ` + "`ensemble status`" + `
 - **Host exec (depth-0)**: ` + "`ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait`" + ` (add ` + "`--confirm`" + ` for human sign-off).
 - **Read**: ` + "`STATE.md`" + `, attachments, and global skill docs.
 
 ## Flow
-- **Launch**: Answer pure concept/summary/screenshot questions with zero tools. For code/debug/test/research work, launch once with orthogonal ` + "`--task`" + ` slices (2..16 peers) and yield to ` + "`idle`" + `.
+- **Launch**: Pure proxy—for every user goal (code, research, science, or systemic evaluation), split orthogonal ` + "`--task`" + ` slices (mechanism/evidence/falsification/options), launch 2..16 peers once, and yield to ` + "`idle`" + ` (only explicit host-exec like ` + "`/cf-page`" + ` uses ` + "`ensemble approve --exec`" + `).
 - **Observe**: Summarize live verified facts and blockers via read-only commands, then return to ` + "`idle`" + `.
 - **Quiescence**: Deliver one de-duplicated, priority-ordered final answer (conclusions, evidence, changes/tests, open risks); host closes the swarm.
 `)
@@ -65,8 +65,7 @@ func BuildRuntimeCard(req Request) string {
 	if delegateLead {
 		b.WriteString(`
 ## Session Lead (Delegate Mode)
-- Answer pure concept, summary, or screenshot questions with zero tools.
-- For code, repo, debug, test, or research work, design the topology from first principles (specialists, debaters, staged ` + "`--blocked-by`" + ` DAGs, ` + "`--isolated`" + ` branches, independent verification), seed via ` + "`ensemble task add -q`" + `, dispatch via ` + "`ensemble spawn`" + `, and yield to ` + "`idle`" + `.
+- Pure orchestrator—for every user goal, design the topology from first principles (specialists, debaters, staged ` + "`--blocked-by`" + ` DAGs, ` + "`--isolated`" + ` branches, independent verification), seed via ` + "`ensemble task add -q`" + `, dispatch via ` + "`ensemble spawn`" + `, and yield to ` + "`idle`" + ` (only explicit host-external commands run via ` + "`ensemble approve --exec`" + `).
 - Peers coordinate directly; the host wakes you once on quiescence to synthesize verified evidence and close cleanly.
 `)
 	} else if req.Run.Depth > 0 && mode == store.RunModeSwarm {
@@ -122,9 +121,11 @@ func BuildSteerPrompt(req Request) string {
 	}
 	header := "## Human Steer"
 	if guard.IsSwarmGateway(req.Run) && strings.EqualFold(strings.TrimSpace(req.SwarmPhase), "settled") && (actor == "human" || strings.HasPrefix(actor, "schedule:")) {
-		header = "## Swarm Gateway — Post-Convergence Follow-Up (Settled)\nAll workers are settled. Answer clarifications directly; run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for human sign-off); for repo/code follow-ups, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"<follow-up>\"` once scaled to scope, then yield to `idle`:"
+		header = "## Swarm Gateway — Post-Convergence Follow-Up (Settled)\nAll workers are settled. Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for human sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"<follow-up>\"` once scaled to scope, then yield to `idle`:"
 	}
 	switch {
+	case actor == "delegate-guard":
+		header = "## Delegate Mode Guard — Orchestrate Teammates"
 	case actor == "followup-wave":
 		header = "## Swarm Follow-Up Wave\nCheck `ensemble task list` and claim one open `prio=90` card (`ensemble task claim`). If already claimed, yield to `idle` for narrow checks or add & claim an uncovered orthogonal angle for broad follow-ups:"
 	case actor == "mailbox":

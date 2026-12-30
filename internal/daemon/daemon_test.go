@@ -77,6 +77,7 @@ func TestWorktreeIsolationVerifyAndBudgetBreaker(t *testing.T) {
 
 	r1, err := st.CreateRun(ctx, store.Run{
 		ProjectID: proj.ID,
+		Mode:      store.RunModeSolo,
 		Goal:      "Write feature.txt",
 		VerifyCmd: "test -f feature.txt",
 	})
@@ -109,7 +110,7 @@ func TestWorktreeIsolationVerifyAndBudgetBreaker(t *testing.T) {
 	}
 
 	// A brand-new independent session in the same project starts from $0 spend and must NOT be blocked by prior session spend.
-	r2, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Goal: "Fresh independent session", VerifyCmd: "test -f feature.txt"})
+	r2, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeSolo, Goal: "Fresh independent session", VerifyCmd: "test -f feature.txt"})
 	d.Tick(ctx)
 	d.WaitIdle()
 	got2, _ := st.GetRun(ctx, r2.ID)
@@ -202,7 +203,7 @@ func TestReadonlyChildInheritsParentWorktreeAndTracksTokens(t *testing.T) {
 	}}
 	d := New(st, r, Config{MaxGlobal: 4}, log.New(io.Discard, "", 0))
 
-	parent, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Goal: "make change"})
+	parent, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeSolo, Goal: "make change"})
 	d.Tick(ctx)
 	d.WaitIdle()
 
@@ -420,14 +421,15 @@ func TestDecentralizedPeerMailboxTaskBoardAndNaturalQuiescence(t *testing.T) {
 	d := New(st, r, Config{PollInterval: 20 * time.Millisecond, MaxGlobal: 4}, log.New(io.Discard, "", 0))
 	go func() { _ = d.Run(pctx) }()
 
-	// Verify fast-lead settles in 1 turn with zero artificial team-gate!
+	// Verify Team Lead delegation guard intercepts Turn 1 direct answer once via `delegate-guard`
+	// and caps at 1 correction turn (settling to Done on Turn 2 instead of infinite-looping).
 	fast, _ := st.CreateRun(ctx, store.Run{ProjectID: proj.ID, Mode: store.RunModeTeam, Label: "fast-lead", Goal: "Quick typo fix"})
 	deadline := time.Now().Add(4 * time.Second)
 	for {
 		cur, _ := st.GetRun(ctx, fast.ID)
 		if cur.Status == store.RunDone {
-			if len(cur.Turns) != 1 {
-				t.Fatalf("expected fast-lead to finish in 1 turn without forced debate, got %d", len(cur.Turns))
+			if len(cur.Turns) != 2 || cur.Turns[1].CreatedBy != "delegate-guard" {
+				t.Fatalf("expected delegate-guard to intercept Turn 1 and cap at 2 turns, got turns=%d actor=%q", len(cur.Turns), lastTurnActor(cur))
 			}
 			break
 		}
@@ -900,23 +902,29 @@ func TestDaemonAutoExecutesDepth0HostApprovalAndRespectsConfirmAndManualMode(t *
 
 	d.ProcessAutoApprovals(ctx)
 	deadline := time.Now().Add(4 * time.Second)
+	var (
+		posts      []store.Post
+		foundTrace bool
+	)
 	for time.Now().Before(deadline) {
 		cur, gerr := st.GetApproval(ctx, rootApr.ID)
 		if gerr == nil && cur.Status == store.ApprovalApproved && cur.DecidedAt != nil {
-			break
+			posts, _ = st.ListTeamPosts(ctx, root.ID)
+			for _, p := range posts {
+				if p.Ref == rootApr.ID && p.Tag == "approval" && strings.Contains(p.Body, "DEPTH0_HOST_OK") {
+					foundTrace = true
+					break
+				}
+			}
+			if foundTrace {
+				break
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	gotRoot, err := st.GetApproval(ctx, rootApr.ID)
 	if err != nil || gotRoot.Status != store.ApprovalApproved || gotRoot.DecidedAt == nil || !strings.Contains(gotRoot.ExecOutput, "DEPTH0_HOST_OK") {
 		t.Fatalf("expected depth-0 host exec auto-approved & executed, got %+v err=%v", gotRoot, err)
-	}
-	posts, _ := st.ListTeamPosts(ctx, root.ID)
-	foundTrace := false
-	for _, p := range posts {
-		if p.Ref == rootApr.ID && p.Tag == "approval" && strings.Contains(p.Body, "DEPTH0_HOST_OK") {
-			foundTrace = true
-		}
 	}
 	if !foundTrace {
 		t.Fatalf("expected blackboard approval trace containing DEPTH0_HOST_OK, got %+v", posts)
@@ -1386,5 +1394,118 @@ func TestP2P3TaskBoardAntiSpinLoopTurnCapFailedLeadAndCloseTeam(t *testing.T) {
 	}
 	if _, err := os.Stat(sharedWT); !os.IsNotExist(err) {
 		t.Fatalf("expected untouched shared team worktree %q auto-cleaned on CloseTeam", sharedWT)
+	}
+}
+
+func TestTeamLeadDelegateGuardInterceptsDirectAnswerAndOrchestratesTeammates(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	st, proj := newSwarmTestStore(t, "team-delegate-guard", t.TempDir(), store.SandboxNone)
+
+	var leadTurns int
+	var mateRan bool
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth == 0 {
+			switch req.Run.Label {
+			case "guarded-lead":
+				leadTurns++
+				if leadTurns == 1 {
+					// Turn 1 skips delegation and answers directly -> must be intercepted by delegate-guard!
+					return runner.Response{Output: "unauthorized lead direct answer"}, nil
+				}
+				if lastTurnActor(req.Run) == "delegate-guard" {
+					tk, err := st.CreateTeamTask(rctx, store.TeamTask{
+						RootRunID: req.Run.ID,
+						ProjectID: proj.ID,
+						Title:     "Investigate evidence",
+						CreatedBy: req.Run.ID,
+					})
+					if err != nil {
+						return runner.Response{}, err
+					}
+					if _, err := st.CreateRun(rctx, store.Run{
+						ProjectID:   proj.ID,
+						ParentRunID: req.Run.ID,
+						Depth:       1,
+						Mode:        store.RunModeSolo,
+						Label:       "researcher",
+						Goal:        "Claim " + tk.ID,
+						SandboxMode: store.SandboxNone,
+					}); err != nil {
+						return runner.Response{}, err
+					}
+					return runner.Response{Output: "seeded task and spawned researcher"}, nil
+				}
+				return runner.Response{Output: "LEAD VERIFIED SYNTHESIS"}, nil
+
+			case "host-exec-lead":
+				apr, err := st.CreateApproval(rctx, store.Approval{
+					ProjectID: proj.ID,
+					RunID:     req.Run.ID,
+					Category:  "external_write",
+					Title:     "Publish static page",
+					ExecCmd:   "echo HOST_OK",
+				})
+				if err != nil {
+					return runner.Response{}, err
+				}
+				if _, err := st.DecideApproval(rctx, apr.ID, store.ApprovalApproved, "auto-approved", "ok", "HOST_OK"); err != nil {
+					return runner.Response{}, err
+				}
+				return runner.Response{Output: "HOST EXEC LEAD DONE"}, nil
+			}
+		}
+		mateRan = true
+		if claimed, err := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, ""); err == nil && claimed != nil {
+			_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "verified by researcher")
+		}
+		return runner.Response{Output: "researcher finished"}, nil
+	}}
+
+	d := New(st, r, Config{PollInterval: 15 * time.Millisecond, MaxGlobal: 4, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
+	go func() { _ = d.Run(ctx) }()
+
+	// 1. Lead skipping delegation on Turn 1 is intercepted by delegate-guard, spawns teammate on Turn 2,
+	//    and converges after Turn 3 team-quiesced synthesis.
+	lead, err := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		Mode:        store.RunModeTeam,
+		Label:       "guarded-lead",
+		Goal:        "系统性评估下架构方案",
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Notify()
+	waitSwarmCondition(t, 6*time.Second, "guarded lead converges after delegate-guard and teammate", func() bool {
+		cur, gerr := st.GetRun(ctx, lead.ID)
+		return gerr == nil && cur.Status == store.RunDone
+	})
+	finalLead, _ := st.GetRun(ctx, lead.ID)
+	if !mateRan || len(finalLead.Turns) != 3 || finalLead.Turns[1].CreatedBy != "delegate-guard" || finalLead.Turns[2].CreatedBy != "team-quiesced" || finalLead.Output != "LEAD VERIFIED SYNTHESIS" {
+		t.Fatalf("unexpected guarded lead outcome: mateRan=%v turns=%d actors=[%q,%q,%q] output=%q",
+			mateRan, len(finalLead.Turns), finalLead.Turns[0].CreatedBy, finalLead.Turns[1].CreatedBy, finalLead.Turns[len(finalLead.Turns)-1].CreatedBy, finalLead.Output)
+	}
+
+	// 2. Lead executing an approved host-external command settles in 1 turn without triggering delegate-guard.
+	hostLead, err := st.CreateRun(ctx, store.Run{
+		ProjectID:   proj.ID,
+		Mode:        store.RunModeTeam,
+		Label:       "host-exec-lead",
+		Goal:        "/cf-page",
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Notify()
+	waitSwarmCondition(t, 5*time.Second, "host-exec lead settles in 1 turn", func() bool {
+		cur, gerr := st.GetRun(ctx, hostLead.ID)
+		return gerr == nil && cur.Status == store.RunDone
+	})
+	finalHostLead, _ := st.GetRun(ctx, hostLead.ID)
+	if len(finalHostLead.Turns) != 1 || finalHostLead.Output != "HOST EXEC LEAD DONE" {
+		t.Fatalf("expected host-exec lead done in 1 turn, got turns=%d output=%q", len(finalHostLead.Turns), finalHostLead.Output)
 	}
 }

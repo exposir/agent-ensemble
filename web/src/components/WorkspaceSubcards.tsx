@@ -172,7 +172,7 @@ export function TurnOutputCard({
             ) : (
               <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--blue)]" />
             )}
-            <span className="font-medium text-[var(--foreground)]">
+            <span className="min-w-0 break-words font-medium text-[var(--foreground)]">
               {orchestration.headline}
             </span>
           </span>
@@ -256,47 +256,61 @@ export function WorkspaceCollaborationSections({
   const [debateOpen, setDebateOpen] = useState(true);
 
   const renderPostBadge = (p: Post) => {
+    const fromLabel = resolveActor(p.from_run);
     const toLabel =
       p.to_run === "*" ? "全队广播" : p.to_run ? resolveActor(p.to_run) : "";
     switch (p.kind) {
-      case "broadcast":
+      case "broadcast": {
+        const text = `${fromLabel} → 全队`;
         return (
-          <Badge tone="blue">
-            <Radio className="h-3 w-3" />
-            {resolveActor(p.from_run)} → 全队
+          <Badge tone="blue" title={text} className="max-w-full">
+            <Radio className="h-3 w-3 shrink-0" />
+            <span className="truncate">{text}</span>
           </Badge>
         );
-      case "message":
+      }
+      case "message": {
+        const text = `直连 ${fromLabel}${toLabel ? ` → ${toLabel}` : ""}`;
         return (
-          <Badge tone="blue">
-            <Mail className="h-3 w-3" />
-            直连 {resolveActor(p.from_run)}
-            {toLabel ? ` → ${toLabel}` : ""}
+          <Badge tone="blue" title={text} className="max-w-full">
+            <Mail className="h-3 w-3 shrink-0" />
+            <span className="truncate">{text}</span>
           </Badge>
         );
-      case "critique":
+      }
+      case "critique": {
+        const text = `质询 ${fromLabel}${toLabel ? ` → ${toLabel}` : ""}`;
         return (
-          <Badge tone="amber">
-            质询 {resolveActor(p.from_run)}
-            {toLabel ? ` → ${toLabel}` : ""}
+          <Badge tone="amber" title={text} className="max-w-full">
+            <span className="truncate">{text}</span>
           </Badge>
         );
-      case "rebuttal":
+      }
+      case "rebuttal": {
+        const text = `回应 ${fromLabel}${toLabel ? ` → ${toLabel}` : ""}`;
         return (
-          <Badge tone="purple">
-            回应 {resolveActor(p.from_run)}
-            {toLabel ? ` → ${toLabel}` : ""}
+          <Badge tone="purple" title={text} className="max-w-full">
+            <span className="truncate">{text}</span>
           </Badge>
         );
+      }
       case "finding":
-      case "hypothesis":
+      case "hypothesis": {
+        const text = `实证发现 · ${fromLabel}`;
         return (
-          <Badge tone="blue">实证发现 · {resolveActor(p.from_run)}</Badge>
+          <Badge tone="blue" title={text} className="max-w-full">
+            <span className="truncate">{text}</span>
+          </Badge>
         );
-      default:
+      }
+      default: {
+        const text = `黑板同步 · ${fromLabel}`;
         return (
-          <Badge tone="neutral">黑板同步 · {resolveActor(p.from_run)}</Badge>
+          <Badge tone="neutral" title={text} className="max-w-full">
+            <span className="truncate">{text}</span>
+          </Badge>
         );
+      }
     }
   };
 
@@ -417,12 +431,12 @@ export function WorkspaceCollaborationSections({
                     <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--subtle-foreground)]">
                       {renderPostBadge(p)}
                       {p.tag && (
-                        <Badge tone="neutral" mono>
-                          #{p.tag}
+                        <Badge tone="neutral" mono title={`#${p.tag}`} className="max-w-[160px]">
+                          <span className="truncate">#{p.tag}</span>
                         </Badge>
                       )}
                       {p.ref && (
-                        <span className="font-mono text-[10.5px]">{p.ref}</span>
+                        <span className="min-w-0 break-all font-mono text-[10.5px]">{p.ref}</span>
                       )}
                       <span className="ml-auto flex items-center gap-1 font-mono text-[10.5px] tabular">
                         #{p.seq} · {relTime(p.created_at)}
@@ -457,7 +471,7 @@ export function WorkspaceCollaborationSections({
                   #{dp.tag}
                 </Badge>
               )}
-              <span className="font-mono text-[11px] text-[var(--subtle-foreground)]">
+              <span className="min-w-0 break-all font-mono text-[11px] text-[var(--subtle-foreground)]">
                 by {resolveActor(dp.from_run)}
                 {dp.ref ? ` · ${dp.ref}` : ""} · #{dp.seq}
               </span>

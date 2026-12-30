@@ -214,7 +214,7 @@ func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
 		{
 			name:   "DelegateModeSystemPrompt",
 			prompt: DelegateModeSystemPrompt,
-			wants:  []string{"Delegate Mode", "不派生子代理", "paseo-progress", "零工具直接回答", "DAG", "idle", "ensemble approve"},
+			wants:  []string{"Delegate Mode", "不派生子代理", "paseo-progress", "不直接回答用户问题", "DAG", "idle", "ensemble approve"},
 		},
 		{
 			name:   "WorkerAutonomySystemPrompt",
@@ -231,6 +231,9 @@ func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
 				t.Fatalf("%s missing %q:\n%s", tc.name, want, tc.prompt)
 			}
 		}
+	}
+	if strings.Contains(DelegateModeSystemPrompt, "零工具直接回答") {
+		t.Fatalf("DelegateModeSystemPrompt must not advertise direct zero-tool answering:\n%s", DelegateModeSystemPrompt)
 	}
 	for _, reason := range []string{
 		DelegateBashDenyReason,
@@ -724,7 +727,7 @@ func TestSwarmGatewaySystemPromptCoversPhasesAndBoundaries(t *testing.T) {
 		t.Fatalf("SwarmGatewaySystemPrompt exceeds 600-byte budget: got %d bytes", len(SwarmGatewaySystemPrompt))
 	}
 	assertNoDefensiveProse(t, "SwarmGatewaySystemPrompt", SwarmGatewaySystemPrompt)
-	for _, want := range []string{"Swarm Gateway", "不派生子代理", "paseo-progress", "正交", "idle", "只读", "ensemble approve"} {
+	for _, want := range []string{"Swarm Gateway", "不派生子代理", "paseo-progress", "不直接回答用户问题", "正交", "idle", "只读", "ensemble approve"} {
 		if !strings.Contains(SwarmGatewaySystemPrompt, want) {
 			t.Fatalf("SwarmGatewaySystemPrompt missing %q", want)
 		}

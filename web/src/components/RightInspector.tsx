@@ -445,7 +445,7 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                           <StatusDot status={rowStatus} className="mt-1.5" />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center justify-between gap-1.5">
-                              <span className="truncate font-medium">
+                              <span className="min-w-0 truncate font-medium">
                                 {isLead
                                   ? `Lead · ${s.label || s.id}`
                                   : s.label || s.id}
@@ -631,13 +631,16 @@ export function RightInspector({ onRefresh }: { onRefresh: () => void }) {
                   >
                     <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--subtle-foreground)]">
                       <Badge tone={kt.tone}>{kt.label}</Badge>
-                      <span className="truncate font-mono text-[var(--muted-foreground)]">
+                      <span
+                        title={`${fromName}${toName ? ` → ${toName}` : ""}`}
+                        className="min-w-0 max-w-full truncate font-mono text-[var(--muted-foreground)]"
+                      >
                         {fromName}
                         {toName ? ` → ${toName}` : ""}
                       </span>
                       {p.tag && (
-                        <Badge tone="neutral" mono>
-                          #{p.tag}
+                        <Badge tone="neutral" mono title={`#${p.tag}`} className="max-w-[140px]">
+                          <span className="truncate">#{p.tag}</span>
                         </Badge>
                       )}
                       <span className="ml-auto shrink-0 font-mono tabular">

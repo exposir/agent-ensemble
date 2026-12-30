@@ -268,7 +268,7 @@ func TestSwarmGatewayHumanPromptSettledAllowsSwarmPost(t *testing.T) {
 		{ID: "run_w1", ParentRunID: "run_root", Depth: 1, Mode: store.RunModeSwarm, Status: store.RunDone},
 	}
 	settled := formatSwarmGatewayHumanPrompt("run_root", []store.Post{{FromRun: "human", Body: "补查模块 C"}}, "", map[string]string{}, nil, settledPeers)
-	if !strings.Contains(settled, "swarm-post") || !strings.Contains(settled, "ensemble approve --category external_write") || !strings.Contains(settled, "--exec") || strings.Contains(settled, "Do NOT") || strings.Contains(settled, "(Read-Only)") {
+	if !strings.Contains(settled, "swarm-post") || !strings.Contains(settled, "existing verified worker outputs") || !strings.Contains(settled, "ensemble approve --category external_write") || !strings.Contains(settled, "--exec") || strings.Contains(settled, "Do NOT") || strings.Contains(settled, "(Read-Only)") {
 		t.Fatalf("settled follow-up prompt must allow swarm-post and depth-0 host approve without read-only wording:\n%s", settled)
 	}
 	activePeers := []store.Run{

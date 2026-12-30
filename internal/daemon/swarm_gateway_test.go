@@ -274,15 +274,128 @@ func TestSwarmGatewayAutoLifecycleReadOnlyQueryAndStructuredSynthesis(t *testing
 	}
 }
 
-func TestSwarmGatewayDirectAnswerSkipsLLMWorkersAndWritableWorktree(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func TestSwarmGatewayDirectAnswerBlockedAndAutoDispatchesThreePeers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	repo := initGitRepo(t)
-	st, proj := newSwarmTestStore(t, "gw-direct", repo, store.SandboxWorktree)
+	st, proj := newSwarmTestStore(t, "gw-auto-guard", t.TempDir(), store.SandboxNone)
 
 	root, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
 		ProjectID:   proj.ID,
-		Goal:        "Explain the CAP theorem",
+		Goal:        "系统性评估下糖尿病逆转路径",
+		Workers:     0,
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		gwLog      gatewayCallLog
+		workerMu   sync.Mutex
+		workerRuns = map[string]int{}
+	)
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
+		if req.Run.Depth == 0 {
+			n := gwLog.add(req)
+			if n == 1 {
+				// Gateway disobeys prompt and tries to answer directly without calling swarm-launch!
+				return runner.Response{Output: "unauthorized direct answer from gateway"}, nil
+			}
+			return runner.Response{Output: "VERIFIED SYNTHESIS FROM 3 AUTO PEERS"}, nil
+		}
+		workerMu.Lock()
+		workerRuns[req.Run.Label]++
+		workerMu.Unlock()
+		for {
+			claimed, cerr := st.ClaimTeamTask(rctx, req.RootRunID, req.Run.ID, "")
+			if cerr != nil || claimed == nil {
+				break
+			}
+			_, _ = st.CompleteTeamTask(rctx, claimed.ID, store.TaskDone, "verified by "+req.Run.Label)
+		}
+		return runner.Response{Output: "evidence from " + req.Run.Label}, nil
+	}}
+	d := New(st, r, Config{PollInterval: 15 * time.Millisecond, MaxGlobal: 6, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
+	events := d.Broker().Subscribe()
+	defer d.Broker().Unsubscribe(events)
+	go func() { _ = d.Run(ctx) }()
+	d.Notify()
+
+	waitSwarmCondition(t, 6*time.Second, "auto-dispatched 3 peers + team-quiesced synthesis done", func() bool {
+		cur, gerr := st.GetRun(ctx, root.ID)
+		return gerr == nil && cur.Status == store.RunDone
+	})
+	done, _ := st.GetRun(ctx, root.ID)
+	if done.Output != "VERIFIED SYNTHESIS FROM 3 AUTO PEERS" || len(done.Turns) != 2 {
+		t.Fatalf("expected 2 gateway turns ending in verified synthesis, got turns=%d output=%q", len(done.Turns), done.Output)
+	}
+	if done.Turns[1].CreatedBy != "team-quiesced" {
+		t.Fatalf("expected Turn 2 created by team-quiesced, got %q", done.Turns[1].CreatedBy)
+	}
+	peers, _ := st.ListTeamPeers(ctx, root.ID)
+	if len(peers) != 4 {
+		t.Fatalf("expected 1 gateway + 3 auto-dispatched peers, got %d peers", len(peers))
+	}
+	tasks, _ := st.ListTeamTasks(ctx, root.ID)
+	if len(tasks) != 3 {
+		t.Fatalf("expected 3 orthogonal fallback tasks, got %d", len(tasks))
+	}
+	for _, tk := range tasks {
+		if tk.Status != store.TaskDone || !strings.Contains(tk.Body, "系统性评估下糖尿病逆转路径") {
+			t.Fatalf("unexpected fallback task: %+v", tk)
+		}
+	}
+	sawAutoDispatchEvent := false
+	for _, ev := range drainBrokerEvents(events) {
+		if ev.Type == "run.updated" && ev.RefID == root.ID && strings.Contains(ev.Message, "Swarm gateway skipped launch; host auto-dispatched 3 equal peers") {
+			sawAutoDispatchEvent = true
+		}
+	}
+	if !sawAutoDispatchEvent {
+		t.Fatal("expected run.updated SSE explaining host auto-dispatched 3 equal peers")
+	}
+
+	// Historical 0-worker session steered with a new Turn 2 human follow-up ("系统性评估下...")
+	// must also auto-dispatch 3 peers carrying the Turn 2 prompt in fallback tasks.
+	histRoot, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID:   proj.ID,
+		Goal:        "历史首轮简介",
+		Workers:     0,
+		SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateRunStatus(ctx, histRoot.ID, store.RunDone, "", "", "old direct answer", "", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, queued, serr := st.SteerOrQueueRun(ctx, histRoot.ID, "human", "系统性评估下胰岛素抵抗"); serr != nil || queued {
+		t.Fatalf("steer historical 0-worker swarm queued=%v err=%v", queued, serr)
+	}
+	d.Notify()
+	waitSwarmCondition(t, 6*time.Second, "historical 0-worker follow-up auto-dispatched and converged", func() bool {
+		cur, gerr := st.GetRun(ctx, histRoot.ID)
+		return gerr == nil && cur.Status == store.RunDone && len(cur.Turns) == 3
+	})
+	histTasks, _ := st.ListTeamTasks(ctx, histRoot.ID)
+	if len(histTasks) != 3 {
+		t.Fatalf("expected 3 fallback tasks for historical follow-up, got %d", len(histTasks))
+	}
+	for _, tk := range histTasks {
+		if !strings.Contains(tk.Body, "系统性评估下胰岛素抵抗") || !strings.Contains(tk.Body, "历史首轮简介") {
+			t.Fatalf("expected fallback task to carry both latest follow-up and original goal, got %q", tk.Body)
+		}
+	}
+}
+
+func TestSwarmGatewayApprovedHostExecAllowsZeroWorkerDirectDone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	repo := initGitRepo(t)
+	st, proj := newSwarmTestStore(t, "gw-host-exec-only", repo, store.SandboxWorktree)
+
+	root, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID:   proj.ID,
+		Goal:        "/cf-page",
 		Workers:     0,
 		SandboxMode: store.SandboxWorktree,
 	})
@@ -290,30 +403,41 @@ func TestSwarmGatewayDirectAnswerSkipsLLMWorkersAndWritableWorktree(t *testing.T
 		t.Fatal(err)
 	}
 	var gwLog gatewayCallLog
-	r := &fakeRunner{fn: func(_ context.Context, req runner.Request) (runner.Response, error) {
+	r := &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
 		if req.Run.Depth == 0 {
 			n := gwLog.add(req)
 			if n == 1 {
-				if req.SwarmHasWorkers {
-					return runner.Response{}, fmt.Errorf("direct answer turn must be launch phase")
+				apr, aerr := st.CreateApproval(rctx, store.Approval{
+					ProjectID: proj.ID,
+					RunID:     req.Run.ID,
+					Category:  "external_write",
+					Title:     "Publish static page via /cf-page",
+					ExecCmd:   "echo DEPLOY_OK",
+					ExecDir:   repo,
+				})
+				if aerr != nil {
+					return runner.Response{}, aerr
 				}
-				return runner.Response{Output: "CAP: pick two of C, A, P"}, nil
+				if _, derr := st.DecideApproval(rctx, apr.ID, store.ApprovalApproved, "auto-approved", "ok", "DEPLOY_OK"); derr != nil {
+					return runner.Response{}, derr
+				}
+				return runner.Response{Output: "Deployed via approved host exec"}, nil
 			}
-			return runner.Response{Output: "Follow-up answer without workers"}, nil
+			return runner.Response{Output: "Clarified deploy URL"}, nil
 		}
-		return runner.Response{}, fmt.Errorf("direct answer must never spawn workers")
+		return runner.Response{}, fmt.Errorf("approved host-exec direct flow must not spawn workers")
 	}}
 	d := New(st, r, Config{PollInterval: 15 * time.Millisecond, MaxGlobal: 4, LaunchSpacing: -1}, log.New(io.Discard, "", 0))
 	go func() { _ = d.Run(ctx) }()
 	d.Notify()
 
-	waitSwarmCondition(t, 5*time.Second, "direct answer done", func() bool {
+	waitSwarmCondition(t, 5*time.Second, "host-exec-only gateway done", func() bool {
 		cur, gerr := st.GetRun(ctx, root.ID)
 		return gerr == nil && cur.Status == store.RunDone
 	})
 	done, _ := st.GetRun(ctx, root.ID)
-	if done.Output != "CAP: pick two of C, A, P" || len(done.Turns) != 1 {
-		t.Fatalf("unexpected direct answer result: output=%q turns=%d", done.Output, len(done.Turns))
+	if done.Output != "Deployed via approved host exec" || len(done.Turns) != 1 {
+		t.Fatalf("unexpected host-exec direct result: output=%q turns=%d", done.Output, len(done.Turns))
 	}
 	if done.WorktreePath != "" {
 		t.Fatalf("gateway must not bind a writable worktree path, got %q", done.WorktreePath)
@@ -323,24 +447,7 @@ func TestSwarmGatewayDirectAnswerSkipsLLMWorkersAndWritableWorktree(t *testing.T
 	}
 	peers, _ := st.ListTeamPeers(ctx, root.ID)
 	if len(peers) != 1 {
-		t.Fatalf("direct answer must create 0 workers, got %d peers", len(peers))
-	}
-
-	// Post-done follow-up on a worker-less swarm wakes only the Gateway and closes done again.
-	if _, queued, serr := st.SteerOrQueueRun(ctx, root.ID, "human", "Then explain PACELC"); serr != nil || queued {
-		t.Fatalf("direct-answer follow-up steer queued=%v err=%v", queued, serr)
-	}
-	d.Notify()
-	waitSwarmCondition(t, 5*time.Second, "follow-up done", func() bool {
-		cur, gerr := st.GetRun(ctx, root.ID)
-		return gerr == nil && cur.Status == store.RunDone && len(cur.Turns) == 2
-	})
-	follow, _ := st.GetRun(ctx, root.ID)
-	if follow.Output != "Follow-up answer without workers" {
-		t.Fatalf("unexpected follow-up output: %q", follow.Output)
-	}
-	if len(gwLog.snapshot()) != 2 {
-		t.Fatalf("expected exactly 2 gateway calls (answer + follow-up), got %d", len(gwLog.snapshot()))
+		t.Fatalf("approved host-exec flow must keep 0 workers, got %d peers", len(peers))
 	}
 }
 
@@ -597,10 +704,20 @@ func TestSwarmGatewayReadonlySandboxNoPrematureFallbackAndHumanMailTOCTOU(t *tes
 	st, proj := newSwarmTestStore(t, "gw-hardening", t.TempDir(), store.SandboxWorktree)
 
 	var seenSandbox store.SandboxMode
-	d := New(st, &fakeRunner{fn: func(_ context.Context, req runner.Request) (runner.Response, error) {
+	d := New(st, &fakeRunner{fn: func(rctx context.Context, req runner.Request) (runner.Response, error) {
 		if req.Run.Depth == 0 {
 			seenSandbox = req.Run.SandboxMode
-			return runner.Response{Output: "Direct readonly answer"}, nil
+			if len(req.Run.Turns) == 1 {
+				apr, _ := st.CreateApproval(rctx, store.Approval{
+					ProjectID: proj.ID,
+					RunID:     req.Run.ID,
+					Category:  "external_write",
+					Title:     "Readonly host check",
+					ExecCmd:   "echo OK",
+				})
+				_, _ = st.DecideApproval(rctx, apr.ID, store.ApprovalApproved, "auto-approved", "ok", "OK")
+			}
+			return runner.Response{Output: "Direct readonly host exec"}, nil
 		}
 		return runner.Response{Output: "worker"}, nil
 	}}, Config{PollInterval: 20 * time.Millisecond, MaxGlobal: 4, LaunchSpacing: -1}, log.New(io.Discard, "", 0))

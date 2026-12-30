@@ -117,10 +117,13 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		Meter:   store.Meter{ProjectName: "demo", RunID: "run_chief", Depth: 0, MaxDepth: 3, MaxParallel: 4, MaxBudgetUSD: 50},
 	})
 	assertCardLeanAndPositive(t, "chief runtime card", chiefCard, 2200)
-	for _, want := range []string{"Session Lead (Delegate Mode)", "zero tools", "first principles", "yield to `idle`", "ensemble team --project", "ensemble task add -q"} {
+	for _, want := range []string{"Session Lead (Delegate Mode)", "Pure orchestrator", "every user goal", "first principles", "yield to `idle`", "ensemble team --project", "ensemble task add -q"} {
 		if !strings.Contains(chiefCard, want) {
 			t.Fatalf("chief runtime card missing %q:\n%s", want, chiefCard)
 		}
+	}
+	if strings.Contains(chiefCard, "zero tools") {
+		t.Fatalf("chief runtime card must not advertise zero-tool direct answering:\n%s", chiefCard)
 	}
 	if strings.Contains(chiefCard, "1–2 fast recon checks") {
 		t.Fatalf("chief runtime card must not allow Lead recon checks:\n%s", chiefCard)
@@ -163,7 +166,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if !strings.Contains(steer, "## Human Steer") || !strings.Contains(steer, "Also add negative TTL test") || strings.Contains(steer, "## Runtime") {
 		t.Fatalf("steer prompt should be minimal append-only follow-up, got:\n%s", steer)
 	}
-	for _, actor := range []string{"followup-wave", "mailbox", "task-board", "team-quiesced", "peer:auditor"} {
+	for _, actor := range []string{"delegate-guard", "followup-wave", "mailbox", "task-board", "team-quiesced", "peer:auditor"} {
 		sp := BuildSteerPrompt(Request{
 			Run:   store.Run{ID: "run_1", Depth: 1, Mode: store.RunModeSwarm, Turns: []store.RunTurn{{Seq: 2, CreatedBy: actor, Prompt: "check module"}}},
 			Meter: store.Meter{ProjectName: "demo", RunID: "run_1"},
@@ -298,12 +301,15 @@ func TestSwarmGatewayRuntimeCardAndSteerPrompt(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Swarm Gateway", "ensemble swarm-launch --workers N", "2..16",
-		"repeatable `--task`", "falsification",
+		"repeatable `--task`", "falsification", "Pure proxy", "every user goal",
 		"Read-Only Boundary Proxy", "Observe", "ensemble board --run", "ensemble show", "ensemble diff", "idle",
 	} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("swarm gateway card missing %q:\n%s", want, card)
 		}
+	}
+	if strings.Contains(card, "zero tools") {
+		t.Fatalf("swarm gateway card must not advertise zero-tool direct answering:\n%s", card)
 	}
 	for _, forbidden := range []string{"ensemble msg send", "ensemble task add", "ensemble spawn --label", "ensemble team close"} {
 		if strings.Contains(card, forbidden) {

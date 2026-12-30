@@ -1,6 +1,6 @@
 // [INPUT]: 依赖同包 Daemon、internal/store 领域模型、internal/runner Response 与 internal/sandbox Lease，以及标准库 context、fmt、strings
-// [OUTPUT]: 提供终态工蜂/队友判定、追问收口候选判定器与团队/蜂群静默追问兜底收口器
-// [POS]: internal/daemon 的收口防重入守卫，确保手工 close 或旧收口路径后的人类追问直接回到 done 而不重复汇总
+// [OUTPUT]: 提供终态工蜂/队友判定、追问收口候选判定器、Team Lead 首轮编排硬门禁与团队/蜂群静默追问兜底收口器
+// [POS]: internal/daemon 的收口防重入与编排硬守卫，防止 Team Lead 首轮越权直答并确保终态追问直接回到 done 而不重复汇总
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
@@ -112,6 +112,31 @@ func (d *Daemon) CloseTeamForLead(ctx context.Context, runID string) (int, error
 	d.markLeadClosePending(rootID)
 	d.Notify()
 	return closed + 1, nil
+}
+
+// enforceTeamLeadDelegation blocks a depth-0 Team Lead from finishing directly with 0 teammates
+// on its first turn unless an approved host-external exec already ran or one `delegate-guard`
+// correction turn already fired (capped at 1 to guarantee termination).
+func (d *Daemon) enforceTeamLeadDelegation(
+	ctx context.Context,
+	projectID string,
+	run, latest store.Run,
+	lease *sandbox.Lease,
+	resp runner.Response,
+) bool {
+	if run.Mode != store.RunModeTeam {
+		return false
+	}
+	if d.store.HasApprovedHostExecForRun(ctx, run.ID) || hasCompletedTurnByActor(latest, "delegate-guard") {
+		return false
+	}
+	_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunIdle, lease.WorkDir, lease.BranchName, resp.Output, "", 0, 0, 0, resp.Duration.Milliseconds())
+	guardPrompt := "Delegate Mode 入口只做任务编排与静默汇总。请立刻用 `ensemble task add -q` 拆分子任务并用 `ensemble spawn` 派发队友，然后结束本轮进入 `idle` 等待全员静默后统筹收口。"
+	if _, serr := d.store.SteerRunByActor(ctx, run.ID, "delegate-guard", guardPrompt); serr != nil {
+		return false
+	}
+	d.publishRunEvent(ctx, "run.updated", projectID, run.ID, "Team lead skipped delegation; host queued delegate-guard correction turn")
+	return true
 }
 
 func (d *Daemon) finalizeTeamFollowupIfSettled(

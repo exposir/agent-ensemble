@@ -16,7 +16,8 @@ members:
   LiveStreamCard.tsx: 活跃会话实时工具流与标准输出折叠观察卡片
   RightInspector.tsx: 右侧多页签检视栏（团队成员拓扑树含归档家族只读视图、审批审计、巡航面板、持久化范围的共享黑板与 STATE.md 在线编辑器，页签纵向滚动区收口横向溢流）
   ShortcutsDialog.tsx: 全局键盘快捷键速查模态弹窗（含 ⌘= / ⌘- / ⌘0 视图缩放条目）
-  TeamTaskBoardCard.tsx: 共享任务池（team_tasks）折叠清单与在线追加任务卡片
+  TeamTaskBoardCard.test.tsx: 共享任务池双行分层、多 blocked_by 独立折行胶囊与 ActiveWaveSection/TopologyInspectorDrawer 防 Flexbox 挤压回归单测
+  TeamTaskBoardCard.tsx: 共享任务池（team_tasks）双行分层折叠清单与在线追加任务卡片
   ToastViewport.tsx: 右下角非阻塞瞬态轻提示队列渲染器
   TopBar.tsx: 顶部 macOS 原生风格标题栏（三视图切换、队友速切、失败分片一键补跑、Auto 审批开关与主题切换）
   TopologyCanvasView.tsx: 双模态无限拓扑画布主协调器，串联「隐藏已完成」裁剪、图计算、视口裁剪、抽屉懒加载与子层装配

@@ -1,11 +1,12 @@
-// [INPUT]: 依赖同包 Daemon、internal/store 领域模型、internal/runner Response 与 internal/sandbox Lease，以及标准库 context、fmt、strings
-// [OUTPUT]: 提供 Swarm Gateway 轮次收口、中段失败隔离、宿主汇总兜底与静默合成提示词构造器
-// [POS]: internal/daemon 的 Swarm Gateway 状态机扩展，保证只读观察、单次结构化收口与失败兜底收敛
+// [INPUT]: 依赖同包 Daemon、internal/store 领域模型、internal/runner Response 与 internal/sandbox Lease，以及标准库 context、errors、fmt、strings
+// [OUTPUT]: 提供 Swarm Gateway 轮次收口、0 工蜂越权直答物理强启兜底、中段失败隔离、宿主汇总兜底与静默合成提示词构造器
+// [POS]: internal/daemon 的 Swarm Gateway 状态机扩展，保证纯入口代理物理强启、只读观察、单次结构化收口与失败兜底收敛
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -23,8 +24,38 @@ func hasCompletedTurnByActor(r store.Run, actor string) bool {
 	return false
 }
 
+func buildSwarmFallbackTasks(latest store.Run) []string {
+	goal := strings.TrimSpace(latest.Goal)
+	mission := goal
+	if len(latest.Turns) > 1 {
+		last := strings.TrimSpace(latest.Turns[len(latest.Turns)-1].Prompt)
+		if idx := strings.Index(last, "### Incoming Human Message\n"); idx >= 0 {
+			last = strings.TrimSpace(last[idx+len("### Incoming Human Message\n"):])
+			if tail := strings.Index(last, "\n\nAnswer concisely for the human"); tail >= 0 {
+				last = strings.TrimSpace(last[:tail])
+			}
+		}
+		if last != "" && last != goal {
+			if goal != "" {
+				mission = fmt.Sprintf("%s\n\n原始背景：%s", last, truncateRunes(goal, 600))
+			} else {
+				mission = last
+			}
+		}
+	}
+	if mission == "" {
+		mission = "完成当前会话目标的独立核验与系统性评估"
+	}
+	return []string{
+		"核心事实与机理核查：" + mission,
+		"实证证据与方案评估：" + mission,
+		"反证校验与边界风险复核：" + mission,
+	}
+}
+
 // finishSwarmGatewayTurn settles a completed Swarm Gateway turn:
-//   - No workers (auto direct answer or post-finalization question): finalize root immediately.
+//   - No workers: allow direct done ONLY when an approved host-exec already ran (e.g. /cf-page);
+//     otherwise auto-dispatch 3 equal peers so Gateway cannot bypass the swarm with a direct answer.
 //   - Workers still active / wakeable: yield to idle and let processTeamEvents wake on demand.
 //   - Quiescent swarm after the single `team-quiesced` synthesis: atomically close the whole family.
 //   - Finished (all-terminal) workers after a post-done follow-up: close root again without reviving workers.
@@ -37,6 +68,21 @@ func (d *Daemon) finishSwarmGatewayTurn(ctx context.Context, proj store.Project,
 	workerCount, _ := swarmWorkerStats(peers)
 	if workerCount == 0 {
 		if openCnt == 0 && inProgCnt == 0 && !hasHumanMail {
+			if d.store.HasApprovedHostExecForRun(ctx, run.ID) {
+				d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, false, true)
+				return
+			}
+			fallbackTasks := buildSwarmFallbackTasks(latest)
+			workers, _, lerr := d.store.LaunchSwarmWorkers(ctx, run.ID, 3, fallbackTasks)
+			if lerr == nil && len(workers) > 0 {
+				_ = d.store.UpdateRunMetrics(ctx, run.ID, store.RunIdle, lease.WorkDir, lease.BranchName, resp.Output, "", 0, 0, 0, resp.Duration.Milliseconds())
+				d.publishRunEvent(ctx, "run.updated", proj.ID, run.ID, fmt.Sprintf("Swarm gateway skipped launch; host auto-dispatched %d equal peers", len(workers)))
+				return
+			}
+			if errors.Is(lerr, store.ErrSwarmAlreadyLaunched) {
+				d.markIdle(ctx, proj.ID, run.ID, lease, resp)
+				return
+			}
 			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, false, true)
 			return
 		}
@@ -158,7 +204,7 @@ func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText 
 	if workerCount > 0 && allTerminal {
 		b.WriteString("### Swarm Gateway — Post-Convergence Human Follow-up\n")
 		b.WriteString("All workers are settled. Inspect via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
-		b.WriteString("Answer clarifications directly; run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for sign-off); for repo follow-ups, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once.\n")
+		b.WriteString("Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once.\n")
 	} else {
 		b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
 		b.WriteString("Observe live state read-only via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")

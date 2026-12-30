@@ -725,7 +725,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                   gap: 10,
                 }}
               >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <Icon name="Play" size={14} color={theme.colors.accent} />
                   <Text
                     style={{
@@ -733,6 +733,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                       fontSize: textSize(theme, "base"),
                       fontWeight: "700",
                       flex: 1,
+                      minWidth: 0,
                     }}
                   >
                     {`本波次运行中（${activeMembers.length} 名工蜂干活中）`}
@@ -845,7 +846,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                       color: theme.colors.foreground,
                       fontSize: textSize(theme, "base"),
                       fontWeight: "700",
-                      flex: 1,
+                      flexGrow: 1,
+                      flexShrink: 1,
                     }}
                   >
                     {isChildSelected
@@ -972,7 +974,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                           gap: 4,
                         }}
                       >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 6 }}>
                           <Text
                             numberOfLines={2}
                             style={{
@@ -980,11 +982,11 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                               fontSize: textSize(theme, "sm"),
                               fontWeight: "600",
                               flex: 1,
+                              minWidth: 0,
                             }}
                           >
                             {task.title}
                           </Text>
-                          {ownerLabel ? <MetaChip theme={theme} label={ownerLabel} /> : null}
                           <MetaChip
                             theme={theme}
                             label={taskStatusLabel(task.status)}
@@ -999,6 +1001,20 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
                             }
                           />
                         </View>
+                        {ownerLabel || task.assignee || (task.blocked_by && task.blocked_by.length > 0) ? (
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                            {ownerLabel ? <MetaChip theme={theme} label={ownerLabel} /> : null}
+                            {!ownerLabel && task.assignee ? <MetaChip theme={theme} label={`指派:${task.assignee}`} /> : null}
+                            {(task.blocked_by ?? []).map((dep) => (
+                              <MetaChip
+                                key={dep}
+                                theme={theme}
+                                label={`依赖 ${dep}`}
+                                color={theme.colors.statusWarning}
+                              />
+                            ))}
+                          </View>
+                        ) : null}
                         {task.result ? (
                           <Text
                             numberOfLines={3}

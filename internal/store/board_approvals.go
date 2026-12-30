@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Store（db/rdb 双池）与 types.go 中的 Post、Approval、Schedule、Meter、OverviewStats
-// [OUTPUT]: 导出黑板消息（PostMessage/ListPosts）、审批门禁（ApprovalMode/CreateApproval/ClaimApproval/FinalizeApproval/DecideApproval/PostApprovalBoardTrace）、定时调度与单查询聚合（GetMeter/Stats）
+// [OUTPUT]: 导出黑板消息（PostMessage/ListPosts）、审批门禁（ApprovalMode/CreateApproval/ClaimApproval/FinalizeApproval/DecideApproval/HasApprovedHostExecForRun/PostApprovalBoardTrace）、定时调度与单查询聚合（GetMeter/Stats）
 // [POS]: internal/store 的协作通信、安全审批与全局计量存储层，利用无锁 WAL 读池提供高并发标量统计
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
@@ -386,6 +386,21 @@ func (s *Store) DecideApproval(ctx context.Context, id string, status ApprovalSt
 		return Approval{}, err
 	}
 	return s.FinalizeApproval(ctx, id, execOutput)
+}
+
+// HasApprovedHostExecForRun reports whether runID has at least one approved host-exec approval.
+func (s *Store) HasApprovedHostExecForRun(ctx context.Context, runID string) bool {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return false
+	}
+	var cnt int
+	if err := s.rdb.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM approvals
+		WHERE run_id=? AND status='approved' AND TRIM(exec_cmd)<>''`, runID).Scan(&cnt); err != nil {
+		return false
+	}
+	return cnt > 0
 }
 
 const approvalTraceOutputMaxRunes = 1600

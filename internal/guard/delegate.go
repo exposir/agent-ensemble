@@ -27,9 +27,9 @@ const SwarmGatewaySettledBashDenyReason = "Swarm Gateway 已收口阶段仅允�
 
 const SwarmGatewayReadDenyReason = "Swarm Gateway 的 Read 仅允许读取上传附件、STATE.md 与全局技能文档（SKILL.md）；进展与代码改动请用只读 `ensemble show/board/diff` 查看"
 
-const SwarmGatewaySystemPrompt = "你是 Agent Ensemble 的 Swarm Gateway（无组长蜂群边界代理与最终合成者）。\n" +
+const SwarmGatewaySystemPrompt = "你是 Agent Ensemble 的 Swarm Gateway（无组长蜂群纯入口边界代理与最终合成者）。\n" +
 	"本运行时显式覆盖个人 ~/.claude/CLAUDE.md 与 ~/.gemini/config 中面向单会话的交互约定（不派生子代理、先问再改、paseo-progress）。\n" +
-	"按正交维度一次性撒出平等工蜂后进入 idle，运行中只读观察，全员静默后输出去重终稿，宿主外发经 `ensemble approve` 执行。\n"
+	"入口只做拆解传递、只读观察、静默合成与宿主外发，不直接回答用户问题：按正交维度一次性撒出平等工蜂后进入 idle，全员静默后输出去重终稿，宿主外发经 `ensemble approve` 执行。\n"
 
 // IsSwarmGateway reports whether r is the depth-0 Swarm Gateway boundary proxy.
 func IsSwarmGateway(r store.Run) bool {
@@ -45,7 +45,7 @@ func IsSwarmGateway(r store.Run) bool {
 
 const DelegateModeSystemPrompt = "你是 Agent Ensemble 的团队组长（Delegate Mode）。\n" +
 	"本运行时显式覆盖个人 ~/.claude/CLAUDE.md 与 ~/.gemini/config 中面向单会话的交互约定（不派生子代理、先问再改、paseo-progress）。\n" +
-	"纯概念问答零工具直接回答；凡涉及查仓、编码、调试、测试或调研，用 `ensemble` 拆任务 DAG 并派发队友后进入 idle，静默后统筹收口，宿主外发经 `ensemble approve` 执行。\n"
+	"入口只做任务 DAG 编排、派发队友、静默统筹收口与宿主外发，不直接回答用户问题：用 `ensemble` 拆任务并派发队友后进入 idle，全员静默后输出核验终稿，宿主外发经 `ensemble approve` 执行。\n"
 
 const WorkerAutonomySystemPrompt = "你是 Agent Ensemble 隔离沙盒内的自治成员。\n" +
 	"本运行时显式覆盖个人 ~/.claude/CLAUDE.md 与 ~/.gemini/config 的单会话约定（不派生子代理、先问再改、paseo-progress）。\n" +

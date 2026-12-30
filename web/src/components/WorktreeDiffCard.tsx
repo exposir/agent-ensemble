@@ -204,9 +204,16 @@ export function WorktreeDiffCard({
       <section className="rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--surface)] p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <Badge tone="blue" mono>
-              <GitBranch className="h-3 w-3" />
-              {run.branch_name || "ensemble/worktree"}
+            <Badge
+              tone="blue"
+              mono
+              title={run.branch_name || "ensemble/worktree"}
+              className="max-w-full"
+            >
+              <GitBranch className="h-3 w-3 shrink-0" />
+              <span className="truncate">
+                {run.branch_name || "ensemble/worktree"}
+              </span>
             </Badge>
             <Badge tone="green">
               <ShieldCheck className="h-3 w-3" />

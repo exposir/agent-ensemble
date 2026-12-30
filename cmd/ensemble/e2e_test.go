@@ -203,6 +203,7 @@ func TestFullWorktreeSteerDiffLandAndGCWorkflow(t *testing.T) {
 	// Turn 1: create step1.txt inside isolated worktree.
 	r1, err := st.CreateRun(ctx, store.Run{
 		ProjectID: proj.ID,
+		Mode:      store.RunModeSolo,
 		Label:     "feature-wt",
 		Goal:      `printf "turn-1\n" > step1.txt && echo "TURN1_DONE"`,
 	})

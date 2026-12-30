@@ -287,7 +287,7 @@ export function TopologyInspectorDrawer({
                         {p.kind}
                         {p.no_wake ? " · 静默" : " · ⚡唤醒"}
                       </Badge>
-                      <span className="text-[var(--foreground)]">
+                      <span className="min-w-0 break-all text-[var(--foreground)]">
                         {runLabelMap.get(p.from_run) || p.from_run} →{" "}
                         {runLabelMap.get(p.to_run || "") || p.to_run}
                       </span>
@@ -419,8 +419,8 @@ export function TopologyInspectorDrawer({
                   key={t.id}
                   className="rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 py-2 text-[11px]"
                 >
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span className="font-medium text-[var(--foreground)]">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="min-w-0 flex-1 break-words font-medium leading-snug text-[var(--foreground)]">
                       {t.title}
                     </span>
                     <Badge
@@ -438,20 +438,44 @@ export function TopologyInspectorDrawer({
                       {t.status}
                     </Badge>
                   </div>
-                  <div className="mt-1 flex flex-wrap gap-1.5 font-mono text-[10px] text-[var(--subtle-foreground)]">
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-[var(--subtle-foreground)]">
                     <span>{t.id}</span>
                     {t.owner_run_id && (
-                      <span>
+                      <span
+                        title={`@${runLabelMap.get(t.owner_run_id) || t.owner_run_id}`}
+                        className="max-w-[160px] truncate"
+                      >
                         · @{runLabelMap.get(t.owner_run_id) || t.owner_run_id}
                       </span>
                     )}
-                    {t.assignee && <span>· 指派:{t.assignee}</span>}
-                    {t.blocked_by && t.blocked_by.length > 0 && (
-                      <span className="text-[var(--amber)]">
-                        · 依赖 {t.blocked_by.join(", ")}
+                    {t.assignee && (
+                      <span
+                        title={`指派:${t.assignee}`}
+                        className="max-w-[160px] truncate"
+                      >
+                        · 指派:{t.assignee}
                       </span>
                     )}
                   </div>
+                  {t.blocked_by && t.blocked_by.length > 0 && (
+                    <div
+                      data-testid="drawer-task-deps"
+                      className="mt-1 flex flex-wrap items-center gap-1 font-mono text-[10px]"
+                    >
+                      <span className="text-[var(--amber)]">依赖</span>
+                      {t.blocked_by.map((dep) => (
+                        <Badge
+                          key={dep}
+                          tone="amber"
+                          mono
+                          title={`依赖 ${dep}`}
+                          className="h-[18px] max-w-full px-1.5 text-[9.5px]"
+                        >
+                          <span className="truncate">{dep}</span>
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                   {t.result && (
                     <div className="mt-1.5 whitespace-pre-wrap break-words rounded bg-[var(--code-bg)] px-2 py-1.5 font-mono text-[10px] text-[var(--muted-foreground)]">
                       {t.result}
@@ -525,13 +549,13 @@ export function TopologyInspectorDrawer({
                           {p.kind || "msg"}
                           {p.no_wake ? "·静默" : ""}
                         </Badge>
-                        <span className="text-[var(--foreground)]">
+                        <span className="min-w-0 break-all text-[var(--foreground)]">
                           {runLabelMap.get(p.from_run) || p.from_run}
                         </span>
                         {p.to_run && (
                           <>
                             <span>→</span>
-                            <span className="text-[var(--foreground)]">
+                            <span className="min-w-0 break-all text-[var(--foreground)]">
                               {p.to_run === "*"
                                 ? "ALL"
                                 : runLabelMap.get(p.to_run) || p.to_run}

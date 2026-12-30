@@ -210,13 +210,9 @@ func isUrgentLeadMail(unread []store.Post) bool {
 	return orchestrator.IsUrgentLeadMail(items)
 }
 
-// finishRunTurn transitions a run after a verified turn completes:
-//   - Releases any stranded in_progress tasks held by this run so unfinished claims never livelock.
-//   - Respects explicit closure (e.g. Lead ran `ensemble team close` mid-turn) or cancellation.
-//   - Solo runs and single-turn Lead fast paths settle immediately to RunDone.
-//   - Active team peers enter RunIdle so mailbox messages or newly unblocked tasks auto-wake them.
+// finishRunTurn transitions a run after a verified turn completes, releasing stranded tasks,
+// enforcing root delegation/gateway guards, and parking active peers in RunIdle.
 func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run store.Run, lease *sandbox.Lease, resp runner.Response) {
-	// Release any task still stuck in_progress under this run now that its turn ended.
 	_, _ = d.store.ReleaseOwnerTasks(ctx, run.ID)
 
 	latest, err := d.store.GetRun(ctx, run.ID)
@@ -267,20 +263,17 @@ func (d *Daemon) finishRunTurn(ctx context.Context, proj store.Project, run stor
 			return
 		}
 
-		// High-agency fast path: Lead decided no teammates/tasks were needed and solved directly.
+		// Team Lead delegation guard (allows 0-peer close only after approved host-exec or 1 guard turn).
 		if len(peers) <= 1 && openCnt == 0 && inProgCnt == 0 && doneCnt == 0 && failedCnt == 0 && !hasMail {
+			if d.enforceTeamLeadDelegation(ctx, proj.ID, run, latest, lease, resp) {
+				return
+			}
 			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, false, false)
 			return
 		}
-
-		// Post-close human follow-up on a team whose teammates are already terminal: close directly
-		// instead of waiting for another team-quiesced synthesis turn.
 		if d.finalizeTeamFollowupIfSettled(ctx, proj.ID, run, latest, lease, resp, peers, openCnt, inProgCnt, hasMail) {
 			return
 		}
-
-		// Turn cap safety ceiling (per autonomous wave since last human/schedule input);
-		// never drop an unread human/schedule follow-up that opens a fresh wave.
 		if turnsSinceLastHuman(latest) >= d.maxTeamTurns() && !hasWaveReset {
 			d.finalizeRootAtomic(ctx, proj.ID, run.ID, lease, resp, true, true)
 			return

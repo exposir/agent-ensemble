@@ -615,9 +615,9 @@ export function CenterWorkspace({ onRefresh }: { onRefresh: () => void }) {
                         </div>
                       )}
                       {isFirst && curRun.verify_cmd && (
-                        <div className="mt-2 inline-flex items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--subtle-foreground)]">
-                          <Terminal className="h-3 w-3" />
-                          verify: {curRun.verify_cmd}
+                        <div className="mt-2 flex max-w-full items-start gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--code-bg)] px-2 py-0.5 font-mono text-[11px] text-[var(--subtle-foreground)]">
+                          <Terminal className="mt-0.5 h-3 w-3 shrink-0" />
+                          <span className="min-w-0 break-all">verify: {curRun.verify_cmd}</span>
                         </div>
                       )}
                     </div>

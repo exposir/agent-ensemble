@@ -189,38 +189,63 @@ export function TeamTaskBoardCard({
               </form>
             )}
 
-            {visibleTasks.map((t) => (
-              <div key={t.id} className="px-3.5 py-2.5">
-                <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                  {renderStatus(t)}
-                  <span className="font-mono text-[10.5px] text-[var(--subtle-foreground)]">
-                    {t.id}
-                  </span>
-                  <span className="min-w-0 flex-1 font-medium text-[var(--foreground)]">
-                    {t.title}
-                  </span>
-                  {t.owner_run_id ? (
-                    <Badge tone="purple" mono>
-                      @{resolveActor(t.owner_run_id)}
-                    </Badge>
-                  ) : t.assignee ? (
-                    <Badge tone="blue" mono>
-                      指派:{t.assignee}
-                    </Badge>
-                  ) : null}
-                  {Array.isArray(t.blocked_by) && t.blocked_by.length > 0 && (
-                    <Badge tone="amber" mono>
-                      依赖 {t.blocked_by.join(", ")}
-                    </Badge>
+            {visibleTasks.map((t) => {
+              const ownerLabel = t.owner_run_id
+                ? `@${resolveActor(t.owner_run_id)}`
+                : t.assignee
+                  ? `指派:${t.assignee}`
+                  : "";
+              return (
+                <div key={t.id} data-testid={`task-board-item-${t.id}`} className="px-3.5 py-2.5">
+                  <div
+                    data-testid="task-board-main-row"
+                    className="flex items-start gap-2 text-[11.5px]"
+                  >
+                    {renderStatus(t)}
+                    <span className="min-w-0 flex-1 break-words font-medium leading-snug text-[var(--foreground)]">
+                      {t.title}
+                    </span>
+                    {ownerLabel && (
+                      <Badge
+                        tone={t.owner_run_id ? "purple" : "blue"}
+                        mono
+                        title={ownerLabel}
+                        className="max-w-[160px]"
+                      >
+                        <span className="truncate">{ownerLabel}</span>
+                      </Badge>
+                    )}
+                  </div>
+                  <div
+                    data-testid="task-board-meta-row"
+                    className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-[var(--subtle-foreground)]"
+                  >
+                    <span>{t.id}</span>
+                    {Array.isArray(t.blocked_by) && t.blocked_by.length > 0 && (
+                      <>
+                        <span className="text-[var(--amber)]">依赖</span>
+                        {t.blocked_by.map((dep) => (
+                          <Badge
+                            key={dep}
+                            tone="amber"
+                            mono
+                            title={`依赖 ${dep}`}
+                            className="h-[18px] max-w-full px-1.5 text-[10px]"
+                          >
+                            <span className="truncate">{dep}</span>
+                          </Badge>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                  {t.result && (
+                    <div className="mt-1.5 whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-[var(--code-bg)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted-foreground)]">
+                      {t.result}
+                    </div>
                   )}
                 </div>
-                {t.result && (
-                  <div className="mt-1.5 whitespace-pre-wrap break-words rounded-[var(--radius-sm)] bg-[var(--code-bg)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted-foreground)]">
-                    {t.result}
-                  </div>
-                )}
-              </div>
-            ))}
+              );
+            })}
             {hiddenDoneCount > 0 && (
               <div className="px-3.5 py-2">
                 <button
