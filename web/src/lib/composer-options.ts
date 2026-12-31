@@ -1,16 +1,93 @@
 // [INPUT]: 依赖 ./api 的 SteerDeliver 类型
-// [OUTPUT]: 导出 SWARM_DELIVER_MODES、getSwarmDeliverCopy 与协作模式、工蜂数量、Agent 引擎、推理模型、沙盒隔离静态选项常量
-// [POS]: web/src/lib 的 ComposerBar 静态选型与蜂群投递文案真源，隔离固定选项数据以控制组件文件行数
+// [OUTPUT]: 导出 SWARM_DELIVER_MODES、buildSwarmWakeOptions、getSwarmDeliverCopy 与协作模式、工蜂数量、Agent 引擎、推理模型、沙盒隔离静态选项常量
+// [POS]: web/src/lib 的 ComposerBar 选型与蜂群弹性唤醒/扩容文案真源，隔离固定与动态选项逻辑以控制组件文件行数
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type { SteerDeliver } from "./api";
 
 export const SWARM_DELIVER_MODES = ["gateway", "blackboard"] as const;
 
-export const SWARM_WAKE_OPTIONS = [
-  { value: 1, label: "唤醒 1人" },
-  { value: 2, label: "2人" },
-  { value: -1, label: "全队" },
-] as const;
+export const MAX_SWARM_WORKERS = 16;
+
+export interface SwarmWakeOption {
+  value: string;
+  label: string;
+  sub: string;
+}
+
+/**
+ * Builds dynamic blackboard wake/scale options from the current depth-1 worker pool size:
+ * auto (scale by tasks), shrink-wake (1/2), full pool (-1), and scale-up tiers up to 16.
+ */
+export function buildSwarmWakeOptions(
+  poolSize: number,
+  selectedValue?: number,
+): SwarmWakeOption[] {
+  const pool = Math.max(0, Math.min(MAX_SWARM_WORKERS, Math.floor(poolSize)));
+  const opts: SwarmWakeOption[] = [
+    {
+      value: "0",
+      label: "自动并发",
+      sub: "按任务数自动少唤醒或扩容（上限 16）",
+    },
+  ];
+  const seen = new Set<number>([0]);
+  const pushOpt = (val: number, label: string, sub: string) => {
+    if (seen.has(val)) return;
+    seen.add(val);
+    opts.push({ value: String(val), label, sub });
+  };
+
+  if (pool >= 1) {
+    pushOpt(1, "唤醒 1人", "仅唤醒 1 名温热工蜂，其余保持休眠");
+  }
+  if (pool >= 2) {
+    pushOpt(2, "唤醒 2人", "仅唤醒 2 名温热工蜂，其余保持休眠");
+  }
+  if (pool > 0) {
+    pushOpt(-1, `全队 (${pool}人)`, `唤醒当前池内全部 ${pool} 名温热工蜂`);
+  }
+
+  const expandCandidates: number[] = [];
+  if (pool > 0 && pool + 2 <= MAX_SWARM_WORKERS) {
+    expandCandidates.push(pool + 2);
+  }
+  for (const tier of [4, 6, 8, 12, 16]) {
+    if (tier > pool && tier <= MAX_SWARM_WORKERS) {
+      expandCandidates.push(tier);
+    }
+  }
+  const uniqueExpand = Array.from(new Set(expandCandidates))
+    .sort((a, b) => a - b)
+    .slice(0, 4);
+  for (const target of uniqueExpand) {
+    const added = target - pool;
+    pushOpt(
+      target,
+      `扩至 ${target}人`,
+      pool > 0
+        ? `唤醒全部 ${pool} 人并扩编 ${added} 名新工蜂`
+        : `直接扩编 ${target} 名平级工蜂`,
+    );
+  }
+
+  // Ensure any valid persisted custom target (1..16) stays selectable cleanly.
+  if (
+    typeof selectedValue === "number" &&
+    selectedValue >= 1 &&
+    selectedValue <= MAX_SWARM_WORKERS &&
+    !seen.has(selectedValue)
+  ) {
+    const isExpand = selectedValue > pool;
+    pushOpt(
+      selectedValue,
+      isExpand ? `扩至 ${selectedValue}人` : `唤醒 ${selectedValue}人`,
+      isExpand
+        ? `唤醒全部 ${pool} 人并扩编 ${selectedValue - pool} 名新工蜂`
+        : `仅唤醒 ${selectedValue} 名温热工蜂`,
+    );
+  }
+  return opts;
+}
 
 const SWARM_DELIVER_COPY = {
   gateway: {
@@ -40,9 +117,9 @@ const SWARM_SETTLED_GATEWAY_COPY = {
 const SWARM_SETTLED_BLACKBOARD_COPY = {
   label: "投递黑板",
   activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-  hint: "按选定名额唤醒工蜂 · Enter 发送",
+  hint: "按选定并发弹性唤醒或扩容 · Enter 发送",
   placeholder: "投递新任务到共享黑板…",
-  toast: "已投递到蜂群共享黑板并按需唤醒热工蜂",
+  toast: "已投递到蜂群共享黑板并按需弹性唤醒工蜂",
 };
 
 export function getSwarmDeliverCopy(mode: SteerDeliver, isSettled: boolean) {

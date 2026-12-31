@@ -1,6 +1,8 @@
 package web_test
 
 import (
+	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -129,5 +131,117 @@ func TestResolveUIDirPriority(t *testing.T) {
 	}
 	if got := web.ResolveUIDir(home, ""); got != homeUI {
 		t.Fatalf("expected <home>/ui/dist when present, got %q", got)
+	}
+}
+
+func TestHealthEndpointAndSlimApprovalTrimming(t *testing.T) {
+	home := t.TempDir()
+	st, err := store.Open(home)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ctx := context.Background()
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "p1", Path: t.TempDir()})
+	if err != nil {
+		t.Fatalf("upsert project: %v", err)
+	}
+	bigOut := strings.Repeat("O", 5000)
+	bigCmd := strings.Repeat("C", 1500)
+	bigCtx := strings.Repeat("X", 1500)
+
+	decided, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		Category:  "external_write",
+		Title:     "decided approval",
+		Context:   bigCtx,
+		ExecCmd:   bigCmd,
+		Status:    store.ApprovalPending,
+	})
+	if err != nil {
+		t.Fatalf("create decided approval: %v", err)
+	}
+	if _, err := st.DecideApproval(ctx, decided.ID, store.ApprovalApproved, "ok", strings.Repeat("N", 1200), bigOut); err != nil {
+		t.Fatalf("decide approval: %v", err)
+	}
+	pending, err := st.CreateApproval(ctx, store.Approval{
+		ProjectID: proj.ID,
+		Category:  "external_write",
+		Title:     "pending approval",
+		Context:   bigCtx,
+		ExecCmd:   bigCmd,
+		Status:    store.ApprovalPending,
+	})
+	if err != nil {
+		t.Fatalf("create pending approval: %v", err)
+	}
+
+	uiDir := filepath.Join(home, "ui", "dist")
+	if err := os.MkdirAll(uiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(uiDir, "index.html"), []byte("<html>v1</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := web.NewServerWithUIDir(st, nil, uiDir)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. /api/health returns stats + Boot-ID + UI-Version without heavy payload.
+	hResp, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET /api/health: %v", err)
+	}
+	hBody, _ := io.ReadAll(hResp.Body)
+	hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for /api/health, got %d: %s", hResp.StatusCode, string(hBody))
+	}
+	if hResp.Header.Get("X-Ensemble-Boot-ID") == "" || !strings.HasPrefix(hResp.Header.Get("X-Ensemble-UI-Version"), "disk-") {
+		t.Fatalf("missing health headers: boot=%q ui=%q", hResp.Header.Get("X-Ensemble-Boot-ID"), hResp.Header.Get("X-Ensemble-UI-Version"))
+	}
+	var hPayload struct {
+		OK    bool                `json:"ok"`
+		Stats store.OverviewStats `json:"stats"`
+	}
+	if err := json.Unmarshal(hBody, &hPayload); err != nil {
+		t.Fatalf("decode /api/health: %v", err)
+	}
+	if !hPayload.OK || hPayload.Stats.PendingApprovals != 1 {
+		t.Fatalf("unexpected health payload: %+v", hPayload)
+	}
+
+	// 2. /api/overview?slim=1 trims decided approval bloat while keeping pending exec_cmd intact.
+	oResp, err := http.Get(ts.URL + "/api/overview?slim=1")
+	if err != nil {
+		t.Fatalf("GET /api/overview?slim=1: %v", err)
+	}
+	oBody, _ := io.ReadAll(oResp.Body)
+	oResp.Body.Close()
+	var oPayload struct {
+		Approvals []store.Approval `json:"approvals"`
+	}
+	if err := json.Unmarshal(oBody, &oPayload); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	var gotDecided, gotPending *store.Approval
+	for i := range oPayload.Approvals {
+		a := &oPayload.Approvals[i]
+		if a.ID == decided.ID {
+			gotDecided = a
+		} else if a.ID == pending.ID {
+			gotPending = a
+		}
+	}
+	if gotDecided == nil || gotPending == nil {
+		t.Fatalf("expected both approvals in slim overview, got %d", len(oPayload.Approvals))
+	}
+	if len(gotDecided.ExecOutput) > 500 || len(gotDecided.ExecCmd) > 400 || len(gotDecided.Context) > 500 || len(gotDecided.DecisionNote) > 400 {
+		t.Fatalf("expected decided approval fields trimmed in slim overview: out=%d cmd=%d ctx=%d note=%d",
+			len(gotDecided.ExecOutput), len(gotDecided.ExecCmd), len(gotDecided.Context), len(gotDecided.DecisionNote))
+	}
+	if len(gotPending.ExecCmd) != len(bigCmd) {
+		t.Fatalf("expected pending approval exec_cmd preserved, got %d want %d", len(gotPending.ExecCmd), len(bigCmd))
 	}
 }

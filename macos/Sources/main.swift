@@ -8,12 +8,14 @@ import WebKit
 
 private let daemonAddr = "127.0.0.1:7337"
 private let daemonOrigin = "http://\(daemonAddr)"
-private let daemonProbeURL = "\(daemonOrigin)/api/overview?slim=1"
+private let daemonHealthURL = "\(daemonOrigin)/api/health"
+private let daemonFallbackProbeURL = "\(daemonOrigin)/api/overview?slim=1"
 private let bootIDHeader = "X-Ensemble-Boot-ID"
 private let uiVersionHeader = "X-Ensemble-UI-Version"
 private let resetRunQuery = "ae_reset_run=1"
 private let crashWindowSec: TimeInterval = 30.0
 private let crashCircuitThreshold = 2
+private let offlineFailureThreshold = 3
 private let zoomDefaultsKey = "ensemble.pageZoom"
 
 struct OverviewProbe: Decodable {
@@ -37,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var statusLabelItem: NSMenuItem!
     private var pollTimer: Timer?
     private var loadedDashboard = false
-    private var daemonWasOffline = false
+    private var consecutiveProbeFailures = 0
     private var lastBootID: String?
     private var lastUIVersion: String?
     private var webContentTerminated = false
@@ -408,13 +410,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 
     private func probeOverview(completion: @escaping (OverviewProbeResult?) -> Void) {
-        guard let url = URL(string: daemonProbeURL) else {
+        probeURL(daemonHealthURL, fallbackURL: daemonFallbackProbeURL, completion: completion)
+    }
+
+    private func probeURL(_ urlString: String, fallbackURL: String?, completion: @escaping (OverviewProbeResult?) -> Void) {
+        guard let url = URL(string: urlString) else {
             completion(nil)
             return
         }
-        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.5)
-        URLSession.shared.dataTask(with: req) { data, resp, _ in
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let data = data else {
+        let req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let http = resp as? HTTPURLResponse else {
+                completion(nil)
+                return
+            }
+            if http.statusCode == 404, let fb = fallbackURL {
+                self?.probeURL(fb, fallbackURL: nil, completion: completion)
+                return
+            }
+            guard http.statusCode == 200, let data = data else {
                 completion(nil)
                 return
             }
@@ -513,11 +527,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 guard let result = result else {
-                    self.daemonWasOffline = true
-                    self.updateStatusBadge(nil)
+                    self.consecutiveProbeFailures += 1
+                    if self.consecutiveProbeFailures >= offlineFailureThreshold {
+                        self.updateStatusBadge(nil)
+                    }
                     return
                 }
-                let recovered = self.daemonWasOffline
+                self.consecutiveProbeFailures = 0
                 let bootChanged = self.lastBootID != nil && result.bootID != nil && result.bootID != self.lastBootID
                 let uiChanged = self.lastUIVersion != nil && result.uiVersion != nil && result.uiVersion != self.lastUIVersion
                 if let bid = result.bootID {
@@ -526,7 +542,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 if let uv = result.uiVersion {
                     self.lastUIVersion = uv
                 }
-                self.daemonWasOffline = false
                 self.updateStatusBadge(result.overview)
                 if self.crashCircuitTripped {
                     return
@@ -536,7 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                     if !loadingDaemon {
                         self.openDashboardURL()
                     }
-                } else if recovered || bootChanged || uiChanged {
+                } else if bootChanged || uiChanged {
                     self.webView.reloadFromOrigin()
                 }
             }

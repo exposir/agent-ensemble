@@ -14,6 +14,7 @@ const contractsUrl = new URL("../shared/contracts.ts", import.meta.url).href;
 const contracts = (await import(contractsUrl)) as typeof import("../shared/contracts");
 
 const {
+  buildSwarmWakeOptions,
   clearRememberedNewRunGoalDraft,
   clearRememberedSteerDraft,
   extractCleanTurnPrompt,
@@ -70,6 +71,7 @@ const {
   resolveComposerPillDisplay,
   resolveEffectiveSwarmDeliver,
   resolveFamilyStatus,
+  resolveSidebarTrailingBadge,
   runDisplayAgent,
   runDisplayModel,
   sortProjectsByActivity,
@@ -314,22 +316,33 @@ test("getSwarmDeliverLabel reflects deliver mode and settled state", () => {
   assert.equal(getSwarmDeliverLabel("blackboard", true), "投递黑板");
 });
 
-test("swarm deliver memory normalizes values, persists across sessions, and falls back to gateway when 0 workers", () => {
+test("swarm deliver memory normalizes values (0..16 and -1), builds dynamic scale tiers, persists across sessions, and falls back to gateway when 0 workers", () => {
   resetRememberedSwarmDeliverPrefs();
-  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "gateway", wakeWorkers: 1 });
+  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "gateway", wakeWorkers: 0 });
 
   assert.equal(normalizeSwarmDeliver("blackboard"), "blackboard");
   assert.equal(normalizeSwarmDeliver("unknown"), "gateway");
+  assert.equal(normalizeSwarmWakeWorkers(0), 0);
   assert.equal(normalizeSwarmWakeWorkers(1), 1);
   assert.equal(normalizeSwarmWakeWorkers(2), 2);
+  assert.equal(normalizeSwarmWakeWorkers(8), 8);
+  assert.equal(normalizeSwarmWakeWorkers(16), 16);
   assert.equal(normalizeSwarmWakeWorkers(-1), -1);
-  assert.equal(normalizeSwarmWakeWorkers(0), 1);
-  assert.equal(normalizeSwarmWakeWorkers(99), 1);
-  assert.equal(normalizeSwarmWakeWorkers(Number.NaN), 1);
+  assert.equal(normalizeSwarmWakeWorkers(17), 0);
+  assert.equal(normalizeSwarmWakeWorkers(99), 0);
+  assert.equal(normalizeSwarmWakeWorkers(Number.NaN), 0);
+
+  const opts3 = buildSwarmWakeOptions(3);
+  assert.deepEqual(
+    opts3.map((o) => o.value),
+    [0, 1, 2, -1, 4, 5, 6],
+  );
+  assert.equal(opts3.find((o) => o.value === -1)?.label, "全队 (3人)");
+  assert.equal(opts3.find((o) => o.value === 5)?.label, "扩至 5人");
 
   assert.equal(rememberSwarmDeliver("blackboard"), "blackboard");
-  assert.equal(rememberSwarmWakeWorkers(-1), -1);
-  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "blackboard", wakeWorkers: -1 });
+  assert.equal(rememberSwarmWakeWorkers(6), 6);
+  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "blackboard", wakeWorkers: 6 });
 
   // When a swarm session has >= 1 workers, remembered blackboard applies; with 0 workers it safely falls back to gateway.
   assert.equal(resolveEffectiveSwarmDeliver("blackboard", true), "blackboard");
@@ -338,8 +351,8 @@ test("swarm deliver memory normalizes values, persists across sessions, and fall
 
   // Invalid inputs are normalized before storing.
   assert.equal(rememberSwarmDeliver("bad" as unknown as "gateway"), "gateway");
-  assert.equal(rememberSwarmWakeWorkers(42), 1);
-  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "gateway", wakeWorkers: 1 });
+  assert.equal(rememberSwarmWakeWorkers(42), 0);
+  assert.deepEqual(getRememberedSwarmDeliverPrefs(), { deliver: "gateway", wakeWorkers: 0 });
   resetRememberedSwarmDeliverPrefs();
 });
 
@@ -545,6 +558,7 @@ const STANDARD_LUCIDE_ICONS = new Set([
   "ChevronRight",
   "ChevronDown",
   "Archive",
+  "Pencil",
 ]);
 
 test("all Lucide icon names are standard icons", () => {
@@ -1540,4 +1554,51 @@ test("cross-repo child runs stay attributed to root project across groupRunFamil
     icon: "Hexagon",
     projectId: cfPage.id,
   });
+});
+
+test("resolveSidebarTrailingBadge keeps narrow sidebar pill ultra-compact and hides idle spend clutter", () => {
+  assert.deepEqual(resolveSidebarTrailingBadge(null, false, true), { label: "…", tone: "muted" });
+  assert.deepEqual(resolveSidebarTrailingBadge(null, false, false), { label: "离线", tone: "danger" });
+
+  // Idle with many projects & large spend must return null so Agent Ensemble stays single-line
+  const idleOv = makeOverview({
+    stats: { ...makeOverview().stats, projects: 39, total_spend_usd: 1993.02 },
+    projects: [makeProject({ id: "p1", name: "ai-home", path: "/dev/ai-home" })],
+    runs: [makeRun({ id: "r-done", project_id: "p1", status: "done" })],
+  });
+  assert.equal(resolveSidebarTrailingBadge(idleOv, true, false), null);
+
+  // Active multi-session + running + queued must stay <= 5 chars ("6 运行"), never "4 会话 · 6 运行 / 1 排队"
+  const busyOv = makeOverview({
+    runs: [
+      makeRun({ id: "s1", status: "idle" }),
+      ...[1, 2, 3, 4, 5, 6].map((i) =>
+        makeRun({ id: `w${i}`, parent_run_id: "s1", depth: 1, status: "running" }),
+      ),
+      makeRun({ id: "q1", parent_run_id: "s1", depth: 1, status: "pending" }),
+    ],
+  });
+  assert.deepEqual(resolveSidebarTrailingBadge(busyOv, true, false), { label: "6 运行", tone: "accent" });
+
+  // Queued-only shows compact "2 排队"
+  const queuedOv = makeOverview({
+    runs: [
+      makeRun({ id: "q1", status: "pending" }),
+      makeRun({ id: "q2", status: "pending" }),
+    ],
+  });
+  assert.deepEqual(resolveSidebarTrailingBadge(queuedOv, true, false), { label: "2 排队", tone: "accent" });
+
+  // Pending approvals take precedence over running count
+  const approvalOv = makeOverview({
+    runs: busyOv.runs,
+    approvals: [makeApproval({ id: "a1", title: "deploy", status: "pending" })],
+  });
+  assert.deepEqual(resolveSidebarTrailingBadge(approvalOv, true, false), { label: "1 待审", tone: "warning" });
+
+  // Static check: narrow sidebar.tsx never pulls long multi-segment console header or spend text
+  const sidebarSrc = readFileSync(join(CLIENT_DIR, "sidebar.tsx"), "utf8");
+  assert.equal(sidebarSrc.includes("formatConsoleActivitySummary"), false);
+  assert.equal(sidebarSrc.includes("formatUsd"), false);
+  assert.equal(sidebarSrc.includes("flexShrink: 0"), true);
 });

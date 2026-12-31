@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 EnsembleClient、EnsembleClientError、normalizeEnsembleBaseUrl 及读写超时常量
 // [POS]: Paseo 插件 Server 运行时访问本机 Agent Ensemble daemon HTTP API 的唯一代理客户端
 import { z } from "zod";
-import { DEFAULT_ENSEMBLE_URL, DiffReportSchema, LiveLogResponseSchema, OverviewDataSchema, PostSchema, RunSchema, TeamTaskSchema, validateLoopbackBaseUrl, type DiffReport, type LiveLogResponse, type OverviewData, type Post, type Run, type TeamTask } from "../shared/contracts.ts";
+import { DEFAULT_ENSEMBLE_URL, DiffReportSchema, LiveLogResponseSchema, OverviewDataSchema, PostSchema, RunSchema, SwarmScaleResultSchema, TeamTaskSchema, validateLoopbackBaseUrl, type DiffReport, type LiveLogResponse, type OverviewData, type Post, type Run, type SwarmScaleResult, type TeamTask } from "../shared/contracts.ts";
 
 export const DEFAULT_READ_TIMEOUT_MS = 8_000;
 export const DEFAULT_WRITE_TIMEOUT_MS = 15_000;
@@ -225,6 +225,29 @@ export class EnsembleClient {
     });
     const run = parseWithSchema(RunSchema, data, `POST /api/runs/${id}/steer`);
     return { ok: true, queued: headers.get("x-ensemble-queued") === "1", run };
+  }
+
+  async renameRun(id: string, label: string): Promise<{ run: Run }> {
+    const encoded = encodeURIComponent(id);
+    const { data } = await this.request("POST", `/api/runs/${encoded}/rename`, {
+      body: { label },
+    });
+    const run = parseWithSchema(RunSchema, data, `POST /api/runs/${id}/rename`);
+    return { run };
+  }
+
+  async scaleSwarm(
+    id: string,
+    input: { add?: number; target?: number },
+  ): Promise<SwarmScaleResult> {
+    const encoded = encodeURIComponent(id);
+    const body: Record<string, number> = {};
+    if (typeof input.add === "number" && input.add > 0) body.add = input.add;
+    if (typeof input.target === "number" && input.target > 0) body.target = input.target;
+    const { data } = await this.request("POST", `/api/runs/${encoded}/scale`, {
+      body,
+    });
+    return parseWithSchema(SwarmScaleResultSchema, data, `POST /api/runs/${id}/scale`);
   }
 
   async runAction(

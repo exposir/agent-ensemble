@@ -30,12 +30,13 @@ import {
   COMPOSER_MODEL_OPTIONS,
   COMPOSER_SANDBOX_OPTIONS,
   COMPOSER_WORKER_OPTIONS,
+  MAX_SWARM_WORKERS,
   SWARM_DELIVER_MODES,
-  SWARM_WAKE_OPTIONS,
+  buildSwarmWakeOptions,
   getSwarmDeliverCopy,
 } from "../lib/composer-options";
 import { runDisplayTitle } from "../lib/run-display";
-import { cn, resolveRootRun } from "../lib/utils";
+import { cn, isTerminalStatus, resolveRootRun } from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type {
@@ -101,6 +102,7 @@ export function ComposerBar({
   const pushToast = useToastStore((s) => s.pushToast);
 
   const [submitting, setSubmitting] = useState(false);
+  const [scaling, setScaling] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -133,12 +135,23 @@ export function ComposerBar({
   const swarmSessionRunId =
     isSessionLead && targetLeadRun?.mode === "swarm" ? targetLeadRun.id : null;
   const isSwarmSession = Boolean(swarmSessionRunId);
+  const { swarmPoolSize, swarmActiveWorkers } = useMemo(() => {
+    if (!swarmSessionRunId) return { swarmPoolSize: 0, swarmActiveWorkers: 0 };
+    let pool = 0;
+    let active = 0;
+    for (const r of overviewRuns) {
+      if (r.depth <= 0 || resolveRootRun(overviewRuns, r)?.id !== swarmSessionRunId) continue;
+      pool++;
+      if (!isTerminalStatus(r.status)) active++;
+    }
+    return { swarmPoolSize: pool, swarmActiveWorkers: active };
+  }, [overviewRuns, swarmSessionRunId]);
   const isSwarmSettled = Boolean(
-    isSwarmSession &&
-      targetLeadRun &&
-      (targetLeadRun.status === "done" ||
-        targetLeadRun.status === "failed" ||
-        targetLeadRun.status === "cancelled"),
+    isSwarmSession && targetLeadRun && isTerminalStatus(targetLeadRun.status) && swarmActiveWorkers === 0,
+  );
+  const swarmWakeOptions = useMemo(
+    () => buildSwarmWakeOptions(swarmPoolSize, swarmWakeWorkers),
+    [swarmPoolSize, swarmWakeWorkers],
   );
   const swarmCopy = getSwarmDeliverCopy(swarmDeliver, isSwarmSettled);
   const isSwarmBlackboard = isSwarmSession && swarmDeliver === "blackboard";
@@ -175,11 +188,22 @@ export function ComposerBar({
     el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
   }, [promptText]);
 
-  const modeOptions = COMPOSER_MODE_OPTIONS;
-  const workerOptions = COMPOSER_WORKER_OPTIONS;
-  const agentOptions = COMPOSER_AGENT_OPTIONS;
-  const modelOptions = COMPOSER_MODEL_OPTIONS;
-  const sandboxOptions = COMPOSER_SANDBOX_OPTIONS;
+  const handleScaleSwarm = async (payload: { add?: number; target?: number }) => {
+    if (!targetLeadRun || scaling) return;
+    setScaling(true);
+    try {
+      const res = await api.scaleSwarm(targetLeadRun.id, payload);
+      const msg = res.cancelled.length > 0
+        ? `已缩减 ${res.cancelled.length} 名工蜂（当前活跃 ${res.active_size} 人）`
+        : `已扩容 ${res.spawned.length} 名新工蜂（池内共 ${res.pool_size} 人）`;
+      pushToast(msg, "green");
+      onRefresh();
+    } catch (err) {
+      pushToast(`扩缩容失败: ${(err as Error).message}`, "red");
+    } finally {
+      setScaling(false);
+    }
+  };
 
   const uploadFiles = async (files: File[]) => {
     const incoming = files.filter(Boolean);
@@ -439,24 +463,25 @@ export function ComposerBar({
                 </div>
               )}
               {isSwarmBlackboard && isSwarmSettled && (
-                <div role="group" aria-label="黑板唤醒名额" className="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[10.5px]">
-                  {SWARM_WAKE_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      data-testid={`composer-swarm-wake-${opt.value === -1 ? "all" : opt.value}`}
-                      aria-pressed={swarmWakeWorkers === opt.value}
-                      onClick={() => setSwarmWakeWorkers(opt.value)}
-                      className={cn(
-                        "cursor-pointer whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
-                        swarmWakeWorkers === opt.value
-                          ? "bg-[var(--amber-bg)] text-[var(--amber)]"
-                          : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
-                      )}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
+                <NovaSelect
+                  testId="composer-swarm-wake-select"
+                  value={String(swarmWakeWorkers)}
+                  placement="top"
+                  align="right"
+                  title="蜂群黑板唤醒与弹性扩容并发"
+                  className="text-[10.5px]"
+                  options={swarmWakeOptions}
+                  onChange={(v) => setSwarmWakeWorkers(Number(v))}
+                />
+              )}
+              {isSwarmSession && !isSwarmSettled && swarmPoolSize > 0 && (
+                <div role="group" aria-label="运行中弹性扩缩容" className="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[10.5px]">
+                  {swarmActiveWorkers >= 2 && (
+                    <button type="button" data-testid="composer-swarm-scale-down" disabled={scaling} title="缩减 1 名运行中工蜂（释放其任务回黑板）" onClick={() => void handleScaleSwarm({ target: swarmActiveWorkers - 1 })} className="cursor-pointer whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium text-[var(--subtle-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)] disabled:opacity-40">-1</button>
+                  )}
+                  {swarmPoolSize < MAX_SWARM_WORKERS && (
+                    <button type="button" data-testid="composer-swarm-scale-up" disabled={scaling} title="立即增援 1 名平级工蜂加入当前蜂群" onClick={() => void handleScaleSwarm({ add: 1 })} className="cursor-pointer whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium text-[var(--blue)] transition-colors hover:bg-[var(--blue-bg)] disabled:opacity-40">+1 工蜂</button>
+                  )}
                 </div>
               )}
               {isChildView && !isIntervenePeer && (
@@ -649,7 +674,7 @@ export function ComposerBar({
                   variant="ghost"
                   className="min-w-0 shrink"
                   value={normalizedRunMode}
-                  options={modeOptions}
+                  options={COMPOSER_MODE_OPTIONS}
                   onChange={(v) => {
                     setRunMode(v as RunMode);
                     setComposerMode("goal");
@@ -669,7 +694,7 @@ export function ComposerBar({
                     variant="ghost"
                     className="min-w-0 shrink"
                     value={String(swarmWorkers)}
-                    options={workerOptions}
+                    options={COMPOSER_WORKER_OPTIONS}
                     onChange={(v) => {
                       const n = Number(v);
                       setSwarmWorkers(Number.isFinite(n) ? n : 0);
@@ -684,7 +709,7 @@ export function ComposerBar({
                   variant="ghost"
                   className="min-w-0 shrink"
                   value={agentCli}
-                  options={agentOptions}
+                  options={COMPOSER_AGENT_OPTIONS}
                   onChange={(v) => {
                     setAgentCli(v);
                     const lm = model.toLowerCase();
@@ -702,7 +727,7 @@ export function ComposerBar({
                   variant="ghost"
                   className="min-w-0 shrink"
                   value={model}
-                  options={modelOptions}
+                  options={COMPOSER_MODEL_OPTIONS}
                   onChange={(v) => setModel(v)}
                   icon={<Cpu className="h-3.5 w-3.5" />}
                   title="推理模型"
@@ -714,7 +739,7 @@ export function ComposerBar({
                   variant="ghost"
                   className="min-w-0 shrink"
                   value={sandboxMode}
-                  options={sandboxOptions}
+                  options={COMPOSER_SANDBOX_OPTIONS}
                   onChange={(v) => setSandboxMode(v as SandboxMode)}
                   icon={<GitBranch className="h-3.5 w-3.5" />}
                   title="沙盒隔离级别"

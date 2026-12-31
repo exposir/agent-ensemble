@@ -138,6 +138,7 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 
 func (s *Server) routes() {
 	s.mux.HandleFunc("/", s.handleIndex)
+	s.mux.HandleFunc("/api/health", s.handleHealth)
 	s.mux.HandleFunc("/api/overview", s.handleOverview)
 	s.mux.HandleFunc("/api/projects", s.handleProjects)
 	s.mux.HandleFunc("/api/projects/", s.handleProjectAction)
@@ -218,6 +219,25 @@ func writeJSONCompressed(w http.ResponseWriter, r *http.Request, code int, v any
 	_, _ = w.Write(append(raw, '\n'))
 }
 
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("X-Ensemble-Boot-ID", s.bootID)
+	w.Header().Set("X-Ensemble-UI-Version", s.uiVersion())
+	w.Header().Set("Cache-Control", "no-store")
+	stats, err := s.store.Stats(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"stats": stats,
+	})
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Ensemble-Boot-ID", s.bootID)
 	w.Header().Set("X-Ensemble-UI-Version", s.uiVersion())
@@ -262,6 +282,27 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	approvals, _ := s.store.ListApprovals(ctx, "", 50)
 	if approvals == nil {
 		approvals = []store.Approval{}
+	} else if slimMode {
+		for i := range approvals {
+			if approvals[i].Status == store.ApprovalPending {
+				if len(approvals[i].ExecOutput) > 1200 {
+					approvals[i].ExecOutput = truncateUTF8Bytes(approvals[i].ExecOutput, 1200) + "..."
+				}
+				continue
+			}
+			if len(approvals[i].ExecOutput) > 480 {
+				approvals[i].ExecOutput = truncateUTF8Bytes(approvals[i].ExecOutput, 480) + "..."
+			}
+			if len(approvals[i].ExecCmd) > 360 {
+				approvals[i].ExecCmd = truncateUTF8Bytes(approvals[i].ExecCmd, 360) + "..."
+			}
+			if len(approvals[i].Context) > 480 {
+				approvals[i].Context = truncateUTF8Bytes(approvals[i].Context, 480) + "..."
+			}
+			if len(approvals[i].DecisionNote) > 360 {
+				approvals[i].DecisionNote = truncateUTF8Bytes(approvals[i].DecisionNote, 360) + "..."
+			}
+		}
 	}
 	archivedRuns, _ := s.store.ListArchivedRuns(ctx, "", 60)
 	if archivedRuns == nil {

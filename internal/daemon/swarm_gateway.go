@@ -1,6 +1,6 @@
-// [INPUT]: 依赖同包 Daemon、internal/store 领域模型、internal/runner Response 与 internal/sandbox Lease，以及标准库 context、errors、fmt、strings
-// [OUTPUT]: 提供 Swarm Gateway 轮次收口、0 工蜂越权直答物理强启兜底、中段失败隔离、宿主汇总兜底与静默合成提示词构造器
-// [POS]: internal/daemon 的 Swarm Gateway 状态机扩展，保证纯入口代理物理强启、只读观察、单次结构化收口与失败兜底收敛
+// [INPUT]: 依赖同包 Daemon、internal/store 领域模型、internal/runner Response 与 internal/sandbox Lease，以及标准库 context、errors、fmt、sort、strings
+// [OUTPUT]: 提供 Swarm Gateway 轮次收口、0 工蜂越权直答物理强启兜底、中段失败隔离、宿主汇总兜底、ScaleSwarm 弹性扩缩容与静默合成提示词构造器
+// [POS]: internal/daemon 的 Swarm Gateway 状态机与弹性扩缩容扩展，保证纯入口代理物理强启、只读观察、弹性增减工蜂与单次结构化收口
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package daemon
 
@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/exposir/agent-ensemble/internal/runner"
@@ -204,7 +205,7 @@ func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText 
 	if workerCount > 0 && allTerminal {
 		b.WriteString("### Swarm Gateway — Post-Convergence Human Follow-up\n")
 		b.WriteString("All workers are settled. Inspect via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
-		b.WriteString("Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once.\n")
+		b.WriteString("Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <1..16|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once (wakes N warm peers when N<=pool, auto-scales new equal peers up to 16 when N>pool, or scales by task count when omitted).\n")
 	} else {
 		b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
 		b.WriteString("Observe live state read-only via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
@@ -361,4 +362,106 @@ func formatSwarmHostSummary(peers []store.Run, tasks []store.TeamTask) string {
 		fmt.Fprintf(&b, "- `%s` [%s, %d轮, $%.4f]: %s\n", peerDisplayName(p), p.Status, len(p.Turns), p.CostUSD, outHead)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func swarmScaleDownPriority(st store.RunStatus) int {
+	switch st {
+	case store.RunPending:
+		return 0
+	case store.RunIdle:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// ScaleSwarm dynamically scales a leaderless swarm up (reopening warm peers or spawning new
+// depth-1 peers up to 16) or down (cancelling the newest/least-progressed active workers and
+// releasing their in-progress tasks back to open for remaining peers to claim).
+func (d *Daemon) ScaleSwarm(ctx context.Context, rootID string, addCount, targetTotal int) (store.SwarmScaleResult, error) {
+	if addCount <= 0 && targetTotal <= 0 {
+		return store.SwarmScaleResult{}, errors.New("add or target must be positive")
+	}
+	resolvedRootID := d.store.ResolveRootRunID(ctx, rootID)
+	root, err := d.store.GetRun(ctx, resolvedRootID)
+	if err != nil {
+		return store.SwarmScaleResult{}, err
+	}
+	if root.Depth != 0 || root.Mode != store.RunModeSwarm {
+		return store.SwarmScaleResult{}, fmt.Errorf("run %s is not a swarm root", resolvedRootID)
+	}
+
+	peers, err := d.store.ListTeamPeers(ctx, resolvedRootID)
+	if err != nil {
+		return store.SwarmScaleResult{}, err
+	}
+	var allWorkers, activeWorkers []store.Run
+	for _, p := range peers {
+		if p.Depth == 0 {
+			continue
+		}
+		allWorkers = append(allWorkers, p)
+		if !p.Status.IsTerminal() {
+			activeWorkers = append(activeWorkers, p)
+		}
+	}
+
+	if addCount <= 0 && targetTotal > 0 && targetTotal < len(activeWorkers) {
+		sort.SliceStable(activeWorkers, func(i, j int) bool {
+			pi := swarmScaleDownPriority(activeWorkers[i].Status)
+			pj := swarmScaleDownPriority(activeWorkers[j].Status)
+			if pi != pj {
+				return pi < pj
+			}
+			if len(activeWorkers[i].Turns) != len(activeWorkers[j].Turns) {
+				return len(activeWorkers[i].Turns) < len(activeWorkers[j].Turns)
+			}
+			if !activeWorkers[i].CreatedAt.Equal(activeWorkers[j].CreatedAt) {
+				return activeWorkers[i].CreatedAt.After(activeWorkers[j].CreatedAt)
+			}
+			return activeWorkers[i].ID > activeWorkers[j].ID
+		})
+		dropCount := len(activeWorkers) - targetTotal
+		cancelled := make([]store.Run, 0, dropCount)
+		for _, victim := range activeWorkers[:dropCount] {
+			if cerr := d.CancelRun(ctx, victim.ID); cerr != nil {
+				return store.SwarmScaleResult{}, cerr
+			}
+			_, _ = d.store.ReleaseOwnerTasks(ctx, victim.ID)
+			if latest, gerr := d.store.GetRun(ctx, victim.ID); gerr == nil {
+				cancelled = append(cancelled, latest)
+			} else {
+				victim.Status = store.RunCancelled
+				cancelled = append(cancelled, victim)
+			}
+		}
+		updatedRoot, gerr := d.store.GetRun(ctx, resolvedRootID)
+		if gerr != nil {
+			updatedRoot = root
+		}
+		d.publishRunEvent(ctx, "run.updated", updatedRoot.ProjectID, updatedRoot.ID, fmt.Sprintf("Scaled down swarm %s by %d worker(s)", updatedRoot.ID, len(cancelled)))
+		d.Notify()
+		return store.SwarmScaleResult{
+			Root:       updatedRoot,
+			Woken:      []store.Run{},
+			Spawned:    []store.Run{},
+			Cancelled:  cancelled,
+			PoolSize:   len(allWorkers),
+			ActiveSize: max(0, len(activeWorkers)-len(cancelled)),
+		}, nil
+	}
+
+	res, err := d.store.ScaleSwarmWorkers(ctx, resolvedRootID, addCount, targetTotal)
+	if err != nil {
+		return store.SwarmScaleResult{}, err
+	}
+	for _, w := range res.Spawned {
+		d.publishRunEvent(ctx, "run.created", w.ProjectID, w.ID, "Scaled up swarm peer "+w.Label)
+	}
+	for _, w := range res.Woken {
+		d.publishRunEvent(ctx, "run.updated", w.ProjectID, w.ID, "Reopened warm swarm peer "+w.Label)
+	}
+	d.publishRunEvent(ctx, "run.updated", res.Root.ProjectID, res.Root.ID, fmt.Sprintf("Scaled swarm %s (pool=%d, active=%d)", res.Root.ID, res.PoolSize, res.ActiveSize))
+	d.Notify()
+	return res, nil
 }

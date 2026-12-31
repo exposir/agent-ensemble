@@ -160,7 +160,7 @@ export function EnsembleSettingsScreen({ theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSwitch
             label="任务完成时通知"
-            hint="根会话收口或失败时推送通知"
+            hint="根会话收口或失败时推送通知（默认关闭）"
             value={values.notifyOnDone}
             disabled={saving}
             error={saveError}
@@ -181,7 +181,7 @@ export function EnsembleSettingsScreen({ theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsAction
             label="恢复默认设置"
-            hint={`地址恢复为 ${DEFAULT_ENSEMBLE_URL}，通知偏好全部开启`}
+            hint={`地址恢复为 ${DEFAULT_ENSEMBLE_URL}，默认仅开启待审批通知`}
             actionLabel={saving ? "处理中…" : "重置"}
             disabled={saving}
             error={saveError}

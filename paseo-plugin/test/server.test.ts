@@ -313,12 +313,33 @@ class FakeEnsembleServer {
       return;
     }
 
-    const actionMatch = /^\/api\/runs\/([^/]+)\/(steer|cancel|close|retry-failed|archive)$/.exec(
+    const actionMatch = /^\/api\/runs\/([^/]+)\/(steer|cancel|close|retry-failed|archive|rename|scale)$/.exec(
       pathname,
     );
     if (method === "POST" && actionMatch) {
       const id = actionMatch[1];
       const action = actionMatch[2];
+      if (action === "scale") {
+        const add = typeof body.add === "number" ? body.add : 0;
+        const target = typeof body.target === "number" ? body.target : 0;
+        this.sendJson(res, 200, {
+          root: { ...SAMPLE_RUN, id },
+          woken: [],
+          spawned: add > 0 ? [{ ...SAMPLE_RUN, id: `${id}_new`, depth: 1, label: "peer-4" }] : [],
+          cancelled: target === 1 ? [{ ...SAMPLE_RUN, id: `${id}_drop`, depth: 1, status: "cancelled" }] : [],
+          pool_size: add > 0 ? 4 : 3,
+          active_size: add > 0 ? 4 : target || 3,
+        });
+        return;
+      }
+      if (action === "rename") {
+        this.sendJson(res, 200, {
+          ...SAMPLE_RUN,
+          id,
+          label: typeof body.label === "string" ? body.label : SAMPLE_RUN.label,
+        });
+        return;
+      }
       if (action === "steer") {
         this.sendJson(
           res,
@@ -442,7 +463,7 @@ function readySettings(baseUrl: string, overrides: Record<string, unknown> = {})
     revision: "1",
     values: {
       baseUrl,
-      notifyOnDone: true,
+      notifyOnDone: false,
       notifyOnApproval: true,
       ...overrides,
     },
@@ -680,6 +701,33 @@ test("write RPCs map payloads with CSRF headers and empty optional fields are om
   assert.match(unarchive.summary, /恢复/);
   const unarchiveReq = fake.requests.filter((r) => r.path === "/api/runs/run_1/archive")[1];
   assert.deepEqual(unarchiveReq.json, { archived: false });
+
+  const renamed = await harness.rpcs.get("ensemble.runs.rename")!({
+    id: "run_1",
+    label: "自定义会话名",
+  });
+  assert.equal(renamed.run.id, "run_1");
+  assert.equal(renamed.run.label, "自定义会话名");
+  const renameReq = fake.requests.find((r) => r.path === "/api/runs/run_1/rename");
+  assert.equal(renameReq!.method, "POST");
+  assert.deepEqual(renameReq!.json, { label: "自定义会话名" });
+
+  const scaledUp = await harness.rpcs.get("ensemble.runs.scale")!({
+    id: "run_1",
+    add: 1,
+  });
+  assert.equal(scaledUp.pool_size, 4);
+  assert.equal(scaledUp.spawned.length, 1);
+  const scaleReq = fake.requests.find((r) => r.path === "/api/runs/run_1/scale");
+  assert.equal(scaleReq!.method, "POST");
+  assert.deepEqual(scaleReq!.json, { add: 1 });
+
+  const scaledDown = await harness.rpcs.get("ensemble.runs.scale")!({
+    id: "run_1",
+    target: 1,
+  });
+  assert.equal(scaledDown.active_size, 1);
+  assert.equal(scaledDown.cancelled.length, 1);
 
   const decided = await harness.rpcs.get("ensemble.approval.decide")!({
     id: "apr_1",
@@ -1318,7 +1366,7 @@ test("index.server registers all RPCs, hot-reloads settings, streams events, and
     await fakeB.close();
   });
 
-  assert.equal(harness.rpcs.size, 10);
+  assert.equal(harness.rpcs.size, 12);
   for (const name of [
     "ensemble.overview.get",
     "ensemble.run.family",
@@ -1327,6 +1375,8 @@ test("index.server registers all RPCs, hot-reloads settings, streams events, and
     "ensemble.run.create",
     "ensemble.run.steer",
     "ensemble.run.action",
+    "ensemble.runs.rename",
+    "ensemble.runs.scale",
     "ensemble.approval.decide",
     "ensemble.settings.approval-mode",
     "ensemble.daemon.start",
@@ -1417,4 +1467,54 @@ test("index.server registers all RPCs, hot-reloads settings, streams events, and
   await cleanup();
   assert.equal(harness.unsubscribeSettingsCalls(), 1);
   await waitFor(() => fakeB.openSseCount() === 0, 2_000, "bridge stopped on cleanup");
+});
+
+test("default plugin settings suppress run.done/run.failed notifications while preserving pending approval alerts", async (t) => {
+  const { ensembleSettings } = await import(new URL("../shared/contracts.ts", import.meta.url).href);
+  const parsedDefaults = ensembleSettings.schema.parse({});
+  assert.equal(parsedDefaults.notifyOnDone, false);
+  assert.equal(parsedDefaults.notifyOnApproval, true);
+
+  const fake = new FakeEnsembleServer();
+  await fake.start();
+  const harness = createMockPluginServer({
+    status: "ready",
+    revision: "1",
+    values: { baseUrl: fake.url },
+  });
+  const cleanup = contribute(harness.context);
+  t.after(async () => {
+    await cleanup();
+    await fake.close();
+  });
+
+  await fake.waitForSseConnection(1);
+  fake.emitEvent({
+    type: "run.done",
+    ref_id: "run_silent_done",
+    message: "completed",
+    run: { id: "run_silent_done", depth: 0, label: "Swarm Done", status: "done" },
+  });
+  fake.emitEvent({
+    type: "run.failed",
+    ref_id: "run_silent_fail",
+    message: "failed",
+    run: { id: "run_silent_fail", depth: 0, label: "Swarm Fail", status: "failed" },
+  });
+  await sleep(60);
+  assert.equal(harness.notifications.length, 0, "run.done and run.failed must stay silent under default settings");
+
+  fake.emitEvent({
+    type: "approval.created",
+    ref_id: "apr_default_on",
+    project_id: "proj_1",
+    approval: {
+      id: "apr_default_on",
+      status: "pending",
+      title: "Push to prod",
+      run_id: "run_silent_done",
+    },
+  });
+  await waitFor(() => harness.notifications.length === 1, 2_000, "approval notification still fires by default");
+  assert.equal(harness.notifications[0].key, "ensemble:approval:apr_default_on");
 });

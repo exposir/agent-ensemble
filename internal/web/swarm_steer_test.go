@@ -188,3 +188,120 @@ func TestSwarmSteerGatewayDefaultVsBlackboardDeliver(t *testing.T) {
 		t.Fatalf("auto swarm should start with 0 workers, got %d peers", len(autoPeers))
 	}
 }
+
+func TestWebAPISwarmScaleUpDownAndTaskRelease(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{}, log.New(io.Discard, "", 0))
+	srv := NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "webscale", Path: t.TempDir(), SandboxMode: store.SandboxNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, workers, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID: proj.ID, Goal: "Live elastic swarm", Workers: 3, SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range workers {
+		_ = st.UpdateRunStatus(ctx, w.ID, store.RunRunning, "", "", "", "", 0, 0)
+	}
+	task, err := st.CreateTeamTask(ctx, store.TeamTask{
+		RootRunID: root.ID, ProjectID: proj.ID, Title: "Owned by peer-3", CreatedBy: root.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimTeamTask(ctx, root.ID, workers[2].ID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 4*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/events", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	sseCh := make(chan string, 1)
+	go func() {
+		var acc strings.Builder
+		buf := make([]byte, 1024)
+		for {
+			n, rerr := sseResp.Body.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				if strings.Contains(acc.String(), "Scaled up swarm peer peer-4") {
+					sseCh <- acc.String()
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// 1. Scale up mid-wave by +2 -> pool=5, active=5, peer-4 & peer-5 created + SSE broadcast.
+	upRes, err := postWithCSRF(ts.URL+"/api/runs/"+root.ID+"/scale", "application/json",
+		bytes.NewBufferString(`{"add":2}`))
+	if err != nil || upRes.StatusCode != http.StatusOK {
+		t.Fatalf("scale up failed: resp=%v err=%v", upRes, err)
+	}
+	var upOut store.SwarmScaleResult
+	if err := json.NewDecoder(upRes.Body).Decode(&upOut); err != nil {
+		t.Fatal(err)
+	}
+	upRes.Body.Close()
+	if upOut.PoolSize != 5 || upOut.ActiveSize != 5 || len(upOut.Spawned) != 2 {
+		t.Fatalf("unexpected scale-up result: %+v", upOut)
+	}
+	select {
+	case <-sseCh:
+	case <-sseCtx.Done():
+		t.Fatal("timed out waiting for SSE run.created on swarm scale-up")
+	}
+
+	// 2. Scale down to target=2 -> cancels 3 active workers (pending peer-4/peer-5 + newest running peer-3),
+	//    and releases peer-3's in_progress task back to open for remaining peers.
+	downRes, err := postWithCSRF(ts.URL+"/api/runs/"+root.ID+"/scale", "application/json",
+		bytes.NewBufferString(`{"target":2}`))
+	if err != nil || downRes.StatusCode != http.StatusOK {
+		t.Fatalf("scale down failed: resp=%v err=%v", downRes, err)
+	}
+	var downOut store.SwarmScaleResult
+	if err := json.NewDecoder(downRes.Body).Decode(&downOut); err != nil {
+		t.Fatal(err)
+	}
+	downRes.Body.Close()
+	if downOut.PoolSize != 5 || downOut.ActiveSize != 2 || len(downOut.Cancelled) != 3 {
+		t.Fatalf("unexpected scale-down result: %+v", downOut)
+	}
+	tasksAfter, _ := st.ListTeamTasks(ctx, root.ID)
+	if len(tasksAfter) != 1 || tasksAfter[0].Status != store.TaskOpen || tasksAfter[0].OwnerRunID != "" {
+		t.Fatalf("expected cancelled worker's in_progress task released back to open, got %+v", tasksAfter)
+	}
+
+	// 3. Invalid scale payload returns 400.
+	badRes, err := postWithCSRF(ts.URL+"/api/runs/"+root.ID+"/scale", "application/json",
+		bytes.NewBufferString(`{"add":0,"target":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRes.Body.Close()
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid scale payload, got %d", badRes.StatusCode)
+	}
+}

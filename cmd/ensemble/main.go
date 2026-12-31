@@ -72,6 +72,8 @@ func runMain(args []string) {
 		cmdSwarmLaunch(ctx, st, rest)
 	case "swarm-post":
 		cmdSwarmPost(ctx, st, rest)
+	case "swarm-scale":
+		cmdSwarmScale(ctx, st, rest)
 	case "team":
 		cmdTeamCommand(ctx, st, rest)
 	case "peers", "peer":
@@ -94,6 +96,8 @@ func runMain(args []string) {
 		cmdArchive(ctx, st, rest)
 	case "unarchive":
 		cmdArchive(ctx, st, append([]string{"--unarchive"}, rest...))
+	case "rename":
+		cmdRename(ctx, st, rest)
 	case "ps":
 		cmdPS(ctx, st, rest)
 	case "show":
@@ -159,6 +163,7 @@ Workspace & Host:
   ps [--all] [--archived] [--project P] [--json] Grouped session tree (active teams; --archived shows archived pool)
   show [run_id] [--turns] [--json]            Print latest converged conclusion of a session (defaults to most recent)
   archive <run_id> [--unarchive]              Soft-archive or restore a terminal root session (alias: unarchive <run_id>)
+  rename <run_id> "<title>"                   Rename a session display label without changing timeline order
 
 Live Runtime Levers (usable by both humans and live agents in shell):
   chief|ask [--project P] "<message>"         Route message to the workspace's single standing Chief Coordinator (auto-creates/wakes/queues)
@@ -166,6 +171,7 @@ Live Runtime Levers (usable by both humans and live agents in shell):
   swarm --project P [--workers N] "<mission>" Start a leaderless swarm (0 = auto Swarm Gateway decides N; 2..16 = direct launch)
   swarm-post [--workers N|all] [--peers P] [--task "..."] "<follow-up>" [Settled Swarm Gateway] Post follow-up to blackboard & selectively wake warm workers
   swarm-launch --workers N [--task "..."]  One-shot gateway command: spawn N equal peer workers for the current swarm root
+  swarm-scale <run_id> [--add N|--target N]   Elastically scale active swarm workers up or down (cap 16)
   spawn --each "a,b,c" "...{{item}}..."       Homogeneous shard fan-out (expands {{item}} into N distinct parallel runs)
   peers [--root RUN] [--json]                 List live team roster (lead + persistent teammates & statuses)
   task add|list|claim|done|fail [flags]       Shared team task list with --blocked-by dependencies & atomic self-claiming

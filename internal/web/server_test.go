@@ -1071,3 +1071,131 @@ func TestWebAPIOverviewBootIDHeader(t *testing.T) {
 		t.Fatalf("expected distinct non-empty X-Ensemble-Boot-ID across Server instances, got srv1=%q srv2=%q", id1a, id2)
 	}
 }
+
+func TestWebAPIRenameRunPreservesUpdatedAtAndBroadcastsSSE(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	d := daemon.New(st, runner.NewShellRunner(), daemon.Config{}, log.New(io.Discard, "", 0))
+	srv := NewServer(st, d)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "webrename", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID,
+		Mode:      store.RunModeSwarm,
+		Label:     "无组长蜂群（网关自动编队）",
+		Goal:      "original mission",
+		Status:    store.RunDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origUpdatedAt := run.UpdatedAt
+	time.Sleep(15 * time.Millisecond)
+
+	// Subscribe to SSE before renaming so we observe the incremental run.updated frame.
+	sseCtx, cancelSSE := context.WithTimeout(ctx, 4*time.Second)
+	defer cancelSSE()
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/events", nil)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	sseCh := make(chan string, 1)
+	go func() {
+		var acc strings.Builder
+		buf := make([]byte, 1024)
+		for {
+			n, rerr := sseResp.Body.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				s := acc.String()
+				if strings.Contains(s, "Renamed "+run.ID) {
+					sseCh <- s
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	// 1. Valid rename collapses newlines, trims whitespace, returns 200, keeps updated_at untouched, and broadcasts SSE.
+	resp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/rename", "application/json",
+		bytes.NewBufferString(`{"label":"  杭州出生率\n系统性分析  "}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename status=%d, want 200", resp.StatusCode)
+	}
+	var renamed store.Run
+	if err := json.NewDecoder(resp.Body).Decode(&renamed); err != nil {
+		t.Fatal(err)
+	}
+	if renamed.Label != "杭州出生率 系统性分析" {
+		t.Fatalf("renamed label = %q, want %q", renamed.Label, "杭州出生率 系统性分析")
+	}
+	if !renamed.UpdatedAt.Equal(origUpdatedAt) {
+		t.Fatalf("rename must not modify updated_at: got %v, want %v", renamed.UpdatedAt, origUpdatedAt)
+	}
+	select {
+	case gotSSE := <-sseCh:
+		if !strings.Contains(gotSSE, "event: run.updated") || !strings.Contains(gotSSE, "杭州出生率 系统性分析") {
+			t.Fatalf("unexpected rename SSE frame: %q", gotSSE)
+		}
+	case <-sseCtx.Done():
+		t.Fatal("timed out waiting for rename run.updated SSE event")
+	}
+
+	// 2. Truncates overlong labels to 160 runes.
+	longLabel := strings.Repeat("测", 180)
+	longResp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/rename", "application/json",
+		bytes.NewBufferString(`{"label":"`+longLabel+`"}`))
+	if err != nil || longResp.StatusCode != http.StatusOK {
+		t.Fatalf("long rename failed: resp=%v err=%v", longResp, err)
+	}
+	var longRenamed store.Run
+	if err := json.NewDecoder(longResp.Body).Decode(&longRenamed); err != nil {
+		t.Fatal(err)
+	}
+	longResp.Body.Close()
+	if got := len([]rune(longRenamed.Label)); got != 160 {
+		t.Fatalf("expected truncated length 160 runes, got %d", got)
+	}
+
+	// 3. Blank label returns 400; missing run returns 404.
+	blankResp, err := postWithCSRF(ts.URL+"/api/runs/"+run.ID+"/rename", "application/json",
+		bytes.NewBufferString(`{"label":"   \n  "}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blankResp.Body.Close()
+	if blankResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("blank rename status=%d, want 400", blankResp.StatusCode)
+	}
+
+	missingResp, err := postWithCSRF(ts.URL+"/api/runs/run_missing/rename", "application/json",
+		bytes.NewBufferString(`{"label":"valid"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingResp.Body.Close()
+	if missingResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing run rename status=%d, want 404", missingResp.StatusCode)
+	}
+}

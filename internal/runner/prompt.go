@@ -121,7 +121,7 @@ func BuildSteerPrompt(req Request) string {
 	}
 	header := "## Human Steer"
 	if guard.IsSwarmGateway(req.Run) && strings.EqualFold(strings.TrimSpace(req.SwarmPhase), "settled") && (actor == "human" || strings.HasPrefix(actor, "schedule:")) {
-		header = "## Swarm Gateway — Post-Convergence Follow-Up (Settled)\nAll workers are settled. Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for human sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <N|all> [--peers <peer,...>] [--task \"...\"] \"<follow-up>\"` once scaled to scope, then yield to `idle`:"
+		header = "## Swarm Gateway — Post-Convergence Follow-Up (Settled)\nAll workers are settled. Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for human sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <1..16|all> [--peers <peer,...>] [--task \"...\"] \"<follow-up>\"` once (wakes N warm peers when N<=pool, auto-scales new equal peers up to 16 when N>pool, or scales by task count when omitted), then yield to `idle`:"
 	}
 	switch {
 	case actor == "delegate-guard":

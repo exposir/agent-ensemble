@@ -7,38 +7,30 @@ import { ComposerPill, SidebarRow } from "@getpaseo/plugin/client/ui";
 import React from "react";
 import { Text, View } from "react-native";
 import {
-  formatConsoleActivitySummary,
-  formatUsd,
-  groupRunFamilies,
   resolveComposerPillDisplay,
+  resolveSidebarTrailingBadge,
+  type SidebarBadgeTone,
 } from "../shared/helpers";
 import { textSize } from "./ui-kit";
 import { useEnsembleOverview, useEnsembleOverviewSnapshot } from "./use-ensemble";
 
+function sidebarBadgeColor(theme: PluginSidebarItemProps["theme"], tone: SidebarBadgeTone): string {
+  switch (tone) {
+    case "danger":
+      return theme.colors.statusDanger;
+    case "warning":
+      return theme.colors.statusWarning;
+    case "accent":
+      return theme.colors.accent;
+    default:
+      return theme.colors.foregroundMuted;
+  }
+}
+
 export function EnsembleSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
   const { online, overview, isLoading } = useEnsembleOverview();
-
-  const activeGroups = overview ? groupRunFamilies(overview.runs) : [];
-  const activeSessionCount = activeGroups.filter((g) => g.activeCount > 0).length;
-  const pendingApprovals = overview ? overview.approvals.filter((a) => a.status === "pending").length : 0;
-
-  let summary = "";
-  let tone = theme.colors.foregroundMuted;
-  if (isLoading && !overview) {
-    summary = "…";
-  } else if (!online) {
-    summary = "离线";
-    tone = theme.colors.statusDanger;
-  } else if (pendingApprovals > 0) {
-    summary = `${pendingApprovals} 待审`;
-    tone = theme.colors.statusWarning;
-  } else if (activeSessionCount > 0) {
-    summary = formatConsoleActivitySummary(activeGroups);
-    tone = theme.colors.accent;
-  } else if (overview) {
-    const spend = overview.stats.total_spend_usd;
-    summary = spend > 0 ? `${overview.projects.length} 项目 · ${formatUsd(spend)}` : `${overview.projects.length} 项目`;
-  }
+  const badge = resolveSidebarTrailingBadge(overview, online, isLoading);
+  const badgeColor = badge ? sidebarBadgeColor(theme, badge.tone) : theme.colors.foregroundMuted;
 
   return (
     <SidebarRow
@@ -47,11 +39,31 @@ export function EnsembleSidebarItem({ theme, currentScreen, openScreen }: Plugin
       active={currentScreen?.screenId === "console"}
       onPress={() => openScreen({ screenId: "console" })}
       trailing={
-        summary ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: tone }} />
-            <Text numberOfLines={1} style={{ color: tone, fontSize: textSize(theme, "sm") }}>
-              {summary}
+        badge ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 0,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: badgeColor,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
+            <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: badgeColor }} />
+            <Text
+              numberOfLines={1}
+              style={{
+                color: badgeColor,
+                fontSize: Math.max(10, textSize(theme, "sm") - 1),
+                fontWeight: "600",
+              }}
+            >
+              {badge.label}
             </Text>
           </View>
         ) : null

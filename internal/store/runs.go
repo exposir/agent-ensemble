@@ -601,6 +601,32 @@ func (s *Store) SetRunPriority(ctx context.Context, id string, priority int) (Ru
 	return s.GetRun(ctx, id)
 }
 
+// RenameRun updates a run's display label without modifying updated_at so timeline ordering stays stable.
+func (s *Store) RenameRun(ctx context.Context, id, label string) (Run, error) {
+	cleaned := strings.ReplaceAll(label, "\r\n", " ")
+	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
+	cleaned = strings.ReplaceAll(cleaned, "\r", " ")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return Run{}, errors.New("label is required")
+	}
+	if runes := []rune(cleaned); len(runes) > 160 {
+		cleaned = strings.TrimSpace(string(runes[:160]))
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE runs SET label=? WHERE id=?`, cleaned, id)
+	if err != nil {
+		return Run{}, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return Run{}, err
+	}
+	if affected == 0 {
+		return Run{}, ErrNotFound
+	}
+	return s.GetRun(ctx, id)
+}
+
 func (s *Store) UpdateRunMetrics(ctx context.Context, id string, status RunStatus, worktree, branch, output, lastErr string, costUSD float64, inTok, outTok, durMS int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

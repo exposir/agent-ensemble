@@ -2,7 +2,7 @@
 // [OUTPUT]: 导出 LeftSidebar 左侧工作区、可折叠团队会话树与持久化/自动展开的已归档会话折叠区导航栏组件
 // [POS]: web/src/components 的主导航边栏，支持工作区置顶/拖拽排序、历史子智能体折叠、软归档与恢复、全文过滤匹配与预算计量栏，纵向滚动区收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   closestCenter,
@@ -25,6 +25,7 @@ import {
   EyeOff,
   FolderPlus,
   GitBranch,
+  Pencil,
   Search,
   X,
 } from "lucide-react";
@@ -77,6 +78,36 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
   const [newName, setNewName] = useState("");
   const [adding, setAdding] = useState(false);
   const [busyRunId, setBusyRunId] = useState<string | null>(null);
+  const [renamingRunId, setRenamingRunId] = useState<string | null>(null);
+  const [runMenu, setRunMenu] = useState<{
+    root: Run;
+    canArchive: boolean;
+    x: number;
+    y: number;
+  } | null>(null);
+  const runMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!runMenu) return;
+    const onPointerDown = (e: Event) => {
+      if (runMenuRef.current?.contains(e.target as Node)) return;
+      setRunMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRunMenu(null);
+    };
+    const onClose = () => setRunMenu(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onClose, true);
+    window.addEventListener("resize", onClose);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onClose, true);
+      window.removeEventListener("resize", onClose);
+    };
+  }, [runMenu]);
 
   const overview = useEnsembleStore((s) => s.overview);
   const archivedOpen = useEnsembleStore((s) => s.archivedOpen);
@@ -316,6 +347,17 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     }
   };
 
+  const handleCommitRenameRun = async (root: Run, label: string) => {
+    setRenamingRunId(null);
+    try {
+      await api.renameRun(root.id, label);
+      pushToast("已重命名会话", "green");
+      onRefresh();
+    } catch (err) {
+      pushToast(`重命名失败: ${(err as Error).message}`, "red");
+    }
+  };
+
   const handleRestoreRun = async (root: Run, e: React.MouseEvent) => {
     e.stopPropagation();
     if (busyRunId) return;
@@ -465,12 +507,22 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
                 selectedProjId={selectedProjId}
                 selectedRunId={selectedRunId}
                 archivingId={busyRunId}
+                renamingRunId={renamingRunId}
                 onSelectProject={() => selectProject(project.id)}
                 onToggleCollapse={() => toggleCollapse(project.id)}
                 onTogglePin={() => togglePin(project.id)}
                 onSelectRun={(id) => selectRun(id)}
                 onSetTeamExpanded={setRunTeamExpanded}
                 onArchiveRun={(root) => void handleArchiveRun(root)}
+                onStartRenameRun={(root) => {
+                  setRunMenu(null);
+                  setRenamingRunId(root.id);
+                }}
+                onCancelRenameRun={() => setRenamingRunId(null)}
+                onCommitRenameRun={handleCommitRenameRun}
+                onOpenRunContextMenu={(root, canArchive, pos) =>
+                  setRunMenu({ root, canArchive, x: pos.x, y: pos.y })
+                }
               />
             ))}
           </SortableContext>
@@ -649,6 +701,61 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
           </p>
         </form>
       </DialogFrame>
+      {runMenu && (
+        <div
+          ref={runMenuRef}
+          role="menu"
+          data-testid="sidebar-run-context-menu"
+          style={{
+            left: Math.max(
+              8,
+              Math.min(
+                runMenu.x,
+                (typeof window !== "undefined" ? window.innerWidth : 1200) - 156,
+              ),
+            ),
+            top: Math.max(
+              8,
+              Math.min(
+                runMenu.y,
+                (typeof window !== "undefined" ? window.innerHeight : 800) - 88,
+              ),
+            ),
+          }}
+          className="fixed z-50 min-w-[140px] rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-1 shadow-[var(--shadow-popover)]"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="context-menu-rename"
+            onClick={() => {
+              const target = runMenu.root;
+              setRunMenu(null);
+              setRenamingRunId(target.id);
+            }}
+            className="flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left text-[12px] text-[var(--foreground)] transition-colors hover:bg-[var(--surface-hover)]"
+          >
+            <Pencil className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+            <span>重命名</span>
+          </button>
+          {runMenu.canArchive && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="context-menu-archive"
+              onClick={() => {
+                const target = runMenu.root;
+                setRunMenu(null);
+                void handleArchiveRun(target);
+              }}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left text-[12px] text-[var(--foreground)] transition-colors hover:bg-[var(--surface-hover)]"
+            >
+              <Archive className="h-3.5 w-3.5 text-[var(--muted-foreground)]" />
+              <span>归档</span>
+            </button>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

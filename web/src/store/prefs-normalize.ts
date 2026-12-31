@@ -41,7 +41,6 @@ export const MAX_COMPOSER_DRAFTS = 32;
 export const MAX_BOUNDED_RECORDS = 64;
 
 const VALID_SWARM_WORKERS = new Set([0, 2, 3, 4, 6]);
-const VALID_SWARM_WAKE_WORKERS = new Set([1, 2, -1]);
 const VALID_SANDBOX_MODES = new Set<SandboxMode>([
   "",
   "worktree",
@@ -61,7 +60,9 @@ export function normalizeSwarmDeliver(value: unknown): SteerDeliver {
 
 export function normalizeSwarmWakeWorkers(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
-  return VALID_SWARM_WAKE_WORKERS.has(n) ? n : 1;
+  if (!Number.isInteger(n)) return 0;
+  if (n === -1 || (n >= 0 && n <= 16)) return n;
+  return 0;
 }
 
 export function normalizeSandboxMode(value: unknown): SandboxMode {

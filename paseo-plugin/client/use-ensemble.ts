@@ -11,7 +11,9 @@ import {
   getLiveLogRpc,
   getOverviewRpc,
   getRunFamilyRpc,
+  renameRunRpc,
   runActionRpc,
+  scaleSwarmRpc,
   setApprovalModeRpc,
   startDaemonRpc,
   steerRunRpc,
@@ -21,6 +23,7 @@ import {
   type OverviewData,
   type Post,
   type Run,
+  type SwarmScaleResult,
   type TeamTask,
 } from "../shared/contracts";
 import { formatRunDisplayTitle, isActiveStatus } from "../shared/helpers";
@@ -382,6 +385,23 @@ export interface RunActionOutput {
   summary: string;
 }
 
+export interface RenameRunInput {
+  id: string;
+  label: string;
+}
+
+export interface RenameRunOutput {
+  run: Run;
+}
+
+export interface ScaleSwarmInput {
+  id: string;
+  add?: number;
+  target?: number;
+}
+
+export type ScaleSwarmOutput = SwarmScaleResult;
+
 export interface DecideApprovalInput {
   id: string;
   decision: "approved" | "rejected";
@@ -414,6 +434,8 @@ export function useEnsembleActions() {
   const fetchCreateRun = useRpc(createRunRpc);
   const fetchSteerRun = useRpc(steerRunRpc);
   const fetchRunAction = useRpc(runActionRpc);
+  const fetchRenameRun = useRpc(renameRunRpc);
+  const fetchScaleSwarm = useRpc(scaleSwarmRpc);
   const fetchDecideApproval = useRpc(decideApprovalRpc);
   const fetchSetApprovalMode = useRpc(setApprovalModeRpc);
   const fetchStartDaemon = useRpc(startDaemonRpc);
@@ -468,6 +490,36 @@ export function useEnsembleActions() {
     },
   });
 
+  const renameRun = useMutation<RenameRunOutput, Error, RenameRunInput>({
+    mutationFn: (input) => fetchRenameRun(input),
+    onSuccess: () => {
+      toast.show("已重命名会话", { variant: "success" });
+      invalidateOverview();
+      invalidateAllRuns();
+    },
+    onError: (error) => {
+      toast.error(`重命名失败：${errorText(error)}`);
+    },
+  });
+
+  const scaleSwarm = useMutation<ScaleSwarmOutput, Error, ScaleSwarmInput>({
+    mutationFn: (input) => fetchScaleSwarm(input),
+    onSuccess: (res) => {
+      const msg =
+        res.cancelled.length > 0
+          ? `已缩减 ${res.cancelled.length} 名工蜂（当前活跃 ${res.active_size} 人）`
+          : res.spawned.length > 0
+            ? `已扩容 ${res.spawned.length} 名新工蜂（池内共 ${res.pool_size} 人）`
+            : `当前活跃工蜂 ${res.active_size} 人`;
+      toast.show(msg, { variant: "success" });
+      invalidateOverview();
+      invalidateAllRuns();
+    },
+    onError: (error) => {
+      toast.error(`蜂群扩缩容失败：${errorText(error)}`);
+    },
+  });
+
   const decideApproval = useMutation<DecideApprovalOutput, Error, DecideApprovalInput>({
     mutationFn: (input) => fetchDecideApproval(input),
     onSuccess: (_result, variables) => {
@@ -510,5 +562,5 @@ export function useEnsembleActions() {
     },
   });
 
-  return { createRun, steerRun, runAction, decideApproval, setApprovalMode, startDaemon };
+  return { createRun, steerRun, runAction, renameRun, scaleSwarm, decideApproval, setApprovalMode, startDaemon };
 }

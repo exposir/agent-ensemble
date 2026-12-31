@@ -1,5 +1,5 @@
 // [INPUT]: 依赖浏览器 fetch API 与 ../types 全量后端响应契约类型
-// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、fetchRunFamily 归档家族、archiveRun、uploadAttachment、dispatchToChief、createRun、steerRun（含 Swarm Gateway/黑板投递路由）、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）、ApiError 与 SteerDeliver
+// [OUTPUT]: 导出 api 单例客户端（getOverview Slim 请求、getRun、fetchRunFamily 归档家族、archiveRun、renameRun、uploadAttachment、dispatchToChief、createRun、steerRun（含 Swarm Gateway/黑板投递路由）、retryFailedTeam、createSchedule/deleteSchedule/triggerSchedule 等）、ApiError 与 SteerDeliver
 // [POS]: web/src/lib 的唯一 HTTP 通信出口，统一 JSON 解析、错误状态码提取、写请求 CSRF 头注入与 Slim 概览请求头注入
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import type {
@@ -32,6 +32,15 @@ export class ApiError extends Error {
 }
 
 export type SteerDeliver = "gateway" | "blackboard";
+
+export interface SwarmScaleResult {
+  root: Run;
+  woken: Run[];
+  spawned: Run[];
+  cancelled: Run[];
+  pool_size: number;
+  active_size: number;
+}
 
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 
@@ -99,6 +108,13 @@ export const api = {
         body: JSON.stringify({ archived }),
       },
     ),
+
+  renameRun: (id: string, label: string) =>
+    requestJSON<Run>(`/api/runs/${encodeURIComponent(id)}/rename`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ label }),
+    }),
 
   uploadAttachment: (file: File) => {
     const form = new FormData();
@@ -179,6 +195,19 @@ export const api = {
           : { message },
       ),
     }),
+
+  scaleSwarm: (
+    id: string,
+    payload: { add?: number; target?: number },
+  ) =>
+    requestJSON<SwarmScaleResult>(
+      `/api/runs/${encodeURIComponent(id)}/scale`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      },
+    ),
 
   cancelRun: (id: string) =>
     requestJSON<{ status: string }>(

@@ -133,6 +133,39 @@ func tryDaemonArchive(ctx context.Context, st *store.Store, id string, archived 
 	return true, out.Affected, nil
 }
 
+func tryDaemonRename(ctx context.Context, st *store.Store, id, label string) (bool, store.Run, error) {
+	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(id)+"/rename", map[string]string{"label": label})
+	if err != nil {
+		return false, store.Run{}, nil
+	}
+	if status != http.StatusOK {
+		return true, store.Run{}, daemonHTTPError(status, raw)
+	}
+	var out store.Run
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return true, store.Run{}, fmt.Errorf("decode daemon rename response: %w", err)
+	}
+	return true, out, nil
+}
+
+func tryDaemonScaleSwarm(ctx context.Context, st *store.Store, id string, addCount, targetTotal int) (bool, store.SwarmScaleResult, error) {
+	status, raw, _, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(id)+"/scale", map[string]int{
+		"add":    addCount,
+		"target": targetTotal,
+	})
+	if err != nil {
+		return false, store.SwarmScaleResult{}, nil
+	}
+	if status != http.StatusOK {
+		return true, store.SwarmScaleResult{}, daemonHTTPError(status, raw)
+	}
+	var out store.SwarmScaleResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return true, store.SwarmScaleResult{}, fmt.Errorf("decode daemon scale response: %w", err)
+	}
+	return true, out, nil
+}
+
 func tryDaemonSteer(ctx context.Context, st *store.Store, id, message string) (bool, store.Run, bool, error) {
 	status, raw, hdr, err := postLocalDaemon(ctx, st.HomeDir(), "/api/runs/"+url.PathEscape(id)+"/steer", map[string]string{"message": message})
 	if err != nil {

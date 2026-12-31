@@ -8,6 +8,7 @@ import {
   type TurnOrchestrationSummary,
 } from "../shared/turn-orchestration";
 import {
+  buildSwarmWakeOptions,
   clearRememberedSteerDraft,
   extractCleanTurnPrompt,
   extractConclusionMeta,
@@ -28,6 +29,7 @@ import {
   isGenericSwarmLabel,
   isSwarmDeliverSettled,
   isTerminalStatus,
+  MAX_SWARM_WORKERS,
   rememberDetailSection,
   rememberSteerDraft,
   rememberSwarmDeliver,
@@ -185,7 +187,7 @@ function taskStatusLabel(status: string): string {
 
 export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onBack }: RunDetailProps) {
   const { detail, isLoading, isFetching, error, refresh } = useEnsembleRunDetail(runId);
-  const { steerRun, runAction } = useEnsembleActions();
+  const { steerRun, runAction, renameRun, scaleSwarm } = useEnsembleActions();
 
   const [section, setSectionState] = useState<DetailSection>(() => getRememberedDetailSection());
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
@@ -196,6 +198,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
   const [showAllDoneTasks, setShowAllDoneTasks] = useState(false);
   const [visiblePostCount, setVisiblePostCount] = useState(30);
   const [confirmAction, setConfirmAction] = useState<"cancel" | "close" | null>(null);
+  const [renaming, setRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState("");
   const [deliver, setDeliverState] = useState<SwarmDeliverMode>(
     () => getRememberedSwarmDeliverPrefs().deliver,
   );
@@ -233,6 +237,8 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
     setShowAllDoneTasks(false);
     setVisiblePostCount(30);
     setConfirmAction(null);
+    setRenaming(false);
+    setRenameDraft("");
     setSteerTextState(getRememberedSteerDraft(runId));
   }, [runId]);
 
@@ -567,23 +573,126 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
           </Pressable>
         ) : null}
         <View style={{ flex: 1, gap: 2 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: theme.colors.foreground,
-                fontSize: textSize(theme, "base"),
-                fontWeight: "700",
-                flexShrink: 1,
-              }}
-            >
-              {formatRunDisplayTitle(root)}
-            </Text>
-            <StatusBadge theme={theme} status={effectiveStatus} />
-            {familyActive && !rootActive ? (
-              <MetaChip theme={theme} label={`${activeMembers.length} 工蜂运行中`} color={theme.colors.accent} />
-            ) : null}
-          </View>
+          {renaming ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <TextInput
+                autoFocus
+                value={renameDraft}
+                onChangeText={setRenameDraft}
+                placeholder="输入新的会话标题…"
+                returnKeyType="done"
+                maxLength={160}
+                onSubmitEditing={() => {
+                  const next = renameDraft.replace(/\s+/g, " ").trim();
+                  if (!next || renameRun.isPending) {
+                    setRenaming(false);
+                    return;
+                  }
+                  void renameRun
+                    .mutateAsync({ id: root.id, label: next })
+                    .then(() => {
+                      setRenaming(false);
+                      void refresh();
+                    })
+                    .catch(() => {});
+                }}
+                style={{
+                  flex: 1,
+                  minHeight: 32,
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface0,
+                  color: theme.colors.foreground,
+                  fontSize: textSize(theme, "sm"),
+                }}
+              />
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="保存名称"
+                disabled={renameRun.isPending}
+                onPress={() => {
+                  const next = renameDraft.replace(/\s+/g, " ").trim();
+                  if (!next || renameRun.isPending) {
+                    setRenaming(false);
+                    return;
+                  }
+                  void renameRun
+                    .mutateAsync({ id: root.id, label: next })
+                    .then(() => {
+                      setRenaming(false);
+                      void refresh();
+                    })
+                    .catch(() => {});
+                }}
+                style={{
+                  minHeight: 30,
+                  minWidth: 30,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Icon name="Check" size={14} color={theme.colors.accent} />
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="取消重命名"
+                onPress={() => setRenaming(false)}
+                style={{
+                  minHeight: 30,
+                  minWidth: 30,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface0,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          ) : (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: textSize(theme, "base"),
+                  fontWeight: "700",
+                  flexShrink: 1,
+                }}
+              >
+                {formatRunDisplayTitle(root)}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="重命名会话"
+                onPress={() => {
+                  setRenameDraft(formatRunDisplayTitle(root));
+                  setRenaming(true);
+                }}
+                style={{
+                  padding: 4,
+                  borderRadius: 6,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Icon name="Pencil" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+              <StatusBadge theme={theme} status={effectiveStatus} />
+              {familyActive && !rootActive ? (
+                <MetaChip theme={theme} label={`${activeMembers.length} 工蜂运行中`} color={theme.colors.accent} />
+              ) : null}
+            </View>
+          )}
           <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>
             {[
               modeLabel(root.mode),
@@ -1633,29 +1742,50 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
               selected={deliver === "blackboard"}
               onPress={() => selectDeliver("blackboard")}
             />
-            {deliver === "blackboard" && swarmSettled ? (
+            {deliver === "blackboard" && swarmSettled
+              ? buildSwarmWakeOptions(children.length, wakeWorkers).map((opt) => (
+                  <ChoiceChip
+                    key={String(opt.value)}
+                    theme={theme}
+                    compact={false}
+                    label={opt.label}
+                    selected={wakeWorkers === opt.value}
+                    onPress={() => selectWakeWorkers(opt.value)}
+                  />
+                ))
+              : null}
+            {!swarmSettled && children.length > 0 ? (
               <>
-                <ChoiceChip
-                  theme={theme}
-                  compact={false}
-                  label="唤醒 1人"
-                  selected={wakeWorkers === 1}
-                  onPress={() => selectWakeWorkers(1)}
-                />
-                <ChoiceChip
-                  theme={theme}
-                  compact={false}
-                  label="2人"
-                  selected={wakeWorkers === 2}
-                  onPress={() => selectWakeWorkers(2)}
-                />
-                <ChoiceChip
-                  theme={theme}
-                  compact={false}
-                  label="全队"
-                  selected={wakeWorkers === -1}
-                  onPress={() => selectWakeWorkers(-1)}
-                />
+                {children.length < MAX_SWARM_WORKERS ? (
+                  <ChoiceChip
+                    theme={theme}
+                    compact={false}
+                    label={scaleSwarm.isPending ? "扩容中…" : "+1 工蜂"}
+                    selected={false}
+                    onPress={() => {
+                      if (scaleSwarm.isPending) return;
+                      void scaleSwarm
+                        .mutateAsync({ id: root.id, add: 1 })
+                        .then(() => void refresh())
+                        .catch(() => {});
+                    }}
+                  />
+                ) : null}
+                {activeMembers.length >= 2 ? (
+                  <ChoiceChip
+                    theme={theme}
+                    compact={false}
+                    label="-1 缩容"
+                    selected={false}
+                    onPress={() => {
+                      if (scaleSwarm.isPending) return;
+                      void scaleSwarm
+                        .mutateAsync({ id: root.id, target: activeMembers.length - 1 })
+                        .then(() => void refresh())
+                        .catch(() => {});
+                    }}
+                  />
+                ) : null}
               </>
             ) : null}
           </View>

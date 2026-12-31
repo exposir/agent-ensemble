@@ -1,6 +1,6 @@
-// [INPUT]: 依赖同包 Store 写连接、runs.go 的 scanRun/runSelectCols、team_mail.go 的未读查询与唤醒源判定，以及标准库 context、database/sql、errors、fmt、sort、strings、time
+// [INPUT]: 依赖同包 Store 写连接、runs.go 的 scanRun/runSelectCols、swarm_scale.go 的热池弹性扩编辅助、team_mail.go 的未读查询与唤醒源判定，以及标准库 context、database/sql、errors、fmt、strings、time
 // [OUTPUT]: 导出 WakeSwarmGatewayWithHumanMail、SwarmFollowupOptions、PostSwarmFollowupWaveWithOptions 与 workerInheritedAgentModel，并提供蜂群种子任务解析与定向唤醒选择
-// [POS]: internal/store 的 Swarm Gateway 人源邮件唤醒器、按需波次定向唤醒引擎与工蜂引擎继承规则（全员统一默认 agy + gemini-4-neon-high，并隔离非 agy 引擎的 gemini 模型误配）
+// [POS]: internal/store 的 Swarm Gateway 人源邮件唤醒器、按需波次定向唤醒与自动扩容入口，以及工蜂引擎继承规则（全员统一默认 agy + gemini-4-neon-high，并隔离非 agy 引擎的 gemini 模型误配）
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package store
 
@@ -9,7 +9,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 )
@@ -213,13 +212,15 @@ func effectiveSwarmPeerLimit(p Run, baseMax int) int {
 	return baseMax
 }
 
-// SwarmFollowupOptions controls which warm workers a follow-up blackboard wave wakes.
-//   - WakeWorkers > 0: wake up to N best-matching terminal workers (done first, most recently updated first).
-//   - WakeWorkers < 0: wake ALL terminal workers (explicit full-swarm broadcast).
+// SwarmFollowupOptions controls which warm workers a follow-up blackboard wave wakes or scales to.
+//   - WakeWorkers > 0: elastic target K (clamped to 1..16): wakes warm workers first and spawns
+//     new equal depth-1 peers up to K if the pool is smaller than K.
+//   - WakeWorkers < 0: wake ALL existing terminal workers (explicit full-swarm broadcast).
 //   - WakeWorkers == 0 (default):
 //       * If TargetPeers is non-empty: wake ONLY those named/ID peers.
-//       * If any worker is already non-terminal (mid-wave direct blackboard drop): wake 0 extra terminal workers.
-//       * Otherwise (settled): wake min(len(createdTasks), len(terminalWorkers)) (at least 1).
+//       * If any worker is already non-terminal (mid-wave direct blackboard drop): wake 0 extra workers.
+//       * Otherwise (settled): elastically scale to clamp(len(plannedTasks), 1, 16) — waking warm
+//         workers first and spawning additional depth-1 peers if plannedTasks exceeds pool size.
 type SwarmFollowupOptions struct {
 	ExtraTasks     []string
 	RequireSettled bool
@@ -258,57 +259,14 @@ func matchSwarmPeerToken(w swarmWorkerCandidate, token string) bool {
 	return false
 }
 
-// selectSwarmWakeTargetsTx resolves which terminal workers to reopen and which remaining terminal
-// workers must be suppressed in the followup post's delivered_to_json so they stay asleep and are
-// never haunted by stale wave broadcasts in future waves.
-func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, opts SwarmFollowupOptions, taskCount int) (wake []swarmWorkerCandidate, suppressIDs []string, err error) {
-	rows, err := tx.QueryContext(ctx, `
-		WITH RECURSIVE team_tree(id) AS (
-			SELECT ?
-			UNION ALL
-			SELECT r.id FROM runs r JOIN team_tree t ON r.parent_run_id = t.id
-		)
-		SELECT id, label, status, updated_at FROM runs
-		WHERE id IN (SELECT id FROM team_tree) AND id<>? AND depth>0
-		ORDER BY updated_at DESC, id ASC`, rootID, rootID)
+// selectSwarmWakeTargetsTx resolves which terminal workers to reopen, how many brand-new
+// depth-1 peers to spawn for elastic scale-up (capped at MaxSwarmWorkers), and which remaining
+// terminal workers must be suppressed in the followup post's delivered_to_json.
+func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, opts SwarmFollowupOptions, taskCount int) (all []swarmWorkerCandidate, wake []swarmWorkerCandidate, spawnNeed int, suppressIDs []string, err error) {
+	all, active, terminal, err := querySwarmWorkersTx(ctx, tx, rootID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, nil, err
 	}
-	defer rows.Close()
-
-	var all, active, terminal []swarmWorkerCandidate
-	for rows.Next() {
-		var w swarmWorkerCandidate
-		var statusStr, updatedStr string
-		if err := rows.Scan(&w.ID, &w.Label, &statusStr, &updatedStr); err != nil {
-			return nil, nil, err
-		}
-		w.Status = RunStatus(statusStr)
-		w.UpdatedAt = parseTime(updatedStr)
-		all = append(all, w)
-		if w.Status.IsTerminal() {
-			terminal = append(terminal, w)
-		} else {
-			active = append(active, w)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-
-	// Deterministic priority for auto-selection: cleanly completed ("done") before failed/cancelled,
-	// then most recently updated (hottest warm context), then ID ascending.
-	sort.SliceStable(terminal, func(i, j int) bool {
-		di := terminal[i].Status == RunDone
-		dj := terminal[j].Status == RunDone
-		if di != dj {
-			return di
-		}
-		if !terminal[i].UpdatedAt.Equal(terminal[j].UpdatedAt) {
-			return terminal[i].UpdatedAt.After(terminal[j].UpdatedAt)
-		}
-		return terminal[i].ID < terminal[j].ID
-	})
 
 	selected := make(map[string]bool)
 	// Explicit peer targeting (--peers) is validated against all known swarm workers.
@@ -332,10 +290,11 @@ func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, op
 			}
 		}
 		if !matched {
-			return nil, nil, fmt.Errorf("unknown swarm peer %q", tok)
+			return nil, nil, 0, nil, fmt.Errorf("unknown swarm peer %q", tok)
 		}
 	}
 
+	room := max(0, MaxSwarmWorkers-len(all))
 	switch {
 	case opts.WakeWorkers < 0:
 		for _, w := range terminal {
@@ -345,8 +304,9 @@ func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, op
 			}
 		}
 	case opts.WakeWorkers > 0:
+		desired := min(opts.WakeWorkers, MaxSwarmWorkers)
 		for _, w := range terminal {
-			if len(wake) >= opts.WakeWorkers {
+			if len(active)+len(wake) >= desired {
 				break
 			}
 			if !selected[w.ID] {
@@ -354,18 +314,27 @@ func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, op
 				wake = append(wake, w)
 			}
 		}
+		if deficit := desired - (len(active) + len(wake)); deficit > 0 {
+			spawnNeed = min(deficit, room)
+		}
 	default: // WakeWorkers == 0 (auto)
 		if len(targetTokens) == 0 && len(active) == 0 {
-			want := taskCount
-			if want <= 0 {
-				want = 1
+			desired := taskCount
+			if desired <= 0 {
+				desired = 1
+			}
+			if desired > MaxSwarmWorkers {
+				desired = MaxSwarmWorkers
 			}
 			for _, w := range terminal {
-				if len(wake) >= want {
+				if len(wake) >= desired {
 					break
 				}
 				selected[w.ID] = true
 				wake = append(wake, w)
+			}
+			if deficit := desired - len(wake); deficit > 0 {
+				spawnNeed = min(deficit, room)
 			}
 		}
 	}
@@ -375,7 +344,7 @@ func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, op
 			suppressIDs = append(suppressIDs, w.ID)
 		}
 	}
-	return wake, suppressIDs, nil
+	return all, wake, spawnNeed, suppressIDs, nil
 }
 
 // PostSwarmFollowupWaveWithOptions atomically posts high-priority (90) follow-up task(s) + a
@@ -477,21 +446,37 @@ func (s *Store) PostSwarmFollowupWaveWithOptions(ctx context.Context, id, actor,
 			plannedTasks = []string{message}
 		}
 	}
-	wakeTargets, suppressIDs, err := selectSwarmWakeTargetsTx(ctx, tx, root.ID, opts, len(plannedTasks))
+	allWorkers, wakeTargets, spawnNeed, suppressIDs, err := selectSwarmWakeTargetsTx(ctx, tx, root.ID, opts, len(plannedTasks))
 	if err != nil {
 		return Run{}, nil, nil, err
+	}
+	nowStr := formatTime(time.Now().UTC())
+	var spawnedRuns []Run
+	if spawnNeed > 0 {
+		startIdx := nextSwarmPeerIndex(allWorkers)
+		spawnedRuns, err = spawnExtraSwarmWorkersTx(ctx, tx, root, actor, spawnNeed, startIdx, len(allWorkers)+spawnNeed, nowStr)
+		if err != nil {
+			return Run{}, nil, nil, err
+		}
+		newIDs := make([]string, 0, len(spawnedRuns))
+		for _, sw := range spawnedRuns {
+			newIDs = append(newIDs, sw.ID)
+			suppressIDs = append(suppressIDs, sw.ID)
+		}
+		if err := suppressExistingFollowupsForNewPeersTx(ctx, tx, root.ID, newIDs); err != nil {
+			return Run{}, nil, nil, err
+		}
 	}
 	createdTasks, err := insertSwarmBlackboardTaskTx(ctx, tx, root, actor, message, cleanTasks, 90, "followup", suppressIDs)
 	if err != nil {
 		return Run{}, nil, nil, err
 	}
-	nowStr := formatTime(time.Now().UTC())
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
 		WHERE id=? AND status IN ('done','failed','cancelled')`, nowStr, root.ID); err != nil {
 		return Run{}, nil, nil, err
 	}
-	wokenRuns := make([]Run, 0, len(wakeTargets))
+	wokenRuns := make([]Run, 0, len(wakeTargets)+len(spawnedRuns))
 	for _, target := range wakeTargets {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE runs SET status='idle', finished_at='', last_error='', claimed_by='', updated_at=?
@@ -506,6 +491,7 @@ func (s *Store) PostSwarmFollowupWaveWithOptions(ctx context.Context, id, actor,
 			}
 		}
 	}
+	wokenRuns = append(wokenRuns, spawnedRuns...)
 	updated, err := scanRun(tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM runs WHERE id=?`, root.ID))
 	if err != nil {
 		return Run{}, nil, nil, err

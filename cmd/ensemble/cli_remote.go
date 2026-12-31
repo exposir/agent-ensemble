@@ -1,5 +1,5 @@
 // [INPUT]: 依赖 internal/store、internal/daemon、同包 turn_orchestration.go 与标准库 encoding/json、flag、fmt、io、mime、net/http、os、path/filepath、sort、strconv、strings
-// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow 含归档池回落与轮次编排事实摘要、cmdArchive 优先 daemon HTTP、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
+// [OUTPUT]: 提供远程运维 CLI 子命令（cmdPS 含 --archived、cmdShow 含归档池回落与轮次编排事实摘要、cmdArchive、cmdRename 与 cmdSwarmScale 优先 daemon HTTP、cmdProjectSetBudget）、本地附件归档器 appendCLIAttachments 与工作目录项目自动匹配
 // [POS]: cmd/ensemble 的远程终端视图与附件桥接层，支撑 Paseo/终端单命令查看团队进度、提取结论、挂载图片附件与调整预算上限
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package main
@@ -262,6 +262,118 @@ func cmdArchive(ctx context.Context, st *store.Store, args []string) {
 		return
 	}
 	fmt.Printf("Restored session %s (%d runs). View with `ensemble ps --all` or `ensemble show %s`.\n", id, affected, id)
+}
+
+func cmdRename(ctx context.Context, st *store.Store, args []string) {
+	if len(args) < 2 {
+		fatal("usage: ensemble rename <run_id> \"<title>\"")
+	}
+	id := strings.TrimSpace(args[0])
+	label := strings.TrimSpace(strings.Join(args[1:], " "))
+	if id == "" || label == "" {
+		fatal("usage: ensemble rename <run_id> \"<title>\"")
+	}
+	var (
+		updated store.Run
+		err     error
+	)
+	if handled, res, derr := tryDaemonRename(ctx, st, id, label); handled {
+		if derr != nil {
+			fatal("%v", derr)
+		}
+		updated = res
+	} else {
+		updated, err = st.RenameRun(ctx, id, label)
+		if err != nil {
+			fatal("%v", err)
+		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
+	}
+	fmt.Printf("Renamed %s -> %s\n", updated.ID, updated.Label)
+}
+
+func cmdSwarmScale(ctx context.Context, st *store.Store, args []string) {
+	if err := runSwarmScale(ctx, st, args, os.Stdout); err != nil {
+		fatal("%v", err)
+	}
+}
+
+func runSwarmScale(ctx context.Context, st *store.Store, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("swarm-scale", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	addFlag := fs.Int("add", 0, "number of new equal peer workers to add (1..16)")
+	targetFlag := fs.Int("target", 0, "desired active worker concurrency (1..16; scales up or down)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	pos := parseFlagsAnywhere(fs, args)
+	if len(pos) < 1 || (*addFlag <= 0 && *targetFlag <= 0) {
+		return fmt.Errorf("usage: ensemble swarm-scale <run_id> [--add N | --target N] [--json]")
+	}
+	id := strings.TrimSpace(pos[0])
+	var (
+		res store.SwarmScaleResult
+		err error
+	)
+	if handled, daemonRes, derr := tryDaemonScaleSwarm(ctx, st, id, *addFlag, *targetFlag); handled {
+		if derr != nil {
+			return derr
+		}
+		res = daemonRes
+	} else {
+		rootID := st.ResolveRootRunID(ctx, id)
+		peers, perr := st.ListTeamPeers(ctx, rootID)
+		if perr != nil {
+			return perr
+		}
+		var allWorkers, activeWorkers []store.Run
+		for _, p := range peers {
+			if p.Depth == 0 {
+				continue
+			}
+			allWorkers = append(allWorkers, p)
+			if !p.Status.IsTerminal() {
+				activeWorkers = append(activeWorkers, p)
+			}
+		}
+		if *addFlag <= 0 && *targetFlag > 0 && *targetFlag < len(activeWorkers) {
+			drop := len(activeWorkers) - *targetFlag
+			sort.SliceStable(activeWorkers, func(i, j int) bool {
+				return activeWorkers[i].CreatedAt.After(activeWorkers[j].CreatedAt)
+			})
+			cancelled := make([]store.Run, 0, drop)
+			for _, v := range activeWorkers[:drop] {
+				if uerr := st.UpdateRunStatus(ctx, v.ID, store.RunCancelled, "", "", "", "scaled down via CLI", 0, 0); uerr != nil {
+					return uerr
+				}
+				_, _ = st.ReleaseOwnerTasks(ctx, v.ID)
+				if cur, gerr := st.GetRun(ctx, v.ID); gerr == nil {
+					cancelled = append(cancelled, cur)
+				}
+			}
+			root, _ := st.GetRun(ctx, rootID)
+			res = store.SwarmScaleResult{
+				Root:       root,
+				Woken:      []store.Run{},
+				Spawned:    []store.Run{},
+				Cancelled:  cancelled,
+				PoolSize:   len(allWorkers),
+				ActiveSize: max(0, len(activeWorkers)-len(cancelled)),
+			}
+		} else {
+			res, err = st.ScaleSwarmWorkers(ctx, rootID, *addFlag, *targetFlag)
+			if err != nil {
+				return err
+			}
+		}
+		daemon.NotifyDaemonSocket(st.HomeDir())
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		fmt.Fprintln(out, string(b))
+		return nil
+	}
+	fmt.Fprintf(out, "Scaled swarm %s: pool=%d active=%d (woken=%d, spawned=%d, cancelled=%d)\n",
+		res.Root.ID, res.PoolSize, res.ActiveSize, len(res.Woken), len(res.Spawned), len(res.Cancelled))
+	return nil
 }
 
 func cmdPS(ctx context.Context, st *store.Store, args []string) {

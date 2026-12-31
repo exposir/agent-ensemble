@@ -42,7 +42,7 @@ import {
 } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import { NovaSelect } from "./ui/NovaSelect";
-import { Badge, Button, IconButton } from "./ui/primitives";
+import { Badge, Button, IconButton, LivePingDot } from "./ui/primitives";
 
 export function TopBar({
   onToggleInspector,
@@ -240,6 +240,21 @@ export function TopBar({
     ? `整队总计 $${displayCost.toFixed(2)}（${curRun?.mode === "swarm" ? "入口" : "组长"} $${rootOwnCost.toFixed(2)} + ${workerCount} 名成员 $${workerCost.toFixed(2)}）`
     : undefined;
 
+  const projActivity = useMemo(() => {
+    if (!curProj) return { running: 0, pending: 0 };
+    let running = 0;
+    let pending = 0;
+    for (const r of overview.runs || []) {
+      const ownerProjId = (resolveRootRun(overview.runs, r) || r).project_id;
+      if (ownerProjId !== curProj.id) continue;
+      if (isActivelyRunningStatus(r.status)) running++;
+      else if (r.status === "pending") pending++;
+    }
+    return { running, pending };
+  }, [curProj, overview.runs]);
+  const globalRunningCount = overview.stats?.running_runs || 0;
+  const globalPendingCount = overview.stats?.pending_runs || 0;
+
   return (
     <header className="nova-titlebar flex h-[43px] shrink-0 items-center gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-3 select-none">
       {/* Brand + SSE indicator */}
@@ -290,17 +305,17 @@ export function TopBar({
         })}
       </div>
 
-      {/* Active Context Breadcrumb (only this region shrinks; action buttons stay in a shrink-0 sibling) */}
+      {/* Active Context Breadcrumb + single scoped status slot (only this region shrinks) */}
       <div className="flex min-w-0 flex-1 items-center gap-1.5 pl-1">
-        {curProj && (
-          <span className="hidden max-w-[120px] truncate text-[12px] text-[var(--subtle-foreground)] 2xl:inline">
-            {curProj.name}
-          </span>
-        )}
-        {curRun && (
+        {curRun ? (
           <>
             {curProj && (
-              <span className="hidden shrink-0 text-[var(--border-strong)] 2xl:inline">/</span>
+              <>
+                <span className="hidden max-w-[120px] truncate text-[12px] text-[var(--subtle-foreground)] 2xl:inline">
+                  {curProj.name}
+                </span>
+                <span className="hidden shrink-0 text-[var(--border-strong)] 2xl:inline">/</span>
+              </>
             )}
             {teamPeers.length > 1 ? (
               <NovaSelect
@@ -342,11 +357,76 @@ export function TopBar({
                       : undefined
                   }
                 >
+                  {isActivelyRunningStatus(effectiveStatus) && (
+                    <LivePingDot tone="blue" />
+                  )}
                   {effectiveStatusText}
                 </Badge>
               </span>
             )}
           </>
+        ) : curProj ? (
+          <>
+            <span
+              data-testid="topbar-project-name"
+              className="max-w-[180px] truncate text-[12.5px] font-medium text-[var(--foreground)]"
+            >
+              {curProj.name}
+            </span>
+            <span data-testid="topbar-status" className="inline-flex shrink-0">
+              {projActivity.running > 0 ? (
+                <Badge
+                  tone="blue"
+                  title={
+                    projActivity.pending > 0
+                      ? `${curProj.name} 当前 ${projActivity.running} 个 Agent 运行中，${projActivity.pending} 个排队中`
+                      : `${curProj.name} 当前 ${projActivity.running} 个 Agent 运行中`
+                  }
+                >
+                  <LivePingDot tone="blue" />
+                  运行中 ({projActivity.running})
+                </Badge>
+              ) : projActivity.pending > 0 ? (
+                <Badge
+                  tone="amber"
+                  title={`${curProj.name} 当前 ${projActivity.pending} 个任务排队中`}
+                >
+                  排队中 ({projActivity.pending})
+                </Badge>
+              ) : (
+                <Badge tone="neutral" title={`${curProj.name} 当前空闲`}>
+                  空闲
+                </Badge>
+              )}
+            </span>
+          </>
+        ) : (
+          <span data-testid="topbar-status" className="inline-flex shrink-0">
+            {globalRunningCount > 0 ? (
+              <Badge
+                tone="blue"
+                title={
+                  globalPendingCount > 0
+                    ? `全局 ${globalRunningCount} 个 Agent 运行中，${globalPendingCount} 个排队中`
+                    : `全局 ${globalRunningCount} 个 Agent 运行中`
+                }
+              >
+                <LivePingDot tone="blue" />
+                运行中 ({globalRunningCount})
+              </Badge>
+            ) : globalPendingCount > 0 ? (
+              <Badge
+                tone="amber"
+                title={`全局 ${globalPendingCount} 个任务排队中`}
+              >
+                排队中 ({globalPendingCount})
+              </Badge>
+            ) : (
+              <Badge tone="neutral" title="当前无运行中的 Agent">
+                空闲
+              </Badge>
+            )}
+          </span>
         )}
       </div>
 

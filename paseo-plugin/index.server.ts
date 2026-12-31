@@ -1,8 +1,8 @@
 // [INPUT]: 依赖 @getpaseo/plugin/server 的 PluginServerContext、shared/contracts.ts 契约与 server/* 运行时模块
-// [OUTPUT]: 默认导出 contribute，注册设置热更新、10 个 RPC 与 watchEventsSub 订阅并返回清理函数
+// [OUTPUT]: 默认导出 contribute，注册设置热更新、12 个 RPC 与 watchEventsSub 订阅并返回清理函数
 // [POS]: Paseo 插件 Server 运行时入口，把本机 Agent Ensemble daemon 桥接为 Paseo RPC/订阅/通知
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { DEFAULT_ENSEMBLE_URL, createRunRpc, decideApprovalRpc, ensembleSettings, getDiffRpc, getLiveLogRpc, getOverviewRpc, getRunFamilyRpc, runActionRpc, setApprovalModeRpc, startDaemonRpc as startDaemonContract, steerRunRpc, watchEventsSub } from "./shared/contracts.ts";
+import { DEFAULT_ENSEMBLE_URL, createRunRpc, decideApprovalRpc, ensembleSettings, getDiffRpc, getLiveLogRpc, getOverviewRpc, getRunFamilyRpc, renameRunRpc, runActionRpc, scaleSwarmRpc, setApprovalModeRpc, startDaemonRpc as startDaemonContract, steerRunRpc, watchEventsSub } from "./shared/contracts.ts";
 import { EnsembleClient, EnsembleClientError, normalizeEnsembleBaseUrl } from "./server/ensemble-client.ts";
 import { EnsembleEventBridge } from "./server/sse-bridge.ts";
 import { startDaemonRpc as startDaemonControl } from "./server/daemon-control.ts";
@@ -25,7 +25,7 @@ function readSettingsValues(state: unknown): RuntimeSettings | null {
       typeof values.baseUrl === "string" && values.baseUrl.trim()
         ? values.baseUrl
         : DEFAULT_ENSEMBLE_URL,
-    notifyOnDone: typeof values.notifyOnDone === "boolean" ? values.notifyOnDone : true,
+    notifyOnDone: typeof values.notifyOnDone === "boolean" ? values.notifyOnDone : false,
     notifyOnApproval:
       typeof values.notifyOnApproval === "boolean" ? values.notifyOnApproval : true,
   };
@@ -41,7 +41,7 @@ export function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(ensembleSettings);
   const runtime: RuntimeSettings = {
     baseUrl: DEFAULT_ENSEMBLE_URL,
-    notifyOnDone: true,
+    notifyOnDone: false,
     notifyOnApproval: true,
   };
   const client = new EnsembleClient({ baseUrl: DEFAULT_ENSEMBLE_URL });
@@ -158,6 +158,16 @@ export function contribute(server: PluginServerContext) {
   server.handle(runActionRpc, async ({ id, action, message }) => {
     await ready;
     return client.runAction(id, action, message);
+  });
+
+  server.handle(renameRunRpc, async ({ id, label }) => {
+    await ready;
+    return client.renameRun(id, label);
+  });
+
+  server.handle(scaleSwarmRpc, async ({ id, add, target }) => {
+    await ready;
+    return client.scaleSwarm(id, { add, target });
   });
 
   server.handle(decideApprovalRpc, async ({ id, decision, note }) => {

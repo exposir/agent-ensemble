@@ -25,6 +25,7 @@ export function NovaSelect({
   align = "left",
   className,
   menuClassName,
+  testId,
 }: {
   value: string;
   options: NovaSelectOption[];
@@ -36,6 +37,7 @@ export function NovaSelect({
   align?: "left" | "right";
   className?: string;
   menuClassName?: string;
+  testId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -64,6 +66,7 @@ export function NovaSelect({
     <div ref={rootRef} className={cn("relative inline-flex shrink-0", className)}>
       <button
         type="button"
+        data-testid={testId}
         title={title}
         aria-haspopup="listbox"
         aria-expanded={open}

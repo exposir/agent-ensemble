@@ -153,6 +153,45 @@ export function formatConsoleActivitySummary(groups: RunFamilyGroup[]): string {
   return `${activeSessions} 会话待处理`;
 }
 
+export type SidebarBadgeTone = "muted" | "danger" | "warning" | "accent";
+
+export interface SidebarTrailingBadge {
+  label: string;
+  tone: SidebarBadgeTone;
+}
+
+/**
+ * Resolves a compact (<= 6 char) trailing pill for the narrow Paseo left sidebar row so
+ * the Hexagon icon and "Agent Ensemble" title never get crushed or wrap to two lines.
+ * Returns null when idle so the sidebar stays clean.
+ */
+export function resolveSidebarTrailingBadge(
+  overview: OverviewData | null | undefined,
+  online: boolean,
+  isLoading: boolean,
+): SidebarTrailingBadge | null {
+  if (isLoading && !overview) return { label: "…", tone: "muted" };
+  if (!online) return { label: "离线", tone: "danger" };
+  if (!overview) return null;
+
+  const pendingApprovals = overview.approvals.filter((a) => a.status === "pending").length;
+  if (pendingApprovals > 0) return { label: `${pendingApprovals} 待审`, tone: "warning" };
+
+  const groups = groupRunFamilies(overview.runs);
+  let runningAgents = 0;
+  let queuedAgents = 0;
+  let activeSessions = 0;
+  for (const g of groups) {
+    if (g.activeCount > 0) activeSessions++;
+    runningAgents += g.runningCount;
+    queuedAgents += g.queuedCount;
+  }
+  if (runningAgents > 0) return { label: `${runningAgents} 运行`, tone: "accent" };
+  if (queuedAgents > 0) return { label: `${queuedAgents} 排队`, tone: "accent" };
+  if (activeSessions > 0) return { label: `${activeSessions} 进行`, tone: "accent" };
+  return null;
+}
+
 function buildRootRunMap(runs: Run[]): Map<string, Run> {
   const byId = new Map<string, Run>();
   for (const r of runs) byId.set(r.id, r);
@@ -714,7 +753,12 @@ export function isSwarmDeliverSettled(root: Run, children: Run[]): boolean {
 
 export type SwarmDeliverMode = "gateway" | "blackboard";
 
-const VALID_SWARM_WAKE_WORKERS = new Set([1, 2, -1]);
+export const MAX_SWARM_WORKERS = 16;
+
+export interface SwarmWakeOption {
+  value: number;
+  label: string;
+}
 
 export function normalizeSwarmDeliver(value: unknown): SwarmDeliverMode {
   return value === "blackboard" ? "blackboard" : "gateway";
@@ -722,7 +766,50 @@ export function normalizeSwarmDeliver(value: unknown): SwarmDeliverMode {
 
 export function normalizeSwarmWakeWorkers(value: unknown): number {
   const n = typeof value === "number" ? value : Number(value);
-  return VALID_SWARM_WAKE_WORKERS.has(n) ? n : 1;
+  if (!Number.isInteger(n)) return 0;
+  if (n === -1 || (n >= 0 && n <= MAX_SWARM_WORKERS)) return n;
+  return 0;
+}
+
+/**
+ * Builds dynamic wake/scale options from the swarm's depth-1 pool size:
+ * auto (scale by tasks), shrink-wake (1/2), full pool (-1), and scale-up tiers up to 16.
+ */
+export function buildSwarmWakeOptions(poolSize: number, selectedValue?: number): SwarmWakeOption[] {
+  const pool = Math.max(0, Math.min(MAX_SWARM_WORKERS, Math.floor(poolSize)));
+  const opts: SwarmWakeOption[] = [{ value: 0, label: "自动" }];
+  const seen = new Set<number>([0]);
+  const pushOpt = (value: number, label: string) => {
+    if (seen.has(value)) return;
+    seen.add(value);
+    opts.push({ value, label });
+  };
+
+  if (pool >= 1) pushOpt(1, "1人");
+  if (pool >= 2) pushOpt(2, "2人");
+  if (pool > 0) pushOpt(-1, `全队 (${pool}人)`);
+
+  const expandCandidates: number[] = [];
+  if (pool > 0 && pool + 2 <= MAX_SWARM_WORKERS) expandCandidates.push(pool + 2);
+  for (const tier of [4, 6, 8, 12, 16]) {
+    if (tier > pool && tier <= MAX_SWARM_WORKERS) expandCandidates.push(tier);
+  }
+  const uniqueExpand = Array.from(new Set(expandCandidates))
+    .sort((a, b) => a - b)
+    .slice(0, 3);
+  for (const target of uniqueExpand) {
+    pushOpt(target, `扩至 ${target}人`);
+  }
+
+  if (
+    typeof selectedValue === "number" &&
+    selectedValue >= 1 &&
+    selectedValue <= MAX_SWARM_WORKERS &&
+    !seen.has(selectedValue)
+  ) {
+    pushOpt(selectedValue, selectedValue > pool ? `扩至 ${selectedValue}人` : `${selectedValue}人`);
+  }
+  return opts;
 }
 
 export function resolveEffectiveSwarmDeliver(
@@ -734,7 +821,7 @@ export function resolveEffectiveSwarmDeliver(
 }
 
 let rememberedSwarmDeliver: SwarmDeliverMode = "gateway";
-let rememberedSwarmWakeWorkers = 1;
+let rememberedSwarmWakeWorkers = 0;
 
 export function getRememberedSwarmDeliverPrefs(): {
   deliver: SwarmDeliverMode;
@@ -758,7 +845,7 @@ export function rememberSwarmWakeWorkers(wakeWorkers: number): number {
 
 export function resetRememberedSwarmDeliverPrefs(): void {
   rememberedSwarmDeliver = "gateway";
-  rememberedSwarmWakeWorkers = 1;
+  rememberedSwarmWakeWorkers = 0;
 }
 
 export function getSwarmDeliverLabel(deliver: SwarmDeliverMode, settled: boolean): string {

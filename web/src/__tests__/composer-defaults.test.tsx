@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ComposerBar } from "../components/ComposerBar";
+import { buildSwarmWakeOptions } from "../lib/composer-options";
 import {
   isGenericSwarmLabel,
   runDisplayTitle,
@@ -62,7 +63,7 @@ describe("Composer defaults and legacy model migration", () => {
       runMode: "team",
       swarmWorkers: 0,
       swarmDeliver: "gateway",
-      swarmWakeWorkers: 1,
+      swarmWakeWorkers: 0,
       sandboxMode: "",
       topologyPrefs: { ...DEFAULT_TOPOLOGY_PREFS },
       boardScope: "session",
@@ -212,19 +213,38 @@ describe("Composer defaults and legacy model migration", () => {
     });
     const swarmA = mkSwarmRun("run_swarm_a", "蜂群 A");
     const swarmB = mkSwarmRun("run_swarm_b", "蜂群 B");
+    const workerA1: Run = { ...swarmA, id: "run_swarm_a_p1", parent_run_id: swarmA.id, depth: 1, label: "peer-1" };
+    const workerA2: Run = { ...swarmA, id: "run_swarm_a_p2", parent_run_id: swarmA.id, depth: 1, label: "peer-2" };
+    const workerB1: Run = { ...swarmB, id: "run_swarm_b_p1", parent_run_id: swarmB.id, depth: 1, label: "peer-1" };
+    const workerB2: Run = { ...swarmB, id: "run_swarm_b_p2", parent_run_id: swarmB.id, depth: 1, label: "peer-2" };
+    const workerB3: Run = { ...swarmB, id: "run_swarm_b_p3", parent_run_id: swarmB.id, depth: 1, label: "peer-3" };
 
     useEnsembleStore.setState({
       composerMode: "lead",
       selectedRunId: swarmA.id,
       overview: {
         ...useEnsembleStore.getState().overview,
-        runs: [swarmA, swarmB],
+        runs: [swarmA, workerA1, workerA2, swarmB, workerB1, workerB2, workerB3],
       },
     });
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes("/steer") && init?.method === "POST") {
         return { ok: true, status: 200, json: async () => swarmB };
+      }
+      if (String(input).includes("/scale") && init?.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            root: swarmB,
+            woken: [],
+            spawned: [workerB1],
+            cancelled: [],
+            pool_size: 4,
+            active_size: 4,
+          }),
+        };
       }
       return { ok: true, status: 200, json: async () => ({}) };
     });
@@ -235,11 +255,16 @@ describe("Composer defaults and legacy model migration", () => {
     );
 
     fireEvent.click(screen.getByTestId("composer-swarm-deliver-blackboard"));
-    fireEvent.click(screen.getByTestId("composer-swarm-wake-all"));
+    fireEvent.click(screen.getByTestId("composer-swarm-wake-select"));
+    const expandOpt = screen
+      .getAllByRole("option")
+      .find((opt) => opt.textContent?.includes("扩至 6人"));
+    expect(expandOpt).toBeTruthy();
+    fireEvent.click(expandOpt!);
     expect(useEnsembleStore.getState().swarmDeliver).toBe("blackboard");
-    expect(useEnsembleStore.getState().swarmWakeWorkers).toBe(-1);
+    expect(useEnsembleStore.getState().swarmWakeWorkers).toBe(6);
 
-    // Switch to another settled swarm session: previous choice stays intact.
+    // Switch to another settled swarm session: previous choice (6) stays intact.
     useEnsembleStore.setState({ selectedRunId: swarmB.id });
     rerender(<ComposerBar curRun={swarmB} curProj={project} onRefresh={vi.fn()} />);
 
@@ -247,13 +272,10 @@ describe("Composer defaults and legacy model migration", () => {
       "aria-pressed",
       "true",
     );
-    expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(screen.getByTestId("composer-swarm-wake-select")).toHaveTextContent("扩至 6人");
 
     const area = screen.getByPlaceholderText(/投递新任务到共享黑板/);
-    fireEvent.change(area, { target: { value: "全队继续核对边缘场景" } });
+    fireEvent.change(area, { target: { value: "扩容到 6 人并行核对边缘场景" } });
     fireEvent.keyDown(area, { key: "Enter" });
 
     await waitFor(() =>
@@ -265,13 +287,47 @@ describe("Composer defaults and legacy model migration", () => {
       ([u]) => String(u) === "/api/runs/run_swarm_b/steer",
     )!;
     expect(JSON.parse(String((steerCall[1] as RequestInit).body))).toEqual({
-      message: "全队继续核对边缘场景",
+      message: "扩容到 6 人并行核对边缘场景",
       deliver: "blackboard",
-      wake_workers: -1,
+      wake_workers: 6,
     });
+
+    // Live (non-settled) swarm exposes +1 工蜂 & -1 elastic scale controls calling POST /api/runs/{id}/scale
+    const liveRoot: Run = { ...swarmB, status: "idle" };
+    const liveW1: Run = { ...workerB1, status: "running" };
+    const liveW2: Run = { ...workerB2, status: "running" };
+    useEnsembleStore.setState({
+      selectedRunId: liveRoot.id,
+      overview: {
+        ...useEnsembleStore.getState().overview,
+        runs: [liveRoot, liveW1, liveW2, workerB3],
+      },
+    });
+    rerender(<ComposerBar curRun={liveRoot} curProj={project} onRefresh={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("composer-swarm-scale-up"));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u) === "/api/runs/run_swarm_b/scale"),
+      ).toBe(true),
+    );
+    const upCall = fetchMock.mock.calls.find(
+      ([u]) => String(u) === "/api/runs/run_swarm_b/scale",
+    )!;
+    expect(JSON.parse(String((upCall[1] as RequestInit).body))).toEqual({ add: 1 });
+
+    fireEvent.click(screen.getByTestId("composer-swarm-scale-down"));
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.filter(([u]) => String(u) === "/api/runs/run_swarm_b/scale"),
+      ).toHaveLength(2),
+    );
+    const downCall = fetchMock.mock.calls.filter(
+      ([u]) => String(u) === "/api/runs/run_swarm_b/scale",
+    )[1]!;
+    expect(JSON.parse(String((downCall[1] as RequestInit).body))).toEqual({ target: 1 });
   });
 
-  it("persists swarmDeliver and swarmWakeWorkers and normalizes invalid persisted values", () => {
+  it("persists swarmDeliver and swarmWakeWorkers (0..16 and -1) and builds dynamic wake/scale tiers", () => {
     const merge = useEnsembleStore.persist.getOptions().merge!;
     const partialize = useEnsembleStore.persist.getOptions()
       .partialize as unknown as (
@@ -282,17 +338,23 @@ describe("Composer defaults and legacy model migration", () => {
     const persisted = partialize({
       ...current,
       swarmDeliver: "blackboard",
-      swarmWakeWorkers: 2,
+      swarmWakeWorkers: 8,
     });
     expect(persisted.swarmDeliver).toBe("blackboard");
-    expect(persisted.swarmWakeWorkers).toBe(2);
+    expect(persisted.swarmWakeWorkers).toBe(8);
 
     const validMerged = merge(
-      { swarmDeliver: "blackboard", swarmWakeWorkers: -1 },
+      { swarmDeliver: "blackboard", swarmWakeWorkers: 16 },
       current,
     );
     expect(validMerged.swarmDeliver).toBe("blackboard");
-    expect(validMerged.swarmWakeWorkers).toBe(-1);
+    expect(validMerged.swarmWakeWorkers).toBe(16);
+
+    const allMerged = merge(
+      { swarmDeliver: "blackboard", swarmWakeWorkers: -1 },
+      current,
+    );
+    expect(allMerged.swarmWakeWorkers).toBe(-1);
 
     const invalidMerged = merge(
       {
@@ -302,7 +364,7 @@ describe("Composer defaults and legacy model migration", () => {
       current,
     );
     expect(invalidMerged.swarmDeliver).toBe("gateway");
-    expect(invalidMerged.swarmWakeWorkers).toBe(1);
+    expect(invalidMerged.swarmWakeWorkers).toBe(0);
 
     const nanMerged = merge(
       {
@@ -312,7 +374,18 @@ describe("Composer defaults and legacy model migration", () => {
       current,
     );
     expect(nanMerged.swarmDeliver).toBe("gateway");
-    expect(nanMerged.swarmWakeWorkers).toBe(1);
+    expect(nanMerged.swarmWakeWorkers).toBe(0);
+
+    // Dynamic options for 3-peer pool include auto, shrink (1/2), full pool (-1), and scale-up tiers
+    const opts3 = buildSwarmWakeOptions(3);
+    expect(opts3.map((o) => o.value)).toEqual(["0", "1", "2", "-1", "4", "5", "6", "8"]);
+    expect(opts3.find((o) => o.value === "-1")?.label).toBe("全队 (3人)");
+    expect(opts3.find((o) => o.value === "6")?.label).toBe("扩至 6人");
+
+    // Pool at max 16 has no scale-up tiers beyond 16
+    const opts16 = buildSwarmWakeOptions(16);
+    expect(opts16.some((o) => Number(o.value) > 16)).toBe(false);
+    expect(opts16.find((o) => o.value === "-1")?.label).toBe("全队 (16人)");
   });
 
   it("persists sandboxMode, topologyPrefs, boardScope, archivedOpen, and selection while normalizing invalid values and excluding composerDrafts", () => {

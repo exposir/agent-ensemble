@@ -1,8 +1,8 @@
 // [INPUT]: 依赖 react、motion/react、@dnd-kit/sortable、lucide-react、../lib/run-display、../lib/utils、../types 与 ./ui/primitives
 // [OUTPUT]: 导出 SortableWorkspaceItem 工作区可拖拽会话树项组件与 formatRunRowTitle 标题格式化器
-// [POS]: web/src/components 左侧栏的工作区会话树渲染单元，以目录-根会话-子成员三级缩进导轨、字号与语义色区分层级，支持子智能体折叠与终态根会话悬停软归档
+// [POS]: web/src/components 左侧栏的工作区会话树渲染单元，以目录-根会话-子成员三级缩进导轨、字号与语义色区分层级，支持子智能体折叠、行内重命名、右键菜单入口与终态根会话悬停软归档
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronRight,
   GripVertical,
+  Pencil,
   Pin,
   Radar,
 } from "lucide-react";
@@ -84,12 +85,17 @@ export function SortableWorkspaceItem({
   selectedProjId,
   selectedRunId,
   archivingId,
+  renamingRunId,
   onSelectProject,
   onToggleCollapse,
   onTogglePin,
   onSelectRun,
   onSetTeamExpanded,
   onArchiveRun,
+  onStartRenameRun,
+  onCancelRenameRun,
+  onCommitRenameRun,
+  onOpenRunContextMenu,
 }: {
   project: Project;
   color: string;
@@ -103,12 +109,21 @@ export function SortableWorkspaceItem({
   selectedProjId: string | null;
   selectedRunId: string | null;
   archivingId?: string | null;
+  renamingRunId?: string | null;
   onSelectProject: () => void;
   onToggleCollapse: () => void;
   onTogglePin: () => void;
   onSelectRun: (id: string) => void;
   onSetTeamExpanded: (rootRunId: string, expanded: boolean) => void;
   onArchiveRun?: (root: Run) => void;
+  onStartRenameRun?: (root: Run) => void;
+  onCancelRenameRun?: () => void;
+  onCommitRenameRun?: (root: Run, label: string) => Promise<void> | void;
+  onOpenRunContextMenu?: (
+    root: Run,
+    canArchive: boolean,
+    pos: { x: number; y: number },
+  ) => void;
 }) {
   const {
     attributes,
@@ -127,6 +142,44 @@ export function SortableWorkspaceItem({
   const groups = useMemo(() => buildRunTreeGroups(runs), [runs]);
   const hasRuns = groups.length > 0;
   const isProjSelected = !selectedRunId && selectedProjId === project.id;
+
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renameInitial, setRenameInitial] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameComposingRef = useRef(false);
+  const renameDoneRef = useRef(false);
+
+  const activeRenamingRoot = useMemo(
+    () =>
+      renamingRunId
+        ? groups.find((g) => g.root.id === renamingRunId)?.root || null
+        : null,
+    [groups, renamingRunId],
+  );
+
+  useEffect(() => {
+    if (!activeRenamingRoot) return;
+    const initial = runDisplayTitle(activeRenamingRoot);
+    setRenameInitial(initial);
+    setRenameDraft(initial);
+    renameDoneRef.current = false;
+    renameComposingRef.current = false;
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  }, [activeRenamingRoot?.id]);
+
+  const finishRename = (root: Run, commit: boolean) => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    const next = renameDraft.replace(/\s+/g, " ").trim();
+    if (!commit || !next || next === renameInitial.trim()) {
+      onCancelRenameRun?.();
+      return;
+    }
+    void onCommitRenameRun?.(root, next);
+  };
 
   return (
     <div
@@ -245,9 +298,20 @@ export function SortableWorkspaceItem({
                 isTerminalStatus(root.status) &&
                 descendants.every((c) => isTerminalStatus(c.status));
 
+              const isEditing = renamingRunId === root.id;
+
               return (
                 <div key={root.id} className="space-y-0.5">
                   <div
+                    onContextMenu={(e) => {
+                      if (!onOpenRunContextMenu) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenRunContextMenu(root, canArchive, {
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
+                    }}
                     className={cn(
                       "group/run flex h-6.5 w-full items-center gap-1 rounded-[var(--radius-md)] px-1 text-[11.5px] transition-colors",
                       rootActive
@@ -255,42 +319,82 @@ export function SortableWorkspaceItem({
                         : "text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
                     )}
                   >
-                    <button
-                      type="button"
-                      onClick={() => onSelectRun(root.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-                    >
-                      <StatusDot status={effectiveDotStatus} />
-                      {root.mode === "swarm" && (
-                        <span
-                          data-testid="swarm-badge"
-                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
-                        >
-                          蜂群
+                    {isEditing ? (
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <StatusDot status={effectiveDotStatus} />
+                        <input
+                          ref={renameInputRef}
+                          type="text"
+                          data-testid={`rename-input-${root.id}`}
+                          aria-label={`编辑会话标题 ${root.id}`}
+                          value={renameDraft}
+                          maxLength={160}
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onCompositionStart={() => {
+                            renameComposingRef.current = true;
+                          }}
+                          onCompositionEnd={() => {
+                            renameComposingRef.current = false;
+                          }}
+                          onKeyDown={(e) => {
+                            if (
+                              e.nativeEvent.isComposing ||
+                              renameComposingRef.current ||
+                              e.keyCode === 229
+                            ) {
+                              return;
+                            }
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              finishRename(root, true);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              finishRename(root, false);
+                            }
+                          }}
+                          onBlur={() => finishRename(root, true)}
+                          className="h-5.5 min-w-0 flex-1 rounded border border-[var(--blue-border)] bg-[var(--background)] px-1.5 text-[11.5px] font-medium text-[var(--foreground)] outline-none"
+                        />
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onSelectRun(root.id)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                      >
+                        <StatusDot status={effectiveDotStatus} />
+                        {root.mode === "swarm" && (
+                          <span
+                            data-testid="swarm-badge"
+                            className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
+                          >
+                            蜂群
+                          </span>
+                        )}
+                        {activeDescCount > 0 && !isExpanded && (
+                          <span
+                            title={`${activeDescCount} 名子工蜂正在运行`}
+                            className="shrink-0 rounded bg-[var(--blue-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--blue)] tabular"
+                          >
+                            {activeDescCount}运行
+                          </span>
+                        )}
+                        {root.created_by?.startsWith("schedule:") && (
+                          <span
+                            data-testid="autopilot-session-badge"
+                            className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
+                          >
+                            巡航
+                          </span>
+                        )}
+                        <span className="min-w-0 flex-1 truncate">
+                          {rootTitle}
                         </span>
-                      )}
-                      {activeDescCount > 0 && !isExpanded && (
-                        <span
-                          title={`${activeDescCount} 名子工蜂正在运行`}
-                          className="shrink-0 rounded bg-[var(--blue-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--blue)] tabular"
-                        >
-                          {activeDescCount}运行
-                        </span>
-                      )}
-                      {root.created_by?.startsWith("schedule:") && (
-                        <span
-                          data-testid="autopilot-session-badge"
-                          className="shrink-0 rounded bg-[var(--green-bg)] px-1 py-0.2 font-mono text-[9px] font-semibold text-[var(--green)]"
-                        >
-                          巡航
-                        </span>
-                      )}
-                      <span className="min-w-0 flex-1 truncate">
-                        {rootTitle}
-                      </span>
-                    </button>
+                      </button>
+                    )}
 
-                    {childCount > 0 &&
+                    {!isEditing &&
+                      childCount > 0 &&
                       (hideSubagents ? (
                         <span
                           title={`已隐藏 ${childCount} 个子智能体`}
@@ -330,7 +434,23 @@ export function SortableWorkspaceItem({
                         </button>
                       ))}
 
-                    {canArchive && (
+                    {!isEditing && onStartRenameRun && (
+                      <button
+                        type="button"
+                        data-testid={`rename-run-${root.id}`}
+                        title="重命名会话"
+                        aria-label={`重命名会话 ${root.id}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onStartRenameRun(root);
+                        }}
+                        className="grid h-5 w-5 shrink-0 cursor-pointer place-items-center rounded text-[var(--subtle-foreground)] opacity-0 transition-all hover:bg-[var(--surface)] hover:text-[var(--foreground)] focus-visible:opacity-100 group-hover/run:opacity-100"
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                    )}
+
+                    {!isEditing && canArchive && (
                       <button
                         type="button"
                         data-testid={`archive-run-${root.id}`}
@@ -347,9 +467,11 @@ export function SortableWorkspaceItem({
                       </button>
                     )}
 
-                    <span className="shrink-0 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
-                      {relTime(root.updated_at || root.created_at)}
-                    </span>
+                    {!isEditing && (
+                      <span className="shrink-0 font-mono text-[10.5px] text-[var(--subtle-foreground)] tabular">
+                        {relTime(root.updated_at || root.created_at)}
+                      </span>
+                    )}
                   </div>
 
                   <AnimatePresence initial={false}>

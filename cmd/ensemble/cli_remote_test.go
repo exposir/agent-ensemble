@@ -402,3 +402,74 @@ func TestBuildPSTeamsCrossRepoChildrenStayUnderRootProject(t *testing.T) {
 		t.Fatalf("expected 0 ghost teams under cloudflare-page, got %+v", cfTeams)
 	}
 }
+
+func TestRemoteCLIRenameSession(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "rename-cli", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := st.CreateRun(ctx, store.Run{
+		ProjectID: proj.ID, Depth: 0, Mode: store.RunModeTeam,
+		Label: "old-title", Goal: "original goal", Status: store.RunDone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origUpdatedAt := run.UpdatedAt
+	time.Sleep(15 * time.Millisecond)
+
+	cmdRename(ctx, st, []string{run.ID, "新会话标题", "V2"})
+	got, err := st.GetRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Label != "新会话标题 V2" {
+		t.Fatalf("label = %q, want %q", got.Label, "新会话标题 V2")
+	}
+	if !got.UpdatedAt.Equal(origUpdatedAt) {
+		t.Fatalf("cmdRename must not modify updated_at: got %v, want %v", got.UpdatedAt, origUpdatedAt)
+	}
+}
+
+func TestRemoteCLISwarmScale(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, store.Project{Name: "scale-cli", Path: t.TempDir(), SandboxMode: store.SandboxNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, _, _, err := st.CreateSwarm(ctx, store.SwarmRequest{
+		ProjectID: proj.ID, Goal: "scale cli test", Workers: 2, SandboxMode: store.SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if err := runSwarmScale(ctx, st, []string{root.ID, "--add", "2"}, &buf); err != nil {
+		t.Fatalf("runSwarmScale --add failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "pool=4 active=4") {
+		t.Fatalf("unexpected scale-up CLI output: %s", buf.String())
+	}
+
+	buf.Reset()
+	if err := runSwarmScale(ctx, st, []string{root.ID, "--target", "2"}, &buf); err != nil {
+		t.Fatalf("runSwarmScale --target down failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "pool=4 active=2") || !strings.Contains(buf.String(), "cancelled=2") {
+		t.Fatalf("unexpected scale-down CLI output: %s", buf.String())
+	}
+}

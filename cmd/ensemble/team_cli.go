@@ -763,19 +763,33 @@ func runSwarmPost(ctx context.Context, st *store.Store, args []string, out io.Wr
 		return err
 	}
 	daemon.NotifyDaemonSocket(st.HomeDir())
+	reopenedCnt, spawnedCnt := 0, 0
 	names := make([]string, 0, len(wokenRuns))
 	for _, w := range wokenRuns {
-		if strings.TrimSpace(w.Label) != "" {
-			names = append(names, fmt.Sprintf("%s(%s)", w.Label, w.ID))
+		isNew := w.Status == store.RunPending && len(w.Turns) <= 1
+		if isNew {
+			spawnedCnt++
 		} else {
-			names = append(names, w.ID)
+			reopenedCnt++
 		}
+		tag := w.ID
+		if strings.TrimSpace(w.Label) != "" {
+			tag = fmt.Sprintf("%s(%s)", w.Label, w.ID)
+		}
+		if isNew {
+			tag += "[new]"
+		}
+		names = append(names, tag)
 	}
 	suffix := ""
 	if len(names) > 0 {
 		suffix = " [" + strings.Join(names, ", ") + "]"
 	}
-	fmt.Fprintf(out, "Posted follow-up wave to swarm %s blackboard (%d high-priority task(s), reopened %d warm worker(s)%s):\n", caller.ID, len(tasks), len(wokenRuns), suffix)
+	workerSummary := fmt.Sprintf("reopened %d warm worker(s)", reopenedCnt)
+	if spawnedCnt > 0 {
+		workerSummary += fmt.Sprintf(", spawned %d new worker(s)", spawnedCnt)
+	}
+	fmt.Fprintf(out, "Posted follow-up wave to swarm %s blackboard (%d high-priority task(s), %s%s):\n", caller.ID, len(tasks), workerSummary, suffix)
 	for _, t := range tasks {
 		fmt.Fprintf(out, "- %s [prio=%d] %s\n", t.ID, t.Priority, t.Title)
 	}

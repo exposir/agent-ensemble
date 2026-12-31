@@ -588,7 +588,7 @@ export const useEnsembleStore = create<EnsembleState>()(
       runMode: "team",
       swarmWorkers: 0,
       swarmDeliver: "gateway",
-      swarmWakeWorkers: 1,
+      swarmWakeWorkers: 0,
       agentCli: "",
       model: "",
       composerModelVersion: 2,

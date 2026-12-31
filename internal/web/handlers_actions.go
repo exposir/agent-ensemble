@@ -1,5 +1,5 @@
 // [INPUT]: 依赖同包 Server、internal/store、internal/daemon、internal/runner、internal/sandbox 与标准库 net/http
-// [OUTPUT]: 提供工作区常驻总管派发（POST /api/projects/{id}/chief）、会话动作（详情含 family 聚合、live、diff、priority、archive、close、retry-failed、steer、cancel、land、clean）及任务池、黑板、STATE.md、定时调度路由
+// [OUTPUT]: 提供工作区常驻总管派发（POST /api/projects/{id}/chief）、会话动作（详情含 family 聚合、live、diff、priority、rename、archive、close、retry-failed、steer、scale、cancel、land、clean）及任务池、黑板、STATE.md、定时调度路由
 // [POS]: internal/web 的实体操作与变更路由层，写操作完成后推送结构化 SSE 增量帧并唤醒守护进程
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 package web
@@ -214,6 +214,32 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 			"archived": archived,
 			"affected": affected,
 		})
+	case "rename":
+		var req struct {
+			Label string `json:"label"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		updated, err := s.store.RenameRun(ctx, id, req.Label)
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, store.ErrNotFound) {
+				code = http.StatusNotFound
+			}
+			writeJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		slim := store.CompactRunForOverview(updated)
+		s.publishEvent(daemon.Event{
+			Type:      "run.updated",
+			ProjectID: updated.ProjectID,
+			RefID:     updated.ID,
+			Message:   "Renamed " + updated.ID,
+			Run:       &slim,
+		})
+		writeJSON(w, http.StatusOK, updated)
 	case "priority":
 		var req struct {
 			Priority int `json:"priority"`
@@ -311,71 +337,9 @@ func (s *Server) handleRunAction(w http.ResponseWriter, r *http.Request) {
 		s.notifyDaemon()
 		writeJSON(w, http.StatusOK, map[string]any{"retried": len(woken), "runs": woken})
 	case "steer":
-		var req struct {
-			Message     string   `json:"message"`
-			Deliver     string   `json:"deliver"`
-			WakeWorkers int      `json:"wake_workers"`
-			TargetPeers []string `json:"target_peers"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		deliver := strings.ToLower(strings.TrimSpace(req.Deliver))
-		var (
-			out        store.Run
-			queued     bool
-			wokenCount int
-		)
-		switch deliver {
-		case "", "gateway":
-			var err error
-			out, queued, err = s.store.SteerOrQueueRun(ctx, id, "human", req.Message)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
-			}
-		case "blackboard":
-			var (
-				wokenRuns []store.Run
-				err       error
-			)
-			out, _, wokenRuns, err = s.store.PostSwarmFollowupWaveWithOptions(ctx, id, "human", req.Message, store.SwarmFollowupOptions{
-				RequireSettled: false,
-				WakeWorkers:    req.WakeWorkers,
-				TargetPeers:    req.TargetPeers,
-			})
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
-			}
-			wokenCount = len(wokenRuns)
-		default:
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid deliver %q (expected gateway|blackboard)", req.Deliver)})
-			return
-		}
-		slim := store.CompactRunForOverview(out)
-		evMsg := "Steered " + out.ID
-		switch {
-		case deliver == "blackboard":
-			if wokenCount > 0 {
-				evMsg = fmt.Sprintf("Posted follow-up to swarm blackboard %s (reopened %d worker(s))", out.ID, wokenCount)
-			} else {
-				evMsg = "Posted follow-up to swarm blackboard " + out.ID
-			}
-		case queued:
-			evMsg = "Queued follow-up to active Lead mailbox " + out.ID
-			w.Header().Set("X-Ensemble-Queued", "1")
-		}
-		s.publishEvent(daemon.Event{
-			Type:      "run.created",
-			ProjectID: out.ProjectID,
-			RefID:     out.ID,
-			Message:   evMsg,
-			Run:       &slim,
-		})
-		s.notifyDaemon()
-		writeJSON(w, http.StatusOK, out)
+		s.handleRunSteer(w, r, id)
+	case "scale":
+		s.handleRunScale(w, r, id)
 	case "cancel":
 		if s.daemon != nil {
 			if err := s.daemon.CancelRun(ctx, id); err != nil {

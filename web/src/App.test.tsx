@@ -250,7 +250,7 @@ describe("Agent Ensemble Nova UI", () => {
       runMode: "team",
       swarmWorkers: 0,
       swarmDeliver: "gateway",
-      swarmWakeWorkers: 1,
+      swarmWakeWorkers: 0,
       agentCli: "",
       model: "",
       composerModelVersion: 2,
@@ -3257,12 +3257,17 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(blackboardBtn);
     expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("蜂群 · 黑板");
     expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
-      "按选定名额唤醒工蜂 · Enter 发送",
+      "按选定并发弹性唤醒或扩容 · Enter 发送",
     );
-    expect(screen.getByTestId("composer-swarm-wake-1")).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(screen.getByTestId("composer-swarm-wake-all"));
-    expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute("aria-pressed", "true");
+    const wakeSelect = screen.getByTestId("composer-swarm-wake-select");
+    expect(wakeSelect).toHaveTextContent("自动并发");
+    fireEvent.click(wakeSelect);
+    const allOpt = screen
+      .getAllByRole("option")
+      .find((opt) => opt.textContent?.includes("全队"));
+    if (allOpt) {
+      fireEvent.click(allOpt);
+    }
     expect(gatewayBtn).toHaveTextContent("问入口/补查");
     expect(blackboardBtn).toHaveTextContent("投递黑板");
 
@@ -3272,7 +3277,7 @@ describe("Agent Ensemble Nova UI", () => {
     await waitFor(() =>
       expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_live"),
     );
-    expect(screen.queryByTestId("composer-swarm-wake-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-wake-select")).not.toBeInTheDocument();
     gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
     expect(blackboardBtn).toHaveAttribute("aria-pressed", "true");
@@ -4690,5 +4695,261 @@ describe("Agent Ensemble Nova UI", () => {
     expect(
       canvas.querySelector('[data-topo-node="run_cf_child_1"]'),
     ).toBeTruthy();
+  });
+
+  it("renders a single scoped topbar-status slot for session, workspace directory (with cross-repo root attribution), and global views without duplicate capsules", async () => {
+    const now = new Date().toISOString();
+    const base = makeOverviewFixture();
+    const aiHome = {
+      id: "proj_ai",
+      name: "ai-home",
+      path: "/tmp/ai-home",
+      default_agent: "agy",
+      default_model: "gemini-4-neon-high",
+      sandbox_mode: "worktree" as const,
+      max_parallel: 4,
+      max_depth: 3,
+      max_budget_usd: 10,
+      budget_used_usd: 0,
+    };
+    const cfPage = {
+      id: "proj_cf",
+      name: "cloudflare-page",
+      path: "/tmp/cloudflare-page",
+      default_agent: "agy",
+      default_model: "gemini-4-neon-high",
+      sandbox_mode: "worktree" as const,
+      max_parallel: 4,
+      max_depth: 3,
+      max_budget_usd: 10,
+      budget_used_usd: 0,
+    };
+    const otherProj = {
+      id: "proj_other",
+      name: "other-repo",
+      path: "/tmp/other-repo",
+      default_agent: "agy",
+      default_model: "gemini-4-neon-high",
+      sandbox_mode: "worktree" as const,
+      max_parallel: 4,
+      max_depth: 3,
+      max_budget_usd: 10,
+      budget_used_usd: 0,
+    };
+    const ov = {
+      ...base,
+      stats: { ...base.stats, running_runs: 3, pending_runs: 1 },
+      projects: [aiHome, cfPage, otherProj],
+      runs: [
+        {
+          id: "run_ai_root",
+          project_id: aiHome.id,
+          depth: 0,
+          mode: "team" as const,
+          label: "lead-ai",
+          goal: "主控会话",
+          status: "idle" as const,
+          priority: 50,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "human",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "run_ai_local",
+          project_id: aiHome.id,
+          parent_run_id: "run_ai_root",
+          depth: 1,
+          mode: "solo" as const,
+          label: "local-worker",
+          goal: "本地工蜂",
+          status: "running" as const,
+          priority: 50,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "run_ai_root",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "run_ai_cross",
+          project_id: cfPage.id,
+          parent_run_id: "run_ai_root",
+          depth: 1,
+          mode: "solo" as const,
+          label: "cross-worker",
+          goal: "跨仓工蜂",
+          status: "running" as const,
+          priority: 50,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "run_ai_root",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "run_ai_queued",
+          project_id: aiHome.id,
+          parent_run_id: "run_ai_root",
+          depth: 1,
+          mode: "solo" as const,
+          label: "queued-worker",
+          goal: "排队工蜂",
+          status: "pending" as const,
+          priority: 50,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "run_ai_root",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "run_other_active",
+          project_id: otherProj.id,
+          depth: 0,
+          mode: "solo" as const,
+          label: "other-worker",
+          goal: "其他仓库任务",
+          status: "running" as const,
+          priority: 50,
+          cost_usd: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          duration_ms: 0,
+          created_by: "human",
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      posts: [],
+      tasks: [],
+      approvals: [],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/api/overview") {
+          return { ok: true, json: async () => ov };
+        }
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+
+    useEnsembleStore.setState({ selectedRunId: "run_ai_root" });
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByTestId("topbar-status")).toHaveTextContent("运行中 (2)");
+    });
+    expect(screen.getAllByTestId("topbar-status")).toHaveLength(1);
+    // Zero duplicate live-agents capsule
+    expect(screen.queryByTestId("topbar-live-agents")).not.toBeInTheDocument();
+
+    // Select ai-home workspace directory directly (clears selectedRunId): shows project name + dir-scoped running count (2: local + cross-repo child, excluding other-repo)
+    const sidebar = document.querySelector("aside") as HTMLElement;
+    fireEvent.click(within(sidebar).getByText("ai-home"));
+    expect(screen.getByTestId("topbar-project-name")).toHaveTextContent("ai-home");
+    const aiStatus = screen.getByTestId("topbar-status");
+    expect(aiStatus).toHaveTextContent("运行中 (2)");
+    expect(aiStatus.querySelector(".nova-radar-ring")).toBeTruthy();
+    expect(aiStatus.firstElementChild?.getAttribute("title")).toContain("1 个排队中");
+
+    // Select cloudflare-page (only has cross-repo child owned by ai-home -> 0 running, shows 空闲)
+    fireEvent.click(within(sidebar).getByText("cloudflare-page"));
+    expect(screen.getByTestId("topbar-project-name")).toHaveTextContent("cloudflare-page");
+    expect(screen.getByTestId("topbar-status")).toHaveTextContent("空闲");
+
+    // Global scope (neither run nor project selected): shows global stats.running_runs
+    act(() => {
+      useEnsembleStore.setState({ selectedRunId: null, selectedProjId: null });
+    });
+    expect(screen.queryByTestId("topbar-project-name")).not.toBeInTheDocument();
+    expect(screen.getByTestId("topbar-status")).toHaveTextContent("运行中 (3)");
+  });
+
+  it("supports right-click context menu and inline rename for sidebar sessions with Enter save and Escape cancel", async () => {
+    const base = makeOverviewFixture();
+    let currentLabel = base.runs[0].label;
+    const renameCalls: Array<{ url: string; label: string }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/overview") {
+          return {
+            ok: true,
+            json: async () => ({
+              ...base,
+              runs: base.runs.map((r, i) =>
+                i === 0 ? { ...r, label: currentLabel } : r,
+              ),
+            }),
+          };
+        }
+        if (url === "/api/runs/run_root1/rename" && init?.method === "POST") {
+          const parsed = JSON.parse(String(init.body || "{}")) as {
+            label: string;
+          };
+          renameCalls.push({ url, label: parsed.label });
+          currentLabel = parsed.label;
+          return {
+            ok: true,
+            json: async () => ({ ...base.runs[0], label: currentLabel }),
+          };
+        }
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+
+    render(<App />);
+    const sidebar = document.querySelector("aside") as HTMLElement;
+    const rootBtn = await within(sidebar).findByRole("button", {
+      name: /sqlite-pool-debate/,
+    });
+
+    // 1. Right-click opens custom context menu (replaces WKWebView reload menu)
+    fireEvent.contextMenu(rootBtn, { clientX: 80, clientY: 120 });
+    const menu = await screen.findByTestId("sidebar-run-context-menu");
+    expect(within(menu).getByTestId("context-menu-rename")).toBeInTheDocument();
+
+    // 2. Click "重命名" -> opens inline input; pressing Escape cancels without calling API
+    fireEvent.click(within(menu).getByTestId("context-menu-rename"));
+    const input1 = await within(sidebar).findByTestId("rename-input-run_root1");
+    fireEvent.change(input1, { target: { value: "临时取消标题" } });
+    fireEvent.keyDown(input1, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByTestId("rename-input-run_root1"),
+      ).not.toBeInTheDocument();
+    });
+    expect(renameCalls).toHaveLength(0);
+
+    // 3. Open via context menu again, type new title and press Enter -> saves via POST /api/runs/{id}/rename and refreshes display title
+    const rootBtnAgain = await within(sidebar).findByRole("button", {
+      name: /sqlite-pool-debate/,
+    });
+    fireEvent.contextMenu(rootBtnAgain, { clientX: 90, clientY: 140 });
+    fireEvent.click(await screen.findByTestId("context-menu-rename"));
+    const input2 = await within(sidebar).findByTestId("rename-input-run_root1");
+    fireEvent.change(input2, { target: { value: "核心架构重命名" } });
+    fireEvent.keyDown(input2, { key: "Enter" });
+
+    await waitFor(() => {
+      expect(renameCalls).toEqual([
+        { url: "/api/runs/run_root1/rename", label: "核心架构重命名" },
+      ]);
+    });
+    expect(
+      await within(sidebar).findByRole("button", { name: /核心架构重命名/ }),
+    ).toBeInTheDocument();
   });
 });

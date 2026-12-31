@@ -65,7 +65,7 @@ export const ensembleSettings = defineSettings({
   version: 1,
   schema: z.object({
     baseUrl: z.string().default(DEFAULT_ENSEMBLE_URL),
-    notifyOnDone: z.boolean().default(true),
+    notifyOnDone: z.boolean().default(false),
     notifyOnApproval: z.boolean().default(true),
   }),
 });
@@ -324,6 +324,40 @@ export const runActionRpc = defineRpc({
     ok: z.boolean(),
     summary: z.string(),
   }),
+});
+
+export const renameRunRpc = defineRpc({
+  name: "ensemble.runs.rename",
+  input: z.object({
+    id: z.string().min(1),
+    label: z.string().min(1),
+  }),
+  output: z.object({
+    run: RunSchema,
+  }),
+});
+
+export const SwarmScaleResultSchema = z
+  .object({
+    root: RunSchema,
+    woken: nullishArray(RunSchema),
+    spawned: nullishArray(RunSchema),
+    cancelled: nullishArray(RunSchema),
+    pool_size: z.number().default(0),
+    active_size: z.number().default(0),
+  })
+  .passthrough();
+
+export type SwarmScaleResult = z.infer<typeof SwarmScaleResultSchema>;
+
+export const scaleSwarmRpc = defineRpc({
+  name: "ensemble.runs.scale",
+  input: z.object({
+    id: z.string().min(1),
+    add: z.number().int().min(1).max(16).optional(),
+    target: z.number().int().min(1).max(16).optional(),
+  }),
+  output: SwarmScaleResultSchema,
 });
 
 export const decideApprovalRpc = defineRpc({

@@ -519,3 +519,155 @@ func TestPostSwarmFollowupWaveSelectiveWorkersAndPeerTargeting(t *testing.T) {
 		t.Fatalf("mid-wave drop must keep peer-1 done, got %s", w0.Status)
 	}
 }
+
+func TestSwarmFollowupElasticScaleUpDownAndAuto(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	proj, err := st.UpsertProject(ctx, Project{Name: "elastic", Path: t.TempDir(), SandboxMode: SandboxNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Shrink-wake on 4-worker pool (WakeWorkers=1 wakes 1, suppresses 3 in delivered_to_json)
+	root4, workers4, _, err := st.CreateSwarm(ctx, SwarmRequest{
+		ProjectID: proj.ID, Goal: "initial 4-peer mission", Workers: 4, SandboxMode: SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.UpdateRunStatus(ctx, root4.ID, RunDone, "", "", "v1", "", 0, 0)
+	for _, w := range workers4 {
+		_ = st.UpdateRunStatus(ctx, w.ID, RunDone, "", "", "ok", "", 0, 0)
+	}
+	_, _, woken1, err := st.PostSwarmFollowupWaveWithOptions(ctx, root4.ID, "human", "small check", SwarmFollowupOptions{
+		RequireSettled: true,
+		WakeWorkers:    1,
+	})
+	if err != nil || len(woken1) != 1 {
+		t.Fatalf("shrink-wake expected 1 woken worker, got %d err=%v", len(woken1), err)
+	}
+	posts4, _ := st.ListTeamPosts(ctx, root4.ID)
+	lastPost4 := posts4[len(posts4)-1]
+	suppressedCnt := 0
+	for _, w := range workers4 {
+		if w.ID == woken1[0].ID {
+			continue
+		}
+		for _, d := range lastPost4.DeliveredTo {
+			if d == w.ID {
+				suppressedCnt++
+			}
+		}
+	}
+	if suppressedCnt != 3 {
+		t.Fatalf("expected 3 sleeping peers suppressed in delivered_to_json, got %d (%v)", suppressedCnt, lastPost4.DeliveredTo)
+	}
+
+	// Case 2: Scale-up wave on 3-worker pool with renamed peer + cap at 16 + pre-suppressed followup broadcast
+	root3, workers3, _, err := st.CreateSwarm(ctx, SwarmRequest{
+		ProjectID: proj.ID, Goal: "initial 3-peer mission", Workers: 3, SandboxMode: SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rename peer-2 to a custom title and verify new peer labels still increment past max peer-3 -> peer-4, peer-5.
+	if _, err := st.RenameRun(ctx, workers3[1].ID, "custom-analyst"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.UpdateRunStatus(ctx, root3.ID, RunDone, "", "", "v1", "", 0, 0)
+	for _, w := range workers3 {
+		_ = st.UpdateRunStatus(ctx, w.ID, RunDone, "", "", "ok", "", 0, 0)
+	}
+
+	updatedRoot3, _, activated5, err := st.PostSwarmFollowupWaveWithOptions(ctx, root3.ID, "human", "expand to 5", SwarmFollowupOptions{
+		RequireSettled: true,
+		WakeWorkers:    5,
+	})
+	if err != nil {
+		t.Fatalf("scale-up wave failed: %v", err)
+	}
+	if len(activated5) != 5 {
+		t.Fatalf("expected 5 activated workers (3 warm + 2 spawned), got %d", len(activated5))
+	}
+	if updatedRoot3.Label != "无组长蜂群 (5工蜂)" {
+		t.Fatalf("expected generic root label synced to 5 workers, got %q", updatedRoot3.Label)
+	}
+	var spawnedLabels []string
+	var spawnedIDs []string
+	for _, r := range activated5 {
+		if r.Status == RunPending {
+			spawnedLabels = append(spawnedLabels, r.Label)
+			spawnedIDs = append(spawnedIDs, r.ID)
+		}
+	}
+	if len(spawnedLabels) != 2 || spawnedLabels[0] != "peer-4" || spawnedLabels[1] != "peer-5" {
+		t.Fatalf("unexpected spawned peer labels: %v", spawnedLabels)
+	}
+	// Newly spawned peers must be pre-marked in the followup post's delivered_to_json so they are not double-woken.
+	posts3, _ := st.ListTeamPosts(ctx, root3.ID)
+	lastPost3 := posts3[len(posts3)-1]
+	for _, sid := range spawnedIDs {
+		found := false
+		for _, d := range lastPost3.DeliveredTo {
+			if d == sid {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("spawned peer %s missing from followup delivered_to_json %v", sid, lastPost3.DeliveredTo)
+		}
+	}
+
+	// Custom user-renamed root label must NOT be overwritten on subsequent scale-up, and total pool caps at 16.
+	if _, err := st.RenameRun(ctx, root3.ID, "用户自定义蜂群名"); err != nil {
+		t.Fatal(err)
+	}
+	scaleCap, err := st.ScaleSwarmWorkers(ctx, root3.ID, 30, 0)
+	if err != nil {
+		t.Fatalf("ScaleSwarmWorkers cap test failed: %v", err)
+	}
+	if scaleCap.PoolSize != MaxSwarmWorkers || len(scaleCap.Spawned) != 11 {
+		t.Fatalf("expected pool capped at %d (+11 spawned), got pool=%d spawned=%d", MaxSwarmWorkers, scaleCap.PoolSize, len(scaleCap.Spawned))
+	}
+	if scaleCap.Root.Label != "用户自定义蜂群名" {
+		t.Fatalf("custom root label must be preserved on scale-up, got %q", scaleCap.Root.Label)
+	}
+
+	// Case 3: Auto elastic (WakeWorkers=0): 3-worker pool -> 1 task wakes 1; 5 tasks wakes 3 + spawns 2 = 5.
+	rootAuto, workersAuto, _, err := st.CreateSwarm(ctx, SwarmRequest{
+		ProjectID: proj.ID, Goal: "auto elastic", Workers: 3, SandboxMode: SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.UpdateRunStatus(ctx, rootAuto.ID, RunDone, "", "", "v1", "", 0, 0)
+	for _, w := range workersAuto {
+		_ = st.UpdateRunStatus(ctx, w.ID, RunDone, "", "", "ok", "", 0, 0)
+	}
+	_, auto1Tasks, auto1, err := st.PostSwarmFollowupWaveWithOptions(ctx, rootAuto.ID, "human", "single narrow check", SwarmFollowupOptions{
+		RequireSettled: true,
+		WakeWorkers:    0,
+	})
+	if err != nil || len(auto1) != 1 {
+		t.Fatalf("auto 1-task wave expected 1 woken worker, got %d err=%v", len(auto1), err)
+	}
+	for _, tk := range auto1Tasks {
+		_, _ = st.CompleteTeamTask(ctx, tk.ID, TaskDone, "done")
+	}
+	_ = st.UpdateRunStatus(ctx, rootAuto.ID, RunDone, "", "", "v2", "", 0, 0)
+	_ = st.UpdateRunStatus(ctx, auto1[0].ID, RunDone, "", "", "ok2", "", 0, 0)
+	_, _, auto5, err := st.PostSwarmFollowupWaveWithOptions(ctx, rootAuto.ID, "human", "broad 5-slice audit", SwarmFollowupOptions{
+		ExtraTasks:     []string{"slice 1", "slice 2", "slice 3", "slice 4", "slice 5"},
+		RequireSettled: true,
+		WakeWorkers:    0,
+	})
+	if err != nil || len(auto5) != 5 {
+		t.Fatalf("auto 5-task wave on 3-peer pool expected 5 activated workers (3 warm + 2 spawned), got %d err=%v", len(auto5), err)
+	}
+}
