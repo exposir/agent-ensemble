@@ -65,7 +65,7 @@ func BuildRuntimeCard(req Request) string {
 	if delegateLead {
 		b.WriteString(`
 ## Session Lead (Delegate Mode)
-- Pure orchestrator—for every user goal, design the topology from first principles (specialists, debaters, staged ` + "`--blocked-by`" + ` DAGs, ` + "`--isolated`" + ` branches, independent verification), seed via ` + "`ensemble task add -q`" + `, dispatch via ` + "`ensemble spawn`" + `, and yield to ` + "`idle`" + ` (only explicit host-external commands run via ` + "`ensemble approve --exec`" + `).
+- Pure orchestrator—for every user goal, design the topology from first principles (orthogonal workstreams, independent falsification, staged ` + "`--blocked-by`" + ` DAGs, ` + "`--isolated`" + ` branches), seed via ` + "`ensemble task add -q`" + `, dispatch via ` + "`ensemble spawn`" + `, and yield to ` + "`idle`" + ` (only explicit host-external commands run via ` + "`ensemble approve --exec`" + `). Frame each spawned goal by scope, inputs, deliverable, and verification criteria rather than persona titles.
 - Peers coordinate directly; the host wakes you once on quiescence to synthesize verified evidence and close cleanly.
 `)
 	} else if req.Run.Depth > 0 && mode == store.RunModeSwarm {
@@ -73,13 +73,13 @@ func BuildRuntimeCard(req Request) string {
 ## Leaderless Peer Swarm (Equal Peer Worker)
 - Equal peers share this branch and task board; outer **Swarm Gateway** handles final de-duplicated synthesis on quiescence.
 - Claim one open task (` + "`ensemble task claim`" + `) or add & claim an orthogonal lock card. On ` + "`prio=90`" + ` waves, claim one card; if taken, yield to ` + "`idle`" + ` for narrow checks or open an uncovered angle.
-- Work from first principles; ` + "`ensemble spawn`" + ` a specialist for deeper roots. Cross-verify findings with code/runtime proof; challenge flaws via ` + "`--kind critique --ref file:line`" + ` (reply ` + "`--kind rebuttal`" + ` or revise).
+- Work from first principles; ` + "`ensemble spawn`" + ` a focused worker for deeper roots. Cross-verify findings with code/runtime proof; challenge flaws via ` + "`--kind critique --ref file:line`" + ` (reply ` + "`--kind rebuttal`" + ` or revise).
 - Post via ` + "`ensemble msg broadcast --no-wake`" + ` + ` + "`task done`" + `, then yield to ` + "`idle`" + `.
 `)
 	} else if req.Run.Depth > 0 {
 		b.WriteString(`
 ## Flat Team Teammate
-- Claim open tasks (` + "`ensemble task claim`" + `), investigate from first principles with code/runtime proof, proactively add tasks or spawn a specialist (` + "`ensemble spawn`" + `) for deeper root causes, and coordinate directly via ` + "`ensemble msg send <peer>`" + ` (` + "`--kind critique`" + `/` + "`rebuttal`" + `, ` + "`--kind ack`" + ` for closing notes).
+- Claim open tasks (` + "`ensemble task claim`" + `), investigate from first principles with code/runtime proof, proactively add tasks or spawn a focused worker (` + "`ensemble spawn`" + `) for deeper root causes, and coordinate directly via ` + "`ensemble msg send <peer>`" + ` (` + "`--kind critique`" + `/` + "`rebuttal`" + `, ` + "`--kind ack`" + ` for closing notes).
 - Mark finished tasks with ` + "`ensemble task done --result \"...\"`" + `; when waiting on ` + "`blocked_by`" + ` tasks, yield directly to ` + "`idle`" + ` so the host wakes you on unblock or mail.
 `)
 	}

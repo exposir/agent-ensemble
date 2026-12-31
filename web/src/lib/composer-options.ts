@@ -16,15 +16,15 @@ const SWARM_DELIVER_COPY = {
   gateway: {
     label: "只读问入口",
     activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
-    hint: "只读问入口 · 不打断运行中工蜂 · Enter 发送",
-    banner: "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
+    hint: "不打断工蜂 · Enter 发送",
+    placeholder: "向入口追问…",
     toast: "已向蜂群入口代理发送只读查询（未打断运行中工蜂）",
   },
   blackboard: {
     label: "投递黑板",
     activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-    hint: "投递共享黑板 · 运行中工蜂自由认领，不额外唤醒休眠工蜂 · Enter 发送",
-    banner: "向共享黑板投递新任务（运行中工蜂自由认领）",
+    hint: "工蜂自由认领 · Enter 发送",
+    placeholder: "投递新任务到共享黑板…",
     toast: "已投递到蜂群共享黑板",
   },
 };
@@ -32,16 +32,16 @@ const SWARM_DELIVER_COPY = {
 const SWARM_SETTLED_GATEWAY_COPY = {
   label: "问入口/补查",
   activeClass: "bg-[var(--green-bg)] text-[var(--green)]",
-  hint: "蜂群已收口 · 入口大模型自主评估直答或按需唤醒指定数量热工蜂 · Enter 发送",
-  banner: "向蜂群入口代理追问细节或补查（入口自主评估直答或按需唤醒热工蜂）",
+  hint: "自动评估直答或按需唤醒 · Enter 发送",
+  placeholder: "向入口追问…",
   toast: "已发送给蜂群入口代理（自主评估直答或按需唤醒热工蜂）",
 };
 
 const SWARM_SETTLED_BLACKBOARD_COPY = {
   label: "投递黑板",
   activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-  hint: "投递共享黑板 · 按选定名额唤醒最热工蜂认领，不无脑全唤醒 · Enter 发送",
-  banner: "向共享黑板投递新任务（按选定名额唤醒最热工蜂自由认领）",
+  hint: "按选定名额唤醒工蜂 · Enter 发送",
+  placeholder: "投递新任务到共享黑板…",
   toast: "已投递到蜂群共享黑板并按需唤醒热工蜂",
 };
 

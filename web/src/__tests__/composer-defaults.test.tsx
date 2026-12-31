@@ -92,7 +92,7 @@ describe("Composer defaults and legacy model migration", () => {
     expect(screen.getByTitle("底层 Agent 引擎")).toHaveTextContent("agy (默认)");
     expect(screen.getByTitle("推理模型")).toHaveTextContent("Neon High (默认)");
 
-    const area = screen.getByPlaceholderText(/开启新会话/);
+    const area = screen.getByPlaceholderText(/输入任务/);
     fireEvent.change(area, { target: { value: "默认分层新会话" } });
     fireEvent.keyDown(area, { key: "Enter" });
 
@@ -127,7 +127,7 @@ describe("Composer defaults and legacy model migration", () => {
     fireEvent.click(neonOption!);
     expect(useEnsembleStore.getState().model).toBe("gemini-4-neon-high");
 
-    const area = screen.getByPlaceholderText(/开启新会话/);
+    const area = screen.getByPlaceholderText(/输入任务/);
     fireEvent.change(area, { target: { value: "显式 claude 主控" } });
     fireEvent.keyDown(area, { key: "Enter" });
 
@@ -252,7 +252,7 @@ describe("Composer defaults and legacy model migration", () => {
       "true",
     );
 
-    const area = screen.getByPlaceholderText(/向共享黑板投递新任务/);
+    const area = screen.getByPlaceholderText(/投递新任务到共享黑板/);
     fireEvent.change(area, { target: { value: "全队继续核对边缘场景" } });
     fireEvent.keyDown(area, { key: "Enter" });
 
@@ -471,5 +471,74 @@ describe("Composer defaults and legacy model migration", () => {
         }),
       ),
     ).toBe("peer-1 · 核验边界单测");
+  });
+
+  it("keeps header single-line without flex-wrap and omits long session titles from banner and placeholder", () => {
+    const longGoal =
+      "这是一段非常长的会话目标标题，用来验证输入框顶栏和占位符绝对不会重复粘贴整段长标题并把新建会话按钮挤到第二行";
+    const teamRun: Run = {
+      id: "run_long_team",
+      project_id: "proj_1",
+      depth: 0,
+      mode: "team",
+      label: "",
+      goal: longGoal,
+      status: "idle",
+      priority: 50,
+      cost_usd: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      duration_ms: 0,
+      created_by: "human",
+      created_at: "2026-12-31T00:00:00Z",
+      updated_at: "2026-12-31T00:00:00Z",
+    };
+    const swarmRun: Run = {
+      ...teamRun,
+      id: "run_long_swarm",
+      mode: "swarm",
+      status: "running",
+    };
+
+    useEnsembleStore.setState({
+      composerMode: "lead",
+      selectedRunId: teamRun.id,
+      overview: {
+        ...useEnsembleStore.getState().overview,
+        runs: [teamRun, swarmRun],
+      },
+    });
+
+    const { rerender } = render(
+      <ComposerBar curRun={teamRun} curProj={project} onRefresh={vi.fn()} />,
+    );
+
+    const header = screen.getByTestId("composer-header");
+    expect(header).not.toHaveClass("flex-wrap");
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("发给组长");
+    expect(screen.getByTestId("composer-lead-banner")).not.toHaveTextContent(longGoal);
+    const teamArea = screen.getByPlaceholderText("继续追问或追加任务…");
+    expect(teamArea.getAttribute("placeholder")).not.toContain(longGoal);
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "Enter 发送 · Shift+Enter 换行",
+    );
+
+    useEnsembleStore.setState({ selectedRunId: swarmRun.id, swarmDeliver: "gateway" });
+    rerender(<ComposerBar curRun={swarmRun} curProj={project} onRefresh={vi.fn()} />);
+
+    expect(screen.getByTestId("composer-header")).not.toHaveClass("flex-wrap");
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(/^蜂群$/);
+    expect(screen.getByTestId("composer-lead-banner")).not.toHaveTextContent(longGoal);
+    expect(screen.getByPlaceholderText("向入口追问…")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "不打断工蜂 · Enter 发送",
+    );
+
+    fireEvent.click(screen.getByTestId("composer-swarm-deliver-blackboard"));
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("蜂群 · 黑板");
+    expect(screen.getByPlaceholderText("投递新任务到共享黑板…")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "工蜂自由认领 · Enter 发送",
+    );
   });
 });

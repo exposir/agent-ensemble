@@ -374,40 +374,31 @@ export function ComposerBar({
           onChange={handleFileInputChange}
         />
         {curRun && (
-          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 text-[11px]">
-            <div className="flex min-w-0 items-center gap-1.5 text-[var(--subtle-foreground)]">
+          <div data-testid="composer-header" className="mb-1.5 flex items-center justify-between gap-2 border-b border-[var(--border)] pb-1.5 text-[11px]">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[var(--subtle-foreground)]">
               {isIntervenePeer ? (
                 <>
                   <CornerDownRight className="h-3 w-3 shrink-0 text-[var(--amber)]" />
-                  <span className="truncate" data-testid="composer-peer-banner">
-                    插话干预子成员{" "}
-                    <span className="font-medium text-[var(--foreground)]">
-                      {curRunTitle}
-                    </span>
+                  <span className="min-w-0 truncate" title={`插话 · ${curRunTitle}`} data-testid="composer-peer-banner">
+                    插话 · <span className="font-medium text-[var(--foreground)]">{curRunTitle}</span>
                   </span>
                 </>
               ) : isSessionLead && targetLeadRun ? (
                 <>
                   <BannerIcon className={cn("h-3 w-3 shrink-0", bannerIconClass)} />
-                  <span className={cn("truncate", isSwarmBlackboard && "text-[var(--amber)]")} data-testid="composer-lead-banner">
+                  <span
+                    className={cn("min-w-0 truncate", isSwarmBlackboard && "text-[var(--amber)]")}
+                    title={isSwarmSession ? (isSwarmBlackboard ? "蜂群 · 黑板" : "蜂群") : isChildView ? `发给组长 · 正在看 ${curRunTitle}` : "发给组长"}
+                    data-testid="composer-lead-banner"
+                  >
                     {isSwarmSession ? (
-                      <>
-                        {swarmCopy.label}{" "}
-                        <span className={cn("font-medium", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--foreground)]")}>
-                          {targetLeadTitle}
-                        </span>
-                        {" · "}
-                        {swarmCopy.banner}
-                      </>
+                      <span className={cn("font-medium", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--foreground)]")}>
+                        {isSwarmBlackboard ? "蜂群 · 黑板" : "蜂群"}
+                      </span>
                     ) : (
                       <>
-                        发给当前会话组长{" "}
-                        <span className="font-medium text-[var(--foreground)]">
-                          {targetLeadTitle}
-                        </span>
-                        {isChildView
-                          ? `（正在检视 ${curRunTitle}，对话仍默认归口本会话组长）`
-                          : "（独立分支与热上下文 · 自动直答或按需拉队）"}
+                        <span className="font-medium text-[var(--foreground)]">发给组长</span>
+                        {isChildView ? ` · 正在看 ${curRunTitle}` : ""}
                       </>
                     )}
                   </span>
@@ -415,12 +406,8 @@ export function ComposerBar({
               ) : (
                 <>
                   <Plus className="h-3 w-3 shrink-0 text-[var(--green)]" />
-                  <span className="truncate">
-                    在{" "}
-                    <span className="font-medium text-[var(--foreground)]">
-                      {curProj?.name || "当前工作区"}
-                    </span>{" "}
-                    新建独立会话（自带专属组长与隔离分支）
+                  <span className="min-w-0 truncate">
+                    新建会话 · <span className="font-medium text-[var(--foreground)]">{curProj?.name || "当前工作区"}</span>
                   </span>
                 </>
               )}
@@ -438,13 +425,13 @@ export function ComposerBar({
                         aria-pressed={swarmDeliver === mode}
                         onClick={() => setSwarmDeliver(mode)}
                         className={cn(
-                          "inline-flex cursor-pointer items-center gap-1 rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
+                          "inline-flex cursor-pointer items-center gap-1 whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
                           swarmDeliver === mode
                             ? copy.activeClass
                             : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
                         )}
                       >
-                        {mode === "blackboard" ? <Megaphone className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                        {mode === "blackboard" ? <Megaphone className="h-3 w-3 shrink-0" /> : <Eye className="h-3 w-3 shrink-0" />}
                         {copy.label}
                       </button>
                     );
@@ -461,7 +448,7 @@ export function ComposerBar({
                       aria-pressed={swarmWakeWorkers === opt.value}
                       onClick={() => setSwarmWakeWorkers(opt.value)}
                       className={cn(
-                        "cursor-pointer rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
+                        "cursor-pointer whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
                         swarmWakeWorkers === opt.value
                           ? "bg-[var(--amber-bg)] text-[var(--amber)]"
                           : "text-[var(--subtle-foreground)] hover:text-[var(--foreground)]",
@@ -477,7 +464,7 @@ export function ComposerBar({
                   type="button"
                   data-testid="composer-intervene-peer"
                   onClick={() => setComposerMode("steer")}
-                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                  className="shrink-0 cursor-pointer whitespace-nowrap rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
                 >
                   插话干预此成员
                 </button>
@@ -487,7 +474,7 @@ export function ComposerBar({
                   type="button"
                   data-testid="composer-back-lead"
                   onClick={() => setComposerMode("lead")}
-                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--blue)] transition-colors hover:bg-[var(--surface-hover)]"
+                  className="shrink-0 cursor-pointer whitespace-nowrap rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--blue)] transition-colors hover:bg-[var(--surface-hover)]"
                 >
                   切回会话组长
                 </button>
@@ -497,7 +484,7 @@ export function ComposerBar({
                   type="button"
                   data-testid="composer-new-session"
                   onClick={() => startNewGoal()}
-                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                  className="shrink-0 cursor-pointer whitespace-nowrap rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
                 >
                   新建会话
                 </button>
@@ -505,7 +492,7 @@ export function ComposerBar({
                 <button
                   type="button"
                   onClick={() => setComposerMode("lead")}
-                  className="shrink-0 cursor-pointer rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                  className="shrink-0 cursor-pointer whitespace-nowrap rounded-[var(--radius-sm)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
                 >
                   切回当前会话
                 </button>
@@ -584,16 +571,14 @@ export function ComposerBar({
           }}
           placeholder={
             isIntervenePeer && curRun
-              ? `向子成员 ${curRunTitle} 追加纠偏或补充要求…`
+              ? `向 ${curRunTitle} 发送纠偏指令…`
               : isSessionLead && targetLeadRun
                 ? isSwarmSession
-                  ? `${swarmCopy.banner}…`
-                  : `向当前会话组长 ${targetLeadTitle} 继续追问或追加任务…`
+                  ? swarmCopy.placeholder
+                  : "继续追问或追加任务…"
                 : normalizedRunMode === "swarm"
-                  ? swarmWorkers === 0
-                    ? `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（入口代理自动评估人数，工蜂全自主协作，收官结构化汇总）…`
-                    : `在 ${curProj?.name || "当前工作区"} 启动无组长蜂群（${swarmWorkers} 名工蜂 0 秒直发，入口代理只读待命并收官汇总）…`
-                  : `在 ${curProj?.name || "当前工作区"} 开启新会话（组长自动判断直答或拉小队）…`
+                  ? `在 ${curProj?.name || "当前工作区"} 发起蜂群任务…`
+                  : `在 ${curProj?.name || "当前工作区"} 输入任务…`
           }
           className="block max-h-[220px] min-h-[44px] w-full resize-none overflow-x-hidden border-none bg-transparent px-0.5 py-1 text-[13.5px] leading-relaxed text-[var(--foreground)] outline-none placeholder:text-[var(--subtle-foreground)]"
         />
@@ -648,12 +633,15 @@ export function ComposerBar({
               <Paperclip className="h-3.5 w-3.5" />
             </button>
             {isSessionLead || isIntervenePeer ? (
-              <span className={cn("min-w-0 flex-1 truncate px-0.5 text-[11px]", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--subtle-foreground)]")}>
+              <span
+                data-testid="composer-footer-hint"
+                className={cn("min-w-0 flex-1 truncate px-0.5 text-[11px]", isSwarmBlackboard ? "text-[var(--amber)]" : "text-[var(--subtle-foreground)]")}
+              >
                 {isIntervenePeer
-                  ? "定向插话子成员 · Enter 发送"
+                  ? "定向插话 · Enter 发送"
                   : isSwarmSession
                     ? swarmCopy.hint
-                    : "复用当前会话热上下文与独立分支 · 忙时自动入箱排队 · Enter 发送"}
+                    : "Enter 发送 · Shift+Enter 换行"}
               </span>
             ) : (
               <>

@@ -490,26 +490,28 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
   const anchorDisplayName = formatMemberDisplayName(anchorRun.id, allRuns);
 
   const steerHint = childSteerBlocked
-    ? `成员 ${anchorDisplayName} 正在运行中 · 请切回主控投递黑板或等待本轮结束`
+    ? `成员 ${anchorDisplayName} 运行中 · 请切回主控或稍候`
     : isSwarm
       ? isChildSelected
-        ? `定向插话给成员 ${anchorDisplayName}`
+        ? `定向插话 · ${anchorDisplayName}`
         : deliver === "blackboard" && canDeliverBlackboard
           ? swarmSettled
-            ? "投递共享黑板 · 按选定名额唤醒最热工蜂认领"
-            : "投递共享黑板 · 运行中工蜂自由认领，不唤醒休眠工蜂"
+            ? "按选定名额唤醒工蜂"
+            : "工蜂自由认领"
           : swarmSettled
-            ? "蜂群已收口 · 入口大模型自主评估直答或按需唤醒热工蜂"
-            : "只读问入口 · 不打断运行中工蜂"
+            ? "自动评估直答或按需唤醒"
+            : "不打断工蜂"
       : isChildSelected
-        ? `定向插话给成员 ${anchorDisplayName}`
-        : "直接给会话组长续发指令";
+        ? `定向插话 · ${anchorDisplayName}`
+        : "发给组长";
   const steerPlaceholder =
     isSwarm && !isChildSelected
       ? deliver === "blackboard" && canDeliverBlackboard
-        ? "输入要投递到共享黑板的任务…"
-        : "向蜂群入口代理提问或追问…"
-      : "输入要发送的指令…";
+        ? "投递新任务到共享黑板…"
+        : "向入口追问…"
+      : isChildSelected
+        ? `向 ${anchorDisplayName} 发送纠偏指令…`
+        : "继续追问或追加任务…";
 
   const sectionTabs: Array<{ id: DetailSection; label: string }> = [
     { id: "summary", label: compact ? "结论" : "结论与进展" },

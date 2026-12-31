@@ -153,12 +153,12 @@ export function formatConsoleActivitySummary(groups: RunFamilyGroup[]): string {
   return `${activeSessions} 会话待处理`;
 }
 
-export function groupRunFamilies(runs: Run[], projectId?: string | null): RunFamilyGroup[] {
-  const filtered = projectId ? runs.filter((r) => r.project_id === projectId) : runs;
+function buildRootRunMap(runs: Run[]): Map<string, Run> {
   const byId = new Map<string, Run>();
-  for (const r of filtered) byId.set(r.id, r);
+  for (const r of runs) byId.set(r.id, r);
 
-  const rootOf = (r: Run): string => {
+  const rootById = new Map<string, Run>();
+  for (const r of runs) {
     let cur = r;
     const seen = new Set<string>();
     while (cur.parent_run_id && !seen.has(cur.id)) {
@@ -167,24 +167,30 @@ export function groupRunFamilies(runs: Run[], projectId?: string | null): RunFam
       if (!parent) break;
       cur = parent;
     }
-    return cur.id;
-  };
+    rootById.set(r.id, cur);
+  }
+  return rootById;
+}
+
+export function groupRunFamilies(runs: Run[], projectId?: string | null): RunFamilyGroup[] {
+  const rootById = buildRootRunMap(runs);
 
   const groups = new Map<string, { root: Run; children: Run[] }>();
-  for (const r of filtered) {
-    if (r.depth === 0 || !r.parent_run_id || !byId.has(r.parent_run_id)) {
-      if (!groups.has(r.id)) groups.set(r.id, { root: r, children: [] });
+  for (const r of runs) {
+    const root = rootById.get(r.id) ?? r;
+    let g = groups.get(root.id);
+    if (!g) {
+      g = { root, children: [] };
+      groups.set(root.id, g);
     }
-  }
-  for (const r of filtered) {
-    const rid = rootOf(r);
-    if (rid === r.id) continue;
-    const g = groups.get(rid);
-    if (g) g.children.push(r);
+    if (r.id !== root.id) {
+      g.children.push(r);
+    }
   }
 
   const out: RunFamilyGroup[] = [];
   for (const { root, children } of groups.values()) {
+    if (projectId && root.project_id !== projectId) continue;
     children.sort((a, b) => (a.label || a.id).localeCompare(b.label || b.id));
     const members = [root, ...children];
     let activeCount = 0;
@@ -590,16 +596,19 @@ export function formatDurationShort(ms: number | undefined | null): string {
 }
 
 export function sortProjectsByActivity(projects: Project[], runs: Run[]): Array<{ project: Project; runCount: number; activeCount: number }> {
+  const rootById = buildRootRunMap(runs);
   const counts = new Map<string, { runCount: number; activeCount: number; latest: string }>();
   for (const r of runs) {
-    const prev = counts.get(r.project_id) ?? { runCount: 0, activeCount: 0, latest: "" };
+    const root = rootById.get(r.id) ?? r;
+    const ownerProjectId = root.project_id;
+    const prev = counts.get(ownerProjectId) ?? { runCount: 0, activeCount: 0, latest: "" };
     if (isActiveStatus(r.status)) prev.activeCount += 1;
-    if (r.depth === 0) {
+    if (root.id === r.id) {
       prev.runCount += 1;
       const ts = r.updated_at || r.created_at || "";
       if (ts > prev.latest) prev.latest = ts;
     }
-    counts.set(r.project_id, prev);
+    counts.set(ownerProjectId, prev);
   }
   return projects
     .map((project) => {
@@ -647,13 +656,18 @@ export function summarizeProjectActivity(
   if (!overview) return { project: null, activeRuns: 0, pendingApprovals: 0 };
   const project = matchProjectByDirectory(overview.projects, workspaceDirectory);
   if (!project) return { project: null, activeRuns: 0, pendingApprovals: 0 };
+  const rootById = buildRootRunMap(overview.runs);
   let activeRuns = 0;
   for (const r of overview.runs) {
-    if (r.project_id === project.id && isActiveStatus(r.status)) activeRuns++;
+    const ownerProjectId = (rootById.get(r.id) ?? r).project_id;
+    if (ownerProjectId === project.id && isActiveStatus(r.status)) activeRuns++;
   }
   let pendingApprovals = 0;
   for (const a of overview.approvals) {
-    if (a.project_id === project.id && a.status === "pending") pendingApprovals++;
+    if (a.status !== "pending") continue;
+    const ownerProjectId =
+      (a.run_id ? rootById.get(a.run_id)?.project_id : undefined) ?? a.project_id;
+    if (ownerProjectId === project.id) pendingApprovals++;
   }
   return { project, activeRuns, pendingApprovals };
 }

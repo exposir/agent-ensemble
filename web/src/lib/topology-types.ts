@@ -337,6 +337,7 @@ export interface TeamFamily {
   posts: Post[];
   approvals: Approval[];
   rollup: TopologyClusterRollup;
+  projectNamesById?: Map<string, string>;
   preserveConvergence?: boolean;
 }
 
@@ -488,6 +489,7 @@ export function buildTeamFamilies(
       tasks: famTasks,
       posts: famPosts,
       approvals: famApprovals,
+      projectNamesById: projNameById,
       rollup: {
         projectName: projNameById.get(root.project_id) || root.project_id,
         totalAgents: members.length,
@@ -583,6 +585,10 @@ export function matchesFamilySearch(fam: TeamFamily, q: string): boolean {
   }
   return fam.members.some(
     (m) =>
-      (m.label || "").toLowerCase().includes(q) || m.id.toLowerCase().includes(q),
+      (m.label || "").toLowerCase().includes(q) ||
+      m.id.toLowerCase().includes(q) ||
+      (fam.projectNamesById?.get(m.project_id) || "")
+        .toLowerCase()
+        .includes(q),
   );
 }

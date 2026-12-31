@@ -105,6 +105,8 @@ func BuildLaunchdPlist(cfg Config) string {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>AbandonProcessGroup</key>
+  <true/>
   <key>StandardOutPath</key>
   <string>%s</string>
   <key>StandardErrorPath</key>

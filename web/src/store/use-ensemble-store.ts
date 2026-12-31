@@ -1,4 +1,4 @@
-// [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo、../lib/api（SteerDeliver 类型）、../types 领域实体与 SseEvent 类型及 ./prefs-normalize 归一化纯函数
+// [INPUT]: 依赖 zustand、zustand/middleware（persist）、react useMemo、../lib/api（SteerDeliver 类型）、../lib/utils（resolveRootRun）、../types 领域实体与 SseEvent 类型及 ./prefs-normalize 归一化纯函数
 // [OUTPUT]: 导出 useEnsembleStore 全局响应式状态容器（含 overview、fullRunsById、runFamilyById、liveHeadlines、拓扑/黑板/归档/选型持久化偏好、按会话分桶的内存草稿、O(1) applySseEvent 增量合并器）、useSelectedRunFamily 及偏好归一化函数重导出
 // [POS]: web/src/store 的核心数据与 UI 状态中心，承接首屏 Slim 概览、SSE 增量实体流、持久化 UI 偏好、会话草稿保活与归档家族按需加载
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
@@ -43,6 +43,7 @@ const safeStorage: StateStorage = {
 };
 
 import type { SteerDeliver } from "../lib/api";
+import { resolveRootRun } from "../lib/utils";
 import type {
   OverviewData,
   OverviewStats,
@@ -606,19 +607,17 @@ export const useEnsembleStore = create<EnsembleState>()(
           set({ selectedRunId: null, composerMode: "goal" });
           return;
         }
-        const curView = get().viewMode;
         const cur = get();
-        const run =
-          cur.overview.runs.find((r) => r.id === runId) ||
-          (cur.overview.archived_runs || []).find((r) => r.id === runId);
+        const allRuns = [...cur.overview.runs, ...(cur.overview.archived_runs || [])];
+        const run = allRuns.find((r) => r.id === runId) || null;
+        const root = resolveRootRun(allRuns, run);
         // Channel isolation: selecting any run (root OR child teammate) anchors the composer on
-        // THAT session's Root Lead so inspecting a sub-worker never accidentally messages it unless
-        // the user explicitly clicks "插话干预此成员".
+        // THAT session's Root Lead and keeps selectedProjId on the family's root workspace.
         set({
           selectedRunId: runId,
-          selectedProjId: run ? run.project_id : get().selectedProjId,
+          selectedProjId: root?.project_id || run?.project_id || cur.selectedProjId,
           composerMode: "lead",
-          viewMode: curView === "topology" ? "topology" : "workspace",
+          viewMode: cur.viewMode === "topology" ? "topology" : "workspace",
         });
       },
       selectProject: (projId) =>

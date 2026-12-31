@@ -336,3 +336,69 @@ func TestMidTurnPiggybackUnreadMailAndExistingBoardTasks(t *testing.T) {
 		t.Fatalf("after ack/pop, piggyback must be silent, got:\n%s", buf.String())
 	}
 }
+
+func TestBuildPSTeamsCrossRepoChildrenStayUnderRootProject(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	aiHome, err := st.UpsertProject(ctx, store.Project{Name: "ai-home", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfPage, err := st.UpsertProject(ctx, store.Project{Name: "cloudflare-page", Path: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root, err := st.CreateRun(ctx, store.Run{
+		ProjectID: aiHome.ID, Depth: 0, Mode: store.RunModeTeam,
+		Label: "lead", Goal: "Cross-repo coordination", Status: store.RunIdle,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child1, err := st.CreateRun(ctx, store.Run{
+		ProjectID: cfPage.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSolo,
+		Label: "no-black-editor", Goal: "Edit post", Status: store.RunRunning, CostUSD: 0.25,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child2, err := st.CreateRun(ctx, store.Run{
+		ProjectID: cfPage.ID, ParentRunID: root.ID, Depth: 1, Mode: store.RunModeSolo,
+		Label: "page-updater", Goal: "Update site", Status: store.RunDone, CostUSD: 0.15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aiTeams, err := buildPSTeams(ctx, st, "ai-home")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aiTeams) != 1 || aiTeams[0].Root.ID != root.ID {
+		t.Fatalf("expected 1 team under ai-home, got %+v", aiTeams)
+	}
+	if len(aiTeams[0].Peers) != 2 {
+		t.Fatalf("expected 2 cross-repo peers attached to ai-home root, got %+v", aiTeams[0].Peers)
+	}
+	if !aiTeams[0].Active || aiTeams[0].TotalUSD < 0.39 {
+		t.Fatalf("expected active=true and rolled-up cost >=0.40, got active=%v usd=%v", aiTeams[0].Active, aiTeams[0].TotalUSD)
+	}
+	gotIDs := map[string]bool{aiTeams[0].Peers[0].ID: true, aiTeams[0].Peers[1].ID: true}
+	if !gotIDs[child1.ID] || !gotIDs[child2.ID] {
+		t.Fatalf("missing cross-repo peer IDs in ai-home team: %+v", gotIDs)
+	}
+
+	cfTeams, err := buildPSTeams(ctx, st, "cloudflare-page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfTeams) != 0 {
+		t.Fatalf("expected 0 ghost teams under cloudflare-page, got %+v", cfTeams)
+	}
+}

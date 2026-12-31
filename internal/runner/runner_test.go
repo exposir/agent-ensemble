@@ -48,9 +48,9 @@ func assertCardLeanAndPositive(t *testing.T, label, text string, maxLen int) {
 		t.Fatalf("%s exceeds %d-char budget: got %d chars\n%s", label, maxLen, len(text), text)
 	}
 	lower := strings.ToLower(text)
-	for _, bad := range []string{"never", "do not", "严禁", "绝不", "禁止", "不要", "切勿", "must remain untouched", "untrusted"} {
+	for _, bad := range []string{"never", "do not", "严禁", "绝不", "禁止", "不要", "切勿", "must remain untouched", "untrusted", "specialist", "拉专才"} {
 		if strings.Contains(lower, bad) {
-			t.Fatalf("%s must not contain defensive wording %q:\n%s", label, bad, text)
+			t.Fatalf("%s must not contain defensive/persona wording %q:\n%s", label, bad, text)
 		}
 	}
 }
@@ -78,7 +78,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if staticLen := strings.Index(card, "\n---\n"); staticLen < 0 || staticLen > 1700 {
 		t.Fatalf("lead static prefix must stay <= 1700 chars, got %d", staticLen)
 	}
-	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "--each", "{{item}}", "retry-failed", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Session Lead", "ensemble approve --exec --dir --wait", "STATE.md"} {
+	for _, want := range []string{"[meter]", "Fix cache race", "go test -race ./...", "ensemble spawn", "--each", "{{item}}", "retry-failed", "ensemble peers", "ensemble task", "ensemble msg send", "ensemble team close", "Session Lead", "orthogonal workstreams", "scope, inputs, deliverable, and verification criteria", "ensemble approve --exec --dir --wait", "STATE.md"} {
 		if !strings.Contains(card, want) {
 			t.Fatalf("runtime card missing %q", want)
 		}
@@ -105,7 +105,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 	if staticLen := strings.Index(peerCard, "\n---\n"); staticLen < 0 || staticLen > 1700 {
 		t.Fatalf("teammate static prefix must stay <= 1700 chars, got %d", staticLen)
 	}
-	if !strings.Contains(peerCard, "Flat Team Teammate") || !strings.Contains(peerCard, "first principles") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "yield directly to `idle`") {
+	if !strings.Contains(peerCard, "Flat Team Teammate") || !strings.Contains(peerCard, "focused worker") || !strings.Contains(peerCard, "first principles") || !strings.Contains(peerCard, "ensemble msg send") || !strings.Contains(peerCard, "yield directly to `idle`") {
 		t.Fatalf("teammate card missing flat peer, autonomy & idle guidance:\n%s", peerCard)
 	}
 
@@ -147,6 +147,7 @@ func TestBuildFreehandRuntimeCard(t *testing.T) {
 		"Leaderless Peer Swarm",
 		"Swarm Gateway",
 		"final de-duplicated synthesis",
+		"focused worker",
 		"ensemble task claim",
 		"--kind critique",
 		"--kind rebuttal",

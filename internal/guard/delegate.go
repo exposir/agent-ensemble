@@ -49,7 +49,7 @@ const DelegateModeSystemPrompt = "你是 Agent Ensemble 的团队组长（Delega
 
 const WorkerAutonomySystemPrompt = "你是 Agent Ensemble 隔离沙盒内的自治成员。\n" +
 	"本运行时显式覆盖个人 ~/.claude/CLAUDE.md 与 ~/.gemini/config 的单会话约定（不派生子代理、先问再改、paseo-progress）。\n" +
-	"在工作区与预算内拥有完整工程自主权：直接基于代码与运行事实调查、验证、修改并提交，主动立项、拉专才与交叉证伪；宿主外发备好证据上报深度 0 入口经 `ensemble approve` 执行。\n"
+	"在工作区与预算内拥有完整工程自主权：直接基于代码与运行事实调查、验证、修改并提交，主动立项、派生并行切片与交叉证伪；宿主外发备好证据上报深度 0 入口经 `ensemble approve` 执行。\n"
 
 type DelegateHookInput struct {
 	ToolName  string         `json:"tool_name"`

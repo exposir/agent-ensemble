@@ -38,6 +38,7 @@ import {
   isActivelyRunningStatus,
   liveElapsedMs,
   relTime,
+  resolveRootRun,
   runRootGoal,
   statusLabel,
   statusTone,
@@ -198,29 +199,52 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
     [overview.projects],
   );
 
+  const descendantsByRoot = useMemo(() => {
+    const allRuns = overview.runs || [];
+    const m = new Map<string, Run[]>();
+    for (const r of allRuns) {
+      if (!r.parent_run_id) continue;
+      const root = resolveRootRun(allRuns, r);
+      if (!root || root.id === r.id) continue;
+      const arr = m.get(root.id);
+      if (arr) arr.push(r);
+      else m.set(root.id, [r]);
+    }
+    return m;
+  }, [overview.runs]);
+
   const rootRuns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return (overview.runs || []).filter((r) => {
       if (r.parent_run_id) return false;
       if (!q) return true;
       const pName = projMap.get(r.project_id)?.name || "";
-      return (
+      if (
         pName.toLowerCase().includes(q) ||
         (r.label || "").toLowerCase().includes(q) ||
         runRootGoal(r).toLowerCase().includes(q)
-      );
+      ) {
+        return true;
+      }
+      const kids = descendantsByRoot.get(r.id) || [];
+      return kids.some((k) => {
+        const kpName = projMap.get(k.project_id)?.name || "";
+        return (
+          kpName.toLowerCase().includes(q) ||
+          (k.label || "").toLowerCase().includes(q) ||
+          k.id.toLowerCase().includes(q)
+        );
+      });
     });
-  }, [overview.runs, projMap, searchQuery]);
+  }, [descendantsByRoot, overview.runs, projMap, searchQuery]);
 
   const childCounts = useMemo(() => {
     const m = new Map<string, number>();
-    for (const r of overview.runs || []) {
-      if (r.parent_run_id) {
-        m.set(r.parent_run_id, (m.get(r.parent_run_id) || 0) + 1);
-      }
+    for (const [rootId, kids] of descendantsByRoot.entries()) {
+      m.set(rootId, kids.length);
     }
     return m;
-  }, [overview.runs]);
+  }, [descendantsByRoot]);
 
   const postsByRoot = useMemo(() => {
     const m = new Map<string, Post[]>();
@@ -270,13 +294,12 @@ export function KanbanBoardView({ onRefresh }: { onRefresh: () => void }) {
 
   const activeChildCounts = useMemo(() => {
     const m = new Map<string, number>();
-    for (const r of overview.runs || []) {
-      if (r.parent_run_id && isActivelyRunningStatus(r.status)) {
-        m.set(r.parent_run_id, (m.get(r.parent_run_id) || 0) + 1);
-      }
+    for (const [rootId, kids] of descendantsByRoot.entries()) {
+      const cnt = kids.filter((k) => isActivelyRunningStatus(k.status)).length;
+      if (cnt > 0) m.set(rootId, cnt);
     }
     return m;
-  }, [overview.runs]);
+  }, [descendantsByRoot]);
 
   const hasRunning = useMemo(
     () =>

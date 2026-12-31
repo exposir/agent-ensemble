@@ -181,7 +181,7 @@ function layoutSwimlaneCluster(fam: TeamFamily): RawCluster {
       turn: item.turn,
       turnChips: [item.chip],
       approvals: item.run.depth === 0 ? approvals : undefined,
-      projectName: rollup.projectName,
+      projectName: fam.projectNamesById?.get(item.run.project_id) || rollup.projectName,
       rollup,
       claimedTasks: tasks.filter((t) => t.owner_run_id === item.run.id),
       clusterTasks: tasks,

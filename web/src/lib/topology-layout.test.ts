@@ -1121,4 +1121,59 @@ describe("Swarm Gateway topology labeling", () => {
     expect(doneSwEdge.tone).toBe("green");
     expect(doneSwEdge.animated).toBe(false);
   });
+
+  it("keeps cross-repo children in root project cluster, tags child nodes with target repo, and supports searching target repo name", () => {
+    const cfProj: Project = {
+      ...baseProj,
+      id: "p_cf",
+      name: "cloudflare-page",
+      path: "/tmp/cloudflare-page",
+    };
+    const root = mkRun("run_root_x", {
+      project_id: baseProj.id,
+      depth: 0,
+      status: "idle",
+      goal: "Coordinate site update",
+    });
+    const crossChild = mkRun("run_child_cf", {
+      project_id: cfProj.id,
+      parent_run_id: root.id,
+      depth: 1,
+      label: "page-updater",
+      status: "running",
+    });
+
+    // Filtering by root project keeps the entire family including cross-repo child
+    const rootScoped = buildTopologyGraph(
+      [root, crossChild],
+      [baseProj, cfProj],
+      [],
+      [],
+      { visualMode: "dag", scope: "all", projectId: baseProj.id },
+    );
+    expect(rootScoped.clusters.map((c) => c.id)).toEqual([root.id]);
+    const peerNode = rootScoped.nodes.find((n) => n.id === crossChild.id)!;
+    expect(peerNode).toBeTruthy();
+    expect(peerNode.projectName).toBe("cloudflare-page");
+
+    // Filtering by target project produces zero ghost clusters
+    const targetScoped = buildTopologyGraph(
+      [root, crossChild],
+      [baseProj, cfProj],
+      [],
+      [],
+      { visualMode: "dag", scope: "all", projectId: cfProj.id },
+    );
+    expect(targetScoped.clusters).toHaveLength(0);
+
+    // Searching target project name surfaces the initiating root family
+    const searched = buildTopologyGraph(
+      [root, crossChild],
+      [baseProj, cfProj],
+      [],
+      [],
+      { visualMode: "dag", scope: "all", searchQuery: "cloudflare-page" },
+    );
+    expect(searched.clusters.map((c) => c.id)).toEqual([root.id]);
+  });
 });

@@ -155,10 +155,13 @@ export function EnsembleConsole({
     return base.filter((g) => {
       const conclusion = extractRunConclusion(g.root);
       const displayTitle = formatRunDisplayTitle(g.root);
-      const hay = `${g.root.id} ${displayTitle} ${g.root.goal || ""} ${g.root.label || ""} ${conclusion}`.toLowerCase();
+      const childHay = g.children
+        .map((c) => `${c.id} ${c.label || ""} ${projectNameById.get(c.project_id) || ""}`)
+        .join(" ");
+      const hay = `${g.root.id} ${displayTitle} ${g.root.goal || ""} ${g.root.label || ""} ${conclusion} ${childHay}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [listScope, activeGroups, archivedGroups, searchQuery]);
+  }, [listScope, activeGroups, archivedGroups, searchQuery, projectNameById]);
 
   const handleListScopeChange = useCallback((next: RunListScope) => {
     setListScope(rememberConsoleListScope(next));

@@ -381,7 +381,7 @@ func cmdSpawn(ctx context.Context, st *store.Store, cmd string, args []string) {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	projName := fs.String("project", os.Getenv("ENSEMBLE_PROJECT"), "project name or ID")
 	goal := fs.String("goal", "", "objective for the run")
-	label := fs.String("label", "", "optional free-form label (e.g. blind-review, skeptic-auditor)")
+	label := fs.String("label", "", "optional free-form label (e.g. repo-slice, perf-verify)")
 	eachFlag := fs.String("each", "", "comma/newline-separated shard items for homogeneous fan-out (requires {{item}} in goal)")
 	modeFlag := fs.String("mode", "", "execution mode (team|solo; root defaults to team, child defaults to solo)")
 	sb := fs.String("sandbox", "", "sandbox override (worktree|isolated|readonly|orbstack|none)")

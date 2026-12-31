@@ -96,7 +96,9 @@ func buildPSTeams(ctx context.Context, st *store.Store, projFilter string) ([]ps
 		return nil, fmt.Errorf("project %q not found", projFilter)
 	}
 
-	runs, err := st.ListRuns(ctx, filterPID, "", 200)
+	// Fetch unfiltered active runs first so cross-repo children stay attached to their
+	// initiating root session rather than turning into orphan top-level sessions under --project.
+	runs, err := st.ListRuns(ctx, "", "", 400)
 	if err != nil {
 		return nil, err
 	}
@@ -107,10 +109,15 @@ func buildPSTeams(ctx context.Context, st *store.Store, projFilter string) ([]ps
 
 	rootOf := func(r store.Run) string {
 		cur := r
-		for cur.ParentRunID != "" {
+		for hop := 0; hop < 8 && cur.ParentRunID != ""; hop++ {
 			parent, ok := byID[cur.ParentRunID]
 			if !ok {
-				break
+				fetched, ferr := st.GetRun(ctx, cur.ParentRunID)
+				if ferr != nil {
+					break
+				}
+				byID[fetched.ID] = fetched
+				parent = fetched
 			}
 			cur = parent
 		}
@@ -147,6 +154,9 @@ func buildPSTeams(ctx context.Context, st *store.Store, projFilter string) ([]ps
 
 	out := make([]psTeamSummary, 0, len(groups))
 	for _, g := range groups {
+		if filterPID != "" && g.Root.ProjectID != filterPID {
+			continue
+		}
 		sort.Slice(g.Peers, func(i, j int) bool {
 			return g.Peers[i].CreatedAt.Before(g.Peers[j].CreatedAt)
 		})
@@ -310,6 +320,12 @@ func cmdPS(ctx context.Context, st *store.Store, args []string) {
 	} else {
 		fmt.Printf("Sessions: %d shown (%d active)\n", len(shown), activeCount)
 	}
+	projNames := map[string]string{}
+	if projs, perr := st.ListProjects(ctx); perr == nil {
+		for _, p := range projs {
+			projNames[p.ID] = p.Name
+		}
+	}
 	for _, tm := range shown {
 		mode := tm.Root.Mode
 		if mode == "" {
@@ -334,12 +350,20 @@ func cmdPS(ctx context.Context, st *store.Store, args []string) {
 			if lbl == "" {
 				lbl = "peer"
 			}
+			repoTag := ""
+			if p.ProjectID != "" && p.ProjectID != tm.Root.ProjectID {
+				name := projNames[p.ProjectID]
+				if name == "" {
+					name = p.ProjectID
+				}
+				repoTag = " [" + name + "]"
+			}
 			errSuffix := ""
 			if e := runErrorSnippet(p); e != "" {
 				errSuffix = "  err: " + trimLine(e, 90)
 			}
-			fmt.Printf("  %s %-16s (%s)  %-10s  %dt  $%.2f%s\n",
-				branch, lbl, p.ID, p.Status, len(p.Turns), p.CostUSD, errSuffix)
+			fmt.Printf("  %s %-16s (%s)%s  %-10s  %dt  $%.2f%s\n",
+				branch, lbl, p.ID, repoTag, p.Status, len(p.Turns), p.CostUSD, errSuffix)
 		}
 	}
 }

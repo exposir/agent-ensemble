@@ -165,7 +165,7 @@ export function layoutDagCluster(fam: TeamFamily): RawCluster {
         clusterId: root.id,
         run: peer,
         turnChips: buildTurnChips(peer),
-        projectName: rollup.projectName,
+        projectName: fam.projectNamesById?.get(peer.project_id) || rollup.projectName,
         rollup,
         claimedTasks: tasksByOwner.get(peer.id) || [],
         clusterTasks: tasks,

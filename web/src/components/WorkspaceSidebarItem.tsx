@@ -75,6 +75,7 @@ export function SortableWorkspaceItem({
   project,
   color,
   runs,
+  projectNamesById,
   autopilotCount,
   pinned,
   collapsed,
@@ -93,6 +94,7 @@ export function SortableWorkspaceItem({
   project: Project;
   color: string;
   runs: Run[];
+  projectNamesById?: Map<string, string>;
   autopilotCount: number;
   pinned: boolean;
   collapsed: boolean;
@@ -361,6 +363,11 @@ export function SortableWorkspaceItem({
                       >
                         {descendants.map((c) => {
                           const active = selectedRunId === c.id;
+                          const crossRepoName =
+                            c.project_id && c.project_id !== project.id
+                              ? projectNamesById?.get(c.project_id) ||
+                                c.project_id
+                              : "";
                           return (
                             <button
                               key={c.id}
@@ -380,6 +387,15 @@ export function SortableWorkspaceItem({
                               <span className="min-w-0 flex-1 truncate">
                                 {formatRunRowTitle(c)}
                               </span>
+                              {crossRepoName && (
+                                <span
+                                  data-testid={`cross-repo-badge-${c.id}`}
+                                  title={`跨仓执行：${crossRepoName}`}
+                                  className="max-w-[78px] shrink-0 truncate rounded bg-[var(--surface-elevated)] px-1 py-0.2 font-mono text-[9px] text-[var(--muted-foreground)]"
+                                >
+                                  {crossRepoName}
+                                </span>
+                              )}
                               <span className="shrink-0 font-mono text-[10px] text-[var(--subtle-foreground)] tabular">
                                 {relTime(c.updated_at || c.created_at)}
                               </span>

@@ -31,7 +31,13 @@ import {
 
 import { api } from "../lib/api";
 import { runDisplayTitle } from "../lib/run-display";
-import { cn, relTime, runRootGoal, WORKSPACE_COLORS } from "../lib/utils";
+import {
+  cn,
+  relTime,
+  resolveRootRun,
+  runRootGoal,
+  WORKSPACE_COLORS,
+} from "../lib/utils";
 import { useEnsembleStore } from "../store/use-ensemble-store";
 import { useToastStore } from "../store/use-toast-store";
 import type { Run } from "../types";
@@ -164,9 +170,27 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     [activeRuns],
   );
 
+  const projNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of overview.projects || []) map.set(p.id, p.name);
+    return map;
+  }, [overview.projects]);
+
+  // Bucket every active run by its family root's project_id so cross-repo subagents
+  // stay nested under their initiating root workspace rather than turning into ghost roots.
+  const runsByRootProject = useMemo(() => {
+    const map = new Map<string, Run[]>();
+    for (const r of activeRuns) {
+      const root = resolveRootRun(activeRuns, r) || r;
+      const bucket = map.get(root.project_id);
+      if (bucket) bucket.push(r);
+      else map.set(root.project_id, [r]);
+    }
+    return map;
+  }, [activeRuns]);
+
   const sortedProjects = useMemo(() => {
     const projs = [...(overview.projects || [])];
-    const runs = activeRuns;
     const orderMap = new Map(projectOrder.map((id, idx) => [id, idx]));
 
     projs.sort((a, b) => {
@@ -180,13 +204,13 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
       if (aOrd !== undefined) return -1;
       if (bOrd !== undefined) return 1;
 
-      const aHas = runs.some((r) => r.project_id === a.id) ? 1 : 0;
-      const bHas = runs.some((r) => r.project_id === b.id) ? 1 : 0;
+      const aHas = (runsByRootProject.get(a.id)?.length || 0) > 0 ? 1 : 0;
+      const bHas = (runsByRootProject.get(b.id)?.length || 0) > 0 ? 1 : 0;
       if (aHas !== bHas) return bHas - aHas;
       return a.name.localeCompare(b.name);
     });
     return projs;
-  }, [overview.projects, activeRuns, pinnedIds, projectOrder]);
+  }, [overview.projects, runsByRootProject, pinnedIds, projectOrder]);
 
   const visibleEntries = useMemo(() => {
     const allRuns = activeRuns;
@@ -196,15 +220,20 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
     return sortedProjects
       .map((proj, idx) => {
         const nameMatch = !q || proj.name.toLowerCase().includes(q);
-        const projRuns = allRuns.filter((r) => r.project_id === proj.id);
+        const projRuns = runsByRootProject.get(proj.id) || [];
         let pRuns = projRuns;
         if (q && !nameMatch) {
           const matchedIds = new Set<string>();
           for (const r of projRuns) {
+            const memberProjName = (
+              projNameById.get(r.project_id) || ""
+            ).toLowerCase();
             const hit =
               runRootGoal(r).toLowerCase().includes(q) ||
               (r.goal || "").toLowerCase().includes(q) ||
-              (r.label || "").toLowerCase().includes(q);
+              (r.label || "").toLowerCase().includes(q) ||
+              r.id.toLowerCase().includes(q) ||
+              memberProjName.includes(q);
             if (hit) {
               matchedIds.add(r.id);
               let cur = r.parent_run_id;
@@ -224,7 +253,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
         };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
-  }, [activeRuns, q, sortedProjects]);
+  }, [activeRuns, projNameById, q, runsByRootProject, sortedProjects]);
 
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
@@ -423,6 +452,7 @@ export function LeftSidebar({ onRefresh }: { onRefresh: () => void }) {
                 project={project}
                 color={color}
                 runs={runs}
+                projectNamesById={projNameById}
                 autopilotCount={
                   (overview.schedules || []).filter(
                     (s) => s.project_id === project.id && s.enabled,

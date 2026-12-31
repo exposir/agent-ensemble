@@ -1459,3 +1459,85 @@ test("formatConsoleActivitySummary and groupRunFamilies separate sessions, execu
 
   assert.equal(formatConsoleActivitySummary(groupRunFamilies([doneRoot])), "0 运行中");
 });
+
+test("cross-repo child runs stay attributed to root project across groupRunFamilies, sortProjectsByActivity, summarizeProjectActivity, and composer pill", () => {
+  const aiHome = makeProject({ id: "p-ai-home", name: "ai-home", path: "/dev/ai-home" });
+  const cfPage = makeProject({ id: "p-cf-page", name: "cloudflare-page", path: "/dev/cloudflare-page" });
+
+  const root = makeRun({
+    id: "run-ai-root",
+    project_id: aiHome.id,
+    depth: 0,
+    status: "idle",
+    label: "lead-ai",
+    updated_at: "2026-12-28T10:00:00Z",
+  });
+  const cfWorker1 = makeRun({
+    id: "run-cf-1",
+    project_id: cfPage.id,
+    parent_run_id: root.id,
+    depth: 1,
+    status: "running",
+    label: "no-black-editor",
+    cost_usd: 0.4,
+    updated_at: "2026-12-28T10:05:00Z",
+  });
+  const cfWorker2 = makeRun({
+    id: "run-cf-2",
+    project_id: cfPage.id,
+    parent_run_id: root.id,
+    depth: 1,
+    status: "done",
+    label: "page-updater",
+    cost_usd: 0.2,
+    updated_at: "2026-12-28T10:04:00Z",
+  });
+
+  const allRuns = [root, cfWorker1, cfWorker2];
+
+  // groupRunFamilies: ai-home keeps full family with both cross-repo children; cloudflare-page has 0 ghost families
+  const aiGroups = groupRunFamilies(allRuns, aiHome.id);
+  assert.equal(aiGroups.length, 1);
+  assert.equal(aiGroups[0].root.id, root.id);
+  assert.deepEqual(
+    aiGroups[0].children.map((c) => c.id),
+    [cfWorker1.id, cfWorker2.id],
+  );
+  assert.equal(aiGroups[0].runningCount, 1);
+  assert.equal(groupRunFamilies(allRuns, cfPage.id).length, 0);
+
+  // sortProjectsByActivity: activeCount & runCount belong to ai-home, zero on cloudflare-page
+  const sorted = sortProjectsByActivity([cfPage, aiHome], allRuns);
+  assert.equal(sorted[0].project.id, aiHome.id);
+  assert.equal(sorted[0].runCount, 1);
+  assert.equal(sorted[0].activeCount, 1);
+  assert.equal(sorted[1].project.id, cfPage.id);
+  assert.equal(sorted[1].runCount, 0);
+  assert.equal(sorted[1].activeCount, 0);
+
+  // summarizeProjectActivity & resolveComposerPillDisplay: cloudflare-page has zero ghost active/approval counts
+  const ov = makeOverview({
+    projects: [aiHome, cfPage],
+    runs: allRuns,
+    approvals: [
+      makeApproval({
+        id: "apr-cross",
+        run_id: cfWorker1.id,
+        project_id: cfPage.id,
+        title: "deploy preview",
+        status: "pending",
+      }),
+    ],
+  });
+  const aiSummary = summarizeProjectActivity(ov, "/dev/ai-home");
+  assert.equal(aiSummary.activeRuns, 1);
+  assert.equal(aiSummary.pendingApprovals, 1);
+  const cfSummary = summarizeProjectActivity(ov, "/dev/cloudflare-page");
+  assert.equal(cfSummary.activeRuns, 0);
+  assert.equal(cfSummary.pendingApprovals, 0);
+  assert.deepEqual(resolveComposerPillDisplay(ov, true, "/dev/cloudflare-page"), {
+    label: "Ensemble",
+    icon: "Hexagon",
+    projectId: cfPage.id,
+  });
+});

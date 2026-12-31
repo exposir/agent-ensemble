@@ -24,6 +24,7 @@ func TestBuildLaunchdPlistNormalizeAndStatusProbe(t *testing.T) {
 		"<string>daemon</string>",
 		"<string>127.0.0.1:7337</string>",
 		"<key>KeepAlive</key>",
+		"<key>AbandonProcessGroup</key>",
 		"/Users/test/.ensemble&amp;dev/logs/daemon.log",
 	} {
 		if !strings.Contains(xml, want) {

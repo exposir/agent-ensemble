@@ -773,7 +773,7 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(sonnetOption);
     expect(useEnsembleStore.getState().model).toBe("claude-sonnet-4-6");
 
-    const goalArea = screen.getByPlaceholderText(/开启新会话/);
+    const goalArea = screen.getByPlaceholderText(/输入任务/);
     fireEvent.change(goalArea, { target: { value: "Run P3 matrix verification" } });
     // Shift+Enter must NOT submit
     fireEvent.keyDown(goalArea, { key: "Enter", shiftKey: true });
@@ -1636,10 +1636,11 @@ describe("Agent Ensemble Nova UI", () => {
     });
     fireEvent.click(childBtn);
     expect(useEnsembleStore.getState().selectedRunId).toBe("run_child1");
-    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("当前会话组长");
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("发给组长");
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("正在看 advocate-single-conn");
 
     // Sending message while inspecting child routes to POST /api/runs/run_root1/steer (session Lead)!
-    const leadArea = screen.getByPlaceholderText(/当前会话组长/);
+    const leadArea = screen.getByPlaceholderText(/继续追问或追加任务/);
     fireEvent.change(leadArea, { target: { value: "Audit auth module next" } });
     fireEvent.keyDown(leadArea, { key: "Enter" });
     await waitFor(() => {
@@ -1651,7 +1652,7 @@ describe("Agent Ensemble Nova UI", () => {
 
     // Explicitly click "插话干预此成员" -> routes to POST /api/runs/run_child1/steer!
     fireEvent.click(screen.getByTestId("composer-intervene-peer"));
-    const steerArea = screen.getByPlaceholderText(/追加纠偏或补充要求/);
+    const steerArea = screen.getByPlaceholderText(/发送纠偏指令/);
     fireEvent.change(steerArea, { target: { value: "Double check mutex order" } });
     fireEvent.keyDown(steerArea, { key: "Enter" });
     await waitFor(() => {
@@ -1663,7 +1664,7 @@ describe("Agent Ensemble Nova UI", () => {
 
     // Click "新建会话" -> starts a brand-new parallel Session Lead via POST /api/runs with mode=team!
     fireEvent.click(screen.getByTestId("composer-new-session"));
-    const newSessionArea = screen.getByPlaceholderText(/开启新会话/);
+    const newSessionArea = screen.getByPlaceholderText(/输入任务/);
     fireEvent.change(newSessionArea, { target: { value: "Parallel repo audit" } });
     fireEvent.keyDown(newSessionArea, { key: "Enter" });
     await waitFor(() => {
@@ -1806,9 +1807,7 @@ describe("Agent Ensemble Nova UI", () => {
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("option", { name: /自动人数/ }));
 
-    const swarmArea = screen.getByPlaceholderText(
-      /入口代理自动评估人数，工蜂全自主协作，收官结构化汇总/,
-    );
+    const swarmArea = screen.getByPlaceholderText(/发起蜂群任务/);
     fireEvent.change(swarmArea, { target: { value: "- Audit A\n- Audit B" } });
     fireEvent.keyDown(swarmArea, { key: "Enter" });
 
@@ -1880,9 +1879,7 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(await screen.findByText("4 工蜂"));
     expect(screen.getByTitle("平级工蜂数量")).toHaveTextContent("4 工蜂");
 
-    const swarmArea = screen.getByPlaceholderText(
-      /4 名工蜂 0 秒直发，入口代理只读待命并收官汇总/,
-    );
+    const swarmArea = screen.getByPlaceholderText(/发起蜂群任务/);
     fireEvent.change(swarmArea, { target: { value: "- Audit A\n- Audit B" } });
     fireEvent.keyDown(swarmArea, { key: "Enter" });
 
@@ -2251,16 +2248,17 @@ describe("Agent Ensemble Nova UI", () => {
 
     // Default target is the read-only entry agent: never wakes or interrupts workers.
     const banner = screen.getByTestId("composer-lead-banner");
-    expect(banner).toHaveTextContent("只读问入口");
-    expect(banner).toHaveTextContent("向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）");
+    expect(banner).toHaveTextContent(/^蜂群$/);
     const gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     const blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
+    expect(gatewayBtn).toHaveTextContent("只读问入口");
     expect(gatewayBtn).toHaveAttribute("aria-pressed", "true");
     expect(blackboardBtn).toHaveAttribute("aria-pressed", "false");
-
-    let textarea = screen.getByPlaceholderText(
-      /向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）/,
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "不打断工蜂 · Enter 发送",
     );
+
+    let textarea = screen.getByPlaceholderText("向入口追问…");
     fireEvent.change(textarea, { target: { value: "现在进展如何？" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => expect(steerCalls()).toHaveLength(1));
@@ -2277,12 +2275,12 @@ describe("Agent Ensemble Nova UI", () => {
     expect(gatewayBtn).toHaveAttribute("aria-pressed", "false");
     expect(blackboardBtn).toHaveAttribute("aria-pressed", "true");
     const boardBanner = screen.getByTestId("composer-lead-banner");
-    expect(boardBanner).toHaveTextContent("投递黑板");
-    expect(boardBanner).toHaveTextContent("向共享黑板投递新任务（运行中工蜂自由认领）");
+    expect(boardBanner).toHaveTextContent("蜂群 · 黑板");
     expect(boardBanner).toHaveClass("text-[var(--amber)]");
-    textarea = screen.getByPlaceholderText(
-      /向共享黑板投递新任务（运行中工蜂自由认领）/,
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "工蜂自由认领 · Enter 发送",
     );
+    textarea = screen.getByPlaceholderText("投递新任务到共享黑板…");
     fireEvent.change(textarea, { target: { value: "新增任务：补齐 parser 边界单测" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => expect(steerCalls()).toHaveLength(2));
@@ -2312,9 +2310,9 @@ describe("Agent Ensemble Nova UI", () => {
       "true",
     );
     expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(
-      "向共享黑板投递新任务（运行中工蜂自由认领）",
+      "蜂群 · 黑板",
     );
-    textarea = screen.getByPlaceholderText(/向共享黑板投递新任务/);
+    textarea = screen.getByPlaceholderText("投递新任务到共享黑板…");
     fireEvent.change(textarea, { target: { value: "追加一条黑板核验任务" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => expect(steerCalls()).toHaveLength(3));
@@ -2329,7 +2327,7 @@ describe("Agent Ensemble Nova UI", () => {
       "aria-pressed",
       "true",
     );
-    textarea = screen.getByPlaceholderText(/向蜂群入口代理询问进展或追问/);
+    textarea = screen.getByPlaceholderText("向入口追问…");
     fireEvent.change(textarea, { target: { value: "收口前请汇总证据" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     await waitFor(() => expect(steerCalls()).toHaveLength(4));
@@ -3239,27 +3237,28 @@ describe("Agent Ensemble Nova UI", () => {
       )!;
     };
 
-    // Settled swarm: banner + both segmented buttons agree on 问入口/补查.
+    // Settled swarm: compact banner + segmented button shows 问入口/补查 + crisp hint.
     fireEvent.click(findSidebarRunButton("已收口蜂群"));
     await waitFor(() =>
       expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_done"),
     );
     const settledBanner = screen.getByTestId("composer-lead-banner");
-    expect(settledBanner).toHaveTextContent("问入口/补查");
-    expect(settledBanner).toHaveTextContent(
-      "向蜂群入口代理追问细节或补查（入口自主评估直答或按需唤醒热工蜂）",
-    );
+    expect(settledBanner).toHaveTextContent(/^蜂群$/);
     let gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     let blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
     expect(gatewayBtn).toHaveTextContent("问入口/补查");
     expect(gatewayBtn).not.toHaveTextContent("只读问入口");
     expect(blackboardBtn).toHaveTextContent("投递黑板");
-    expect(
-      screen.getByPlaceholderText(/向蜂群入口代理追问细节/),
-    ).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("向入口追问…")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "自动评估直答或按需唤醒 · Enter 发送",
+    );
 
     fireEvent.click(blackboardBtn);
-    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("投递黑板");
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("蜂群 · 黑板");
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "按选定名额唤醒工蜂 · Enter 发送",
+    );
     expect(screen.getByTestId("composer-swarm-wake-1")).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("composer-swarm-wake-all")).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(screen.getByTestId("composer-swarm-wake-all"));
@@ -3268,7 +3267,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(blackboardBtn).toHaveTextContent("投递黑板");
 
     // Running swarm remembers blackboard across session switches while hiding the wake selector,
-    // and keeps the original read-only gateway labels on the gateway button/banner.
+    // and keeps the original read-only gateway labels on the gateway button/hint.
     fireEvent.click(findSidebarRunButton("运行中蜂群"));
     await waitFor(() =>
       expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_live"),
@@ -3283,9 +3282,9 @@ describe("Agent Ensemble Nova UI", () => {
 
     fireEvent.click(gatewayBtn);
     const liveBanner = screen.getByTestId("composer-lead-banner");
-    expect(liveBanner).toHaveTextContent("只读问入口");
-    expect(liveBanner).toHaveTextContent(
-      "向蜂群入口代理询问进展或追问（只读，不打断运行中工蜂）",
+    expect(liveBanner).toHaveTextContent(/^蜂群$/);
+    expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
+      "不打断工蜂 · Enter 发送",
     );
   });
 
@@ -4393,12 +4392,13 @@ describe("Agent Ensemble Nova UI", () => {
     });
     expect(sidebar).not.toHaveTextContent("Leaderless Peer Swarm Mission");
 
-    // 2. Composer banner shows cleaned target title
-    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(
-      "修复数据库连接泄漏",
-    );
+    // 2. Composer banner stays compact without repeating generic placeholder or long title
+    expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent(/^蜂群$/);
     expect(screen.getByTestId("composer-lead-banner")).not.toHaveTextContent(
       "无组长蜂群 (3工蜂)",
+    );
+    expect(screen.getByTestId("composer-lead-banner")).not.toHaveTextContent(
+      "修复数据库连接泄漏",
     );
 
     // 3. Topology node cards strip boilerplate and placeholder labels
@@ -4547,5 +4547,148 @@ describe("Agent Ensemble Nova UI", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("jump-to-bottom-btn")).not.toBeInTheDocument(),
     );
+  });
+
+  it("keeps cross-repo child runs nested under their root workspace with cross-repo badges and zero ghost roots in target workspace", async () => {
+    const now = new Date().toISOString();
+    const aiHomeProj = {
+      id: "proj_ai_home",
+      name: "ai-home",
+      path: "/tmp/ai-home",
+      default_agent: "agy",
+      default_model: "gemini-4-neon-high",
+      sandbox_mode: "worktree" as const,
+      max_parallel: 4,
+      max_depth: 3,
+      max_budget_usd: 10,
+      budget_used_usd: 0,
+    };
+    const cfPageProj = {
+      id: "proj_cf_page",
+      name: "cloudflare-page",
+      path: "/tmp/cloudflare-page",
+      default_agent: "agy",
+      default_model: "gemini-4-neon-high",
+      sandbox_mode: "worktree" as const,
+      max_parallel: 4,
+      max_depth: 3,
+      max_budget_usd: 10,
+      budget_used_usd: 0,
+    };
+    const crossOverview = {
+      ...makeOverviewFixture(),
+      projects: [cfPageProj, aiHomeProj],
+      runs: [
+        {
+          id: "run_ai_root",
+          project_id: "proj_ai_home",
+          depth: 0,
+          mode: "team" as const,
+          label: "lead-ai-home",
+          goal: "跨仓协作审校与页面更新",
+          status: "idle" as const,
+          priority: 50,
+          cost_usd: 0.1,
+          input_tokens: 100,
+          output_tokens: 100,
+          duration_ms: 1000,
+          created_by: "human",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "run_cf_child_1",
+          project_id: "proj_cf_page",
+          parent_run_id: "run_ai_root",
+          depth: 1,
+          mode: "solo" as const,
+          label: "no-black-editor",
+          goal: "审校文章",
+          status: "running" as const,
+          priority: 50,
+          cost_usd: 0.05,
+          input_tokens: 50,
+          output_tokens: 50,
+          duration_ms: 500,
+          created_by: "run_ai_root",
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "run_cf_child_2",
+          project_id: "proj_cf_page",
+          parent_run_id: "run_ai_root",
+          depth: 1,
+          mode: "solo" as const,
+          label: "page-updater",
+          goal: "更新站点",
+          status: "done" as const,
+          priority: 50,
+          cost_usd: 0.05,
+          input_tokens: 50,
+          output_tokens: 50,
+          duration_ms: 500,
+          created_by: "run_ai_root",
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      posts: [],
+      tasks: [],
+      approvals: [],
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === "/api/overview") {
+          return { ok: true, json: async () => crossOverview };
+        }
+        return { ok: true, json: async () => ({}) };
+      }),
+    );
+
+    render(<App />);
+    const toggleBtn = await screen.findByTestId("toggle-team-run_ai_root");
+    expect(toggleBtn.textContent).toContain("2");
+    const sidebar = toggleBtn.closest("aside") as HTMLElement;
+    expect(sidebar).toBeTruthy();
+
+    // Default collapsed: neither cross-repo child should appear as a ghost top-level run in sidebar
+    expect(within(sidebar).queryByText("no-black-editor")).not.toBeInTheDocument();
+    expect(within(sidebar).queryByText("page-updater")).not.toBeInTheDocument();
+
+    // Manually expand ai-home root team -> both cross-repo children render inside sidebar with cross-repo badges
+    fireEvent.click(toggleBtn);
+    const editorBtn = await within(sidebar).findByRole("button", {
+      name: /no-black-editor/,
+    });
+    expect(
+      within(sidebar).getByTestId("cross-repo-badge-run_cf_child_1"),
+    ).toHaveTextContent("cloudflare-page");
+    expect(
+      within(sidebar).getByTestId("cross-repo-badge-run_cf_child_2"),
+    ).toHaveTextContent("cloudflare-page");
+
+    // Searching target repo name keeps the initiating root family visible under ai-home
+    const searchInput = within(sidebar).getByPlaceholderText("搜索任务或工作区...");
+    fireEvent.change(searchInput, { target: { value: "cloudflare-page" } });
+    expect(within(sidebar).getByTestId("toggle-team-run_ai_root")).toBeInTheDocument();
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    // Selecting the cross-repo child keeps selectedProjId anchored on the root workspace (ai-home)
+    fireEvent.click(editorBtn);
+    expect(useEnsembleStore.getState().selectedRunId).toBe("run_cf_child_1");
+    expect(useEnsembleStore.getState().selectedProjId).toBe("proj_ai_home");
+
+    // Switching to Topology with projectOnly keeps the cross-repo family visible instead of hiding it
+    useEnsembleStore.getState().setTopologyPrefs({ projectOnly: true });
+    fireEvent.click(screen.getByRole("button", { name: "拓扑图" }));
+    const canvas = await screen.findByTestId("topology-canvas");
+    expect(
+      canvas.querySelector('[data-topo-node="run_ai_root"]'),
+    ).toBeTruthy();
+    expect(
+      canvas.querySelector('[data-topo-node="run_cf_child_1"]'),
+    ).toBeTruthy();
   });
 });

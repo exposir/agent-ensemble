@@ -219,7 +219,7 @@ func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
 		{
 			name:   "WorkerAutonomySystemPrompt",
 			prompt: WorkerAutonomySystemPrompt,
-			wants:  []string{"自治成员", "不派生子代理", "paseo-progress", "交叉证伪", "上报", "ensemble approve"},
+			wants:  []string{"自治成员", "不派生子代理", "paseo-progress", "派生并行切片", "交叉证伪", "上报", "ensemble approve"},
 		},
 	} {
 		if len(tc.prompt) > 600 {
@@ -234,6 +234,9 @@ func TestDelegateModeSystemPromptCoversOverrideAndTwoWaySplit(t *testing.T) {
 	}
 	if strings.Contains(DelegateModeSystemPrompt, "零工具直接回答") {
 		t.Fatalf("DelegateModeSystemPrompt must not advertise direct zero-tool answering:\n%s", DelegateModeSystemPrompt)
+	}
+	if strings.Contains(WorkerAutonomySystemPrompt, "拉专才") {
+		t.Fatalf("WorkerAutonomySystemPrompt must not contain persona/specialist phrasing:\n%s", WorkerAutonomySystemPrompt)
 	}
 	for _, reason := range []string{
 		DelegateBashDenyReason,
