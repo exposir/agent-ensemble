@@ -317,24 +317,48 @@ func selectSwarmWakeTargetsTx(ctx context.Context, tx *sql.Tx, rootID string, op
 		if deficit := desired - (len(active) + len(wake)); deficit > 0 {
 			spawnNeed = min(deficit, room)
 		}
-	default: // WakeWorkers == 0 (auto)
-		if len(targetTokens) == 0 && len(active) == 0 {
-			desired := taskCount
-			if desired <= 0 {
-				desired = 1
-			}
-			if desired > MaxSwarmWorkers {
-				desired = MaxSwarmWorkers
-			}
-			for _, w := range terminal {
-				if len(wake) >= desired {
-					break
+	default: // WakeWorkers == 0 (auto: unified backlog-driven elasticity for both settled & mid-wave)
+		if len(targetTokens) == 0 {
+			if len(active) == 0 {
+				desired := taskCount
+				if desired <= 0 {
+					desired = 1
 				}
-				selected[w.ID] = true
-				wake = append(wake, w)
-			}
-			if deficit := desired - len(wake); deficit > 0 {
-				spawnNeed = min(deficit, room)
+				if desired > MaxSwarmWorkers {
+					desired = MaxSwarmWorkers
+				}
+				for _, w := range terminal {
+					if len(wake) >= desired {
+						break
+					}
+					selected[w.ID] = true
+					wake = append(wake, w)
+				}
+				if deficit := desired - len(wake); deficit > 0 {
+					spawnNeed = min(deficit, room)
+				}
+			} else {
+				var existingOpen int
+				_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM team_tasks WHERE root_run_id=? AND status='open'`, rootID).Scan(&existingOpen)
+				freeOrStarting := 0
+				for _, w := range active {
+					if w.Status == RunIdle || w.Status == RunPending {
+						freeOrStarting++
+					}
+				}
+				backlog := existingOpen + max(0, taskCount)
+				if need := backlog - freeOrStarting; need > 0 {
+					for _, w := range terminal {
+						if len(wake) >= need {
+							break
+						}
+						selected[w.ID] = true
+						wake = append(wake, w)
+					}
+					if deficit := need - len(wake); deficit > 0 {
+						spawnNeed = min(deficit, room)
+					}
+				}
 			}
 		}
 	}

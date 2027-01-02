@@ -255,16 +255,12 @@ describe("Composer defaults and legacy model migration", () => {
     );
 
     fireEvent.click(screen.getByTestId("composer-swarm-deliver-blackboard"));
-    fireEvent.click(screen.getByTestId("composer-swarm-wake-select"));
-    const expandOpt = screen
-      .getAllByRole("option")
-      .find((opt) => opt.textContent?.includes("扩至 6人"));
-    expect(expandOpt).toBeTruthy();
-    fireEvent.click(expandOpt!);
     expect(useEnsembleStore.getState().swarmDeliver).toBe("blackboard");
-    expect(useEnsembleStore.getState().swarmWakeWorkers).toBe(6);
+    expect(screen.queryByTestId("composer-swarm-wake-select")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-up")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-down")).not.toBeInTheDocument();
 
-    // Switch to another settled swarm session: previous choice (6) stays intact.
+    // Switch to another settled swarm session: blackboard deliver stays remembered, scaling stays automatic.
     useEnsembleStore.setState({ selectedRunId: swarmB.id });
     rerender(<ComposerBar curRun={swarmB} curProj={project} onRefresh={vi.fn()} />);
 
@@ -272,10 +268,10 @@ describe("Composer defaults and legacy model migration", () => {
       "aria-pressed",
       "true",
     );
-    expect(screen.getByTestId("composer-swarm-wake-select")).toHaveTextContent("扩至 6人");
+    expect(screen.queryByTestId("composer-swarm-wake-select")).not.toBeInTheDocument();
 
     const area = screen.getByPlaceholderText(/投递新任务到共享黑板/);
-    fireEvent.change(area, { target: { value: "扩容到 6 人并行核对边缘场景" } });
+    fireEvent.change(area, { target: { value: "并行核对边缘场景" } });
     fireEvent.keyDown(area, { key: "Enter" });
 
     await waitFor(() =>
@@ -287,12 +283,11 @@ describe("Composer defaults and legacy model migration", () => {
       ([u]) => String(u) === "/api/runs/run_swarm_b/steer",
     )!;
     expect(JSON.parse(String((steerCall[1] as RequestInit).body))).toEqual({
-      message: "扩容到 6 人并行核对边缘场景",
+      message: "并行核对边缘场景",
       deliver: "blackboard",
-      wake_workers: 6,
     });
 
-    // Live (non-settled) swarm exposes +1 工蜂 & -1 elastic scale controls calling POST /api/runs/{id}/scale
+    // Live (non-settled) swarm also keeps scaling autonomous (no manual +1 / -1 human buttons).
     const liveRoot: Run = { ...swarmB, status: "idle" };
     const liveW1: Run = { ...workerB1, status: "running" };
     const liveW2: Run = { ...workerB2, status: "running" };
@@ -304,27 +299,8 @@ describe("Composer defaults and legacy model migration", () => {
       },
     });
     rerender(<ComposerBar curRun={liveRoot} curProj={project} onRefresh={vi.fn()} />);
-    fireEvent.click(screen.getByTestId("composer-swarm-scale-up"));
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(([u]) => String(u) === "/api/runs/run_swarm_b/scale"),
-      ).toBe(true),
-    );
-    const upCall = fetchMock.mock.calls.find(
-      ([u]) => String(u) === "/api/runs/run_swarm_b/scale",
-    )!;
-    expect(JSON.parse(String((upCall[1] as RequestInit).body))).toEqual({ add: 1 });
-
-    fireEvent.click(screen.getByTestId("composer-swarm-scale-down"));
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.filter(([u]) => String(u) === "/api/runs/run_swarm_b/scale"),
-      ).toHaveLength(2),
-    );
-    const downCall = fetchMock.mock.calls.filter(
-      ([u]) => String(u) === "/api/runs/run_swarm_b/scale",
-    )[1]!;
-    expect(JSON.parse(String((downCall[1] as RequestInit).body))).toEqual({ target: 1 });
+    expect(screen.queryByTestId("composer-swarm-scale-up")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-down")).not.toBeInTheDocument();
   });
 
   it("persists swarmDeliver and swarmWakeWorkers (0..16 and -1) and builds dynamic wake/scale tiers", () => {
@@ -611,7 +587,7 @@ describe("Composer defaults and legacy model migration", () => {
     expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("蜂群 · 黑板");
     expect(screen.getByPlaceholderText("投递新任务到共享黑板…")).toBeInTheDocument();
     expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
-      "工蜂自由认领 · Enter 发送",
+      "工蜂自动认领 · 按任务负载弹性增援 · Enter 发送",
     );
   });
 });

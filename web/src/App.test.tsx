@@ -2278,7 +2278,7 @@ describe("Agent Ensemble Nova UI", () => {
     expect(boardBanner).toHaveTextContent("蜂群 · 黑板");
     expect(boardBanner).toHaveClass("text-[var(--amber)]");
     expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
-      "工蜂自由认领 · Enter 发送",
+      "工蜂自动认领 · 按任务负载弹性增援 · Enter 发送",
     );
     textarea = screen.getByPlaceholderText("投递新任务到共享黑板…");
     fireEvent.change(textarea, { target: { value: "新增任务：补齐 parser 边界单测" } });
@@ -3257,27 +3257,23 @@ describe("Agent Ensemble Nova UI", () => {
     fireEvent.click(blackboardBtn);
     expect(screen.getByTestId("composer-lead-banner")).toHaveTextContent("蜂群 · 黑板");
     expect(screen.getByTestId("composer-footer-hint")).toHaveTextContent(
-      "按选定并发弹性唤醒或扩容 · Enter 发送",
+      "按任务数自动弹性唤醒或扩容 · Enter 发送",
     );
-    const wakeSelect = screen.getByTestId("composer-swarm-wake-select");
-    expect(wakeSelect).toHaveTextContent("自动并发");
-    fireEvent.click(wakeSelect);
-    const allOpt = screen
-      .getAllByRole("option")
-      .find((opt) => opt.textContent?.includes("全队"));
-    if (allOpt) {
-      fireEvent.click(allOpt);
-    }
+    expect(screen.queryByTestId("composer-swarm-wake-select")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-up")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-down")).not.toBeInTheDocument();
     expect(gatewayBtn).toHaveTextContent("问入口/补查");
     expect(blackboardBtn).toHaveTextContent("投递黑板");
 
-    // Running swarm remembers blackboard across session switches while hiding the wake selector,
+    // Running swarm remembers blackboard across session switches with zero manual scale buttons,
     // and keeps the original read-only gateway labels on the gateway button/hint.
     fireEvent.click(findSidebarRunButton("运行中蜂群"));
     await waitFor(() =>
       expect(useEnsembleStore.getState().selectedRunId).toBe("run_swarm_live"),
     );
     expect(screen.queryByTestId("composer-swarm-wake-select")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-up")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("composer-swarm-scale-down")).not.toBeInTheDocument();
     gatewayBtn = screen.getByTestId("composer-swarm-deliver-gateway");
     blackboardBtn = screen.getByTestId("composer-swarm-deliver-blackboard");
     expect(blackboardBtn).toHaveAttribute("aria-pressed", "true");

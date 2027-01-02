@@ -507,16 +507,25 @@ func TestPostSwarmFollowupWaveSelectiveWorkersAndPeerTargeting(t *testing.T) {
 		t.Fatalf("unexpected delivered_to suppression: %+v (want peer-1 & peer-3 suppressed, peer-2 unread)", posts[0].DeliveredTo)
 	}
 
-	// 3. Mid-wave human blackboard drop (peer-2 is idle/active) must wake 0 extra sleeping workers.
+	// 3. Mid-wave human blackboard drop while peer-2 is idle with 1 already-open task + 1 new task
+	// creates a 2-task backlog vs 1 free worker, so auto mode wakes exactly 1 sleeping warm peer
+	// (leaving the 3rd sleeping peer untouched at 0 tokens).
 	_, _, wokenMid, err := st.PostSwarmFollowupWaveWithOptions(ctx, root.ID, "human", "mid-wave extra", SwarmFollowupOptions{
 		RequireSettled: false,
 		WakeWorkers:    0,
 	})
-	if err != nil || len(wokenMid) != 0 {
-		t.Fatalf("mid-wave auto blackboard drop must wake 0 sleeping workers, got %d err=%v", len(wokenMid), err)
+	if err != nil || len(wokenMid) != 1 {
+		t.Fatalf("mid-wave auto blackboard drop with 2-task backlog vs 1 free worker must wake 1 sleeping worker, got %d err=%v", len(wokenMid), err)
 	}
-	if w0, _ := st.GetRun(ctx, workers[0].ID); w0.Status != RunDone {
-		t.Fatalf("mid-wave drop must keep peer-1 done, got %s", w0.Status)
+	stillDone := 0
+	for _, w := range workers {
+		cur, _ := st.GetRun(ctx, w.ID)
+		if cur.Status == RunDone {
+			stillDone++
+		}
+	}
+	if stillDone != 1 {
+		t.Fatalf("expected 1 remaining peer to stay done at 0 tokens, got %d", stillDone)
 	}
 }
 
@@ -669,5 +678,24 @@ func TestSwarmFollowupElasticScaleUpDownAndAuto(t *testing.T) {
 	})
 	if err != nil || len(auto5) != 5 {
 		t.Fatalf("auto 5-task wave on 3-peer pool expected 5 activated workers (3 warm + 2 spawned), got %d err=%v", len(auto5), err)
+	}
+
+	// Case 4: Mid-wave busy auto-scale (WakeWorkers=0): when all 3 existing peers are running
+	// (0 idle/pending) and human drops 2 new tasks, store automatically spawns 2 extra peers to absorb backlog.
+	rootMid, workersMid, _, err := st.CreateSwarm(ctx, SwarmRequest{
+		ProjectID: proj.ID, Goal: "mid-wave busy auto scale", Workers: 3, SandboxMode: SandboxNone,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range workersMid {
+		_ = st.UpdateRunStatus(ctx, w.ID, RunRunning, "", "", "", "", 0, 0)
+	}
+	_, _, midSpawned, err := st.PostSwarmFollowupWaveWithOptions(ctx, rootMid.ID, "human", "- extra audit A\n- extra audit B", SwarmFollowupOptions{
+		RequireSettled: false,
+		WakeWorkers:    0,
+	})
+	if err != nil || len(midSpawned) != 2 {
+		t.Fatalf("mid-wave busy 2-task backlog expected 2 auto-spawned workers, got %d err=%v", len(midSpawned), err)
 	}
 }

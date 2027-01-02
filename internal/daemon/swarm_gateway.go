@@ -207,8 +207,8 @@ func formatSwarmGatewayHumanPrompt(rootID string, mail []store.Post, rosterText 
 		b.WriteString("All workers are settled. Inspect via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
 		b.WriteString("Answer directly only to clarify/restate existing verified worker outputs, or run host-external actions via `ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait` (`--confirm` for sign-off); for any new evaluation, new question, deeper analysis, or change, call `ensemble swarm-post --workers <1..16|all> [--peers <peer,...>] [--task \"...\"] \"...\"` once (wakes N warm peers when N<=pool, auto-scales new equal peers up to 16 when N>pool, or scales by task count when omitted).\n")
 	} else {
-		b.WriteString("### Swarm Gateway — Human Follow-up (Read-Only)\n")
-		b.WriteString("Observe live state read-only via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`.\n")
+		b.WriteString("### Swarm Gateway — Human Follow-up (Observe & Scale)\n")
+		b.WriteString("Observe live state via `ensemble peers`, `ensemble task list`, `ensemble board --run " + rootID + "`, `ensemble show <peer_id>`, `ensemble diff " + rootID + "`; scale active peers autonomously via `ensemble swarm-scale --add N | --target N` (1..16) if task backlog or redundancy warrants.\n")
 	}
 	if rosterText != "" {
 		b.WriteString("\n### Team Roster\n")

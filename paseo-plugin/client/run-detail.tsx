@@ -8,7 +8,6 @@ import {
   type TurnOrchestrationSummary,
 } from "../shared/turn-orchestration";
 import {
-  buildSwarmWakeOptions,
   clearRememberedSteerDraft,
   extractCleanTurnPrompt,
   extractConclusionMeta,
@@ -29,11 +28,9 @@ import {
   isGenericSwarmLabel,
   isSwarmDeliverSettled,
   isTerminalStatus,
-  MAX_SWARM_WORKERS,
   rememberDetailSection,
   rememberSteerDraft,
   rememberSwarmDeliver,
-  rememberSwarmWakeWorkers,
   resolveEffectiveSwarmDeliver,
   resolveFamilyStatus,
   runDisplayAgent,
@@ -187,7 +184,7 @@ function taskStatusLabel(status: string): string {
 
 export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onBack }: RunDetailProps) {
   const { detail, isLoading, isFetching, error, refresh } = useEnsembleRunDetail(runId);
-  const { steerRun, runAction, renameRun, scaleSwarm } = useEnsembleActions();
+  const { steerRun, runAction, renameRun } = useEnsembleActions();
 
   const [section, setSectionState] = useState<DetailSection>(() => getRememberedDetailSection());
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null);
@@ -203,9 +200,6 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
   const [deliver, setDeliverState] = useState<SwarmDeliverMode>(
     () => getRememberedSwarmDeliverPrefs().deliver,
   );
-  const [wakeWorkers, setWakeWorkersState] = useState<number>(
-    () => getRememberedSwarmDeliverPrefs().wakeWorkers,
-  );
   const [steerText, setSteerTextState] = useState<string>(() => getRememberedSteerDraft(runId));
 
   const selectSection = useCallback((next: DetailSection) => {
@@ -214,10 +208,6 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
 
   const selectDeliver = useCallback((next: SwarmDeliverMode) => {
     setDeliverState(rememberSwarmDeliver(next));
-  }, []);
-
-  const selectWakeWorkers = useCallback((next: number) => {
-    setWakeWorkersState(rememberSwarmWakeWorkers(next));
   }, []);
 
   const handleSteerTextChange = useCallback(
@@ -383,11 +373,7 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
     if (!message || !anchorRun) return;
     const input: SteerRunInput = { id: anchorRun.id, message };
     if (isSwarm && root && anchorRun.id === root.id) {
-      const effectiveDeliver = resolveEffectiveSwarmDeliver(deliver, canDeliverBlackboard);
-      input.deliver = effectiveDeliver;
-      if (effectiveDeliver === "blackboard" && swarmSettled) {
-        input.wakeWorkers = wakeWorkers;
-      }
+      input.deliver = resolveEffectiveSwarmDeliver(deliver, canDeliverBlackboard);
     }
     void steerMutate(input)
       .then(() => {
@@ -409,8 +395,6 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
     root,
     deliver,
     canDeliverBlackboard,
-    swarmSettled,
-    wakeWorkers,
     steerMutate,
     runId,
     selectSection,
@@ -502,11 +486,11 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
         ? `定向插话 · ${anchorDisplayName}`
         : deliver === "blackboard" && canDeliverBlackboard
           ? swarmSettled
-            ? "按选定名额唤醒工蜂"
-            : "工蜂自由认领"
+            ? "按任务数自动弹性唤醒或扩容"
+            : "工蜂自动认领 · 按任务负载弹性增援"
           : swarmSettled
-            ? "自动评估直答或按需唤醒"
-            : "不打断工蜂"
+            ? "自动评估直答或按需扩缩工蜂"
+            : "观察进展 · 入口按需自动扩缩工蜂"
       : isChildSelected
         ? `定向插话 · ${anchorDisplayName}`
         : "发给组长";
@@ -1742,52 +1726,6 @@ export function RunDetail({ theme, runId, compact, liveHeadlines, approvals, onB
               selected={deliver === "blackboard"}
               onPress={() => selectDeliver("blackboard")}
             />
-            {deliver === "blackboard" && swarmSettled
-              ? buildSwarmWakeOptions(children.length, wakeWorkers).map((opt) => (
-                  <ChoiceChip
-                    key={String(opt.value)}
-                    theme={theme}
-                    compact={false}
-                    label={opt.label}
-                    selected={wakeWorkers === opt.value}
-                    onPress={() => selectWakeWorkers(opt.value)}
-                  />
-                ))
-              : null}
-            {!swarmSettled && children.length > 0 ? (
-              <>
-                {children.length < MAX_SWARM_WORKERS ? (
-                  <ChoiceChip
-                    theme={theme}
-                    compact={false}
-                    label={scaleSwarm.isPending ? "扩容中…" : "+1 工蜂"}
-                    selected={false}
-                    onPress={() => {
-                      if (scaleSwarm.isPending) return;
-                      void scaleSwarm
-                        .mutateAsync({ id: root.id, add: 1 })
-                        .then(() => void refresh())
-                        .catch(() => {});
-                    }}
-                  />
-                ) : null}
-                {activeMembers.length >= 2 ? (
-                  <ChoiceChip
-                    theme={theme}
-                    compact={false}
-                    label="-1 缩容"
-                    selected={false}
-                    onPress={() => {
-                      if (scaleSwarm.isPending) return;
-                      void scaleSwarm
-                        .mutateAsync({ id: root.id, target: activeMembers.length - 1 })
-                        .then(() => void refresh())
-                        .catch(() => {});
-                    }}
-                  />
-                ) : null}
-              </>
-            ) : null}
           </View>
         ) : null}
         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: textSize(theme, "sm") }}>

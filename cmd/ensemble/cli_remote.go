@@ -305,14 +305,15 @@ func runSwarmScale(ctx context.Context, st *store.Store, args []string, out io.W
 	targetFlag := fs.Int("target", 0, "desired active worker concurrency (1..16; scales up or down)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	pos := parseFlagsAnywhere(fs, args)
-	if len(pos) < 1 || (*addFlag <= 0 && *targetFlag <= 0) {
-		return fmt.Errorf("usage: ensemble swarm-scale <run_id> [--add N | --target N] [--json]")
+	id := strings.TrimSpace(os.Getenv("ENSEMBLE_RUN_ID"))
+	if len(pos) > 0 {
+		id = strings.TrimSpace(pos[0])
 	}
-	id := strings.TrimSpace(pos[0])
-	var (
-		res store.SwarmScaleResult
-		err error
-	)
+	if id == "" || (*addFlag <= 0 && *targetFlag <= 0) {
+		return fmt.Errorf("usage: ensemble swarm-scale [run_id] [--add N | --target N] [--json]")
+	}
+	var res store.SwarmScaleResult
+	var err error
 	if handled, daemonRes, derr := tryDaemonScaleSwarm(ctx, st, id, *addFlag, *targetFlag); handled {
 		if derr != nil {
 			return derr
@@ -326,19 +327,16 @@ func runSwarmScale(ctx context.Context, st *store.Store, args []string, out io.W
 		}
 		var allWorkers, activeWorkers []store.Run
 		for _, p := range peers {
-			if p.Depth == 0 {
-				continue
-			}
-			allWorkers = append(allWorkers, p)
-			if !p.Status.IsTerminal() {
-				activeWorkers = append(activeWorkers, p)
+			if p.Depth > 0 {
+				allWorkers = append(allWorkers, p)
+				if !p.Status.IsTerminal() {
+					activeWorkers = append(activeWorkers, p)
+				}
 			}
 		}
 		if *addFlag <= 0 && *targetFlag > 0 && *targetFlag < len(activeWorkers) {
 			drop := len(activeWorkers) - *targetFlag
-			sort.SliceStable(activeWorkers, func(i, j int) bool {
-				return activeWorkers[i].CreatedAt.After(activeWorkers[j].CreatedAt)
-			})
+			sort.SliceStable(activeWorkers, func(i, j int) bool { return activeWorkers[i].CreatedAt.After(activeWorkers[j].CreatedAt) })
 			cancelled := make([]store.Run, 0, drop)
 			for _, v := range activeWorkers[:drop] {
 				if uerr := st.UpdateRunStatus(ctx, v.ID, store.RunCancelled, "", "", "", "scaled down via CLI", 0, 0); uerr != nil {
@@ -350,17 +348,9 @@ func runSwarmScale(ctx context.Context, st *store.Store, args []string, out io.W
 				}
 			}
 			root, _ := st.GetRun(ctx, rootID)
-			res = store.SwarmScaleResult{
-				Root:       root,
-				Woken:      []store.Run{},
-				Spawned:    []store.Run{},
-				Cancelled:  cancelled,
-				PoolSize:   len(allWorkers),
-				ActiveSize: max(0, len(activeWorkers)-len(cancelled)),
-			}
+			res = store.SwarmScaleResult{Root: root, Woken: []store.Run{}, Spawned: []store.Run{}, Cancelled: cancelled, PoolSize: len(allWorkers), ActiveSize: max(0, len(activeWorkers)-len(cancelled))}
 		} else {
-			res, err = st.ScaleSwarmWorkers(ctx, rootID, *addFlag, *targetFlag)
-			if err != nil {
+			if res, err = st.ScaleSwarmWorkers(ctx, rootID, *addFlag, *targetFlag); err != nil {
 				return err
 			}
 		}

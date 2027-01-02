@@ -276,8 +276,8 @@ func TestSwarmGatewayHumanPromptSettledAllowsSwarmPost(t *testing.T) {
 		{ID: "run_w1", ParentRunID: "run_root", Depth: 1, Mode: store.RunModeSwarm, Status: store.RunRunning},
 	}
 	active := formatSwarmGatewayHumanPrompt("run_root", []store.Post{{FromRun: "human", Body: "进度?"}}, "", map[string]string{}, nil, activePeers)
-	if strings.Contains(active, "swarm-post") || strings.Contains(active, "ensemble approve") || strings.Contains(active, "Do NOT") || !strings.Contains(active, "(Read-Only)") {
-		t.Fatalf("active observe prompt must stay read-only without defensive Do NOT wording:\n%s", active)
+	if strings.Contains(active, "swarm-post") || strings.Contains(active, "ensemble approve") || strings.Contains(active, "Do NOT") || !strings.Contains(active, "ensemble swarm-scale") {
+		t.Fatalf("active observe prompt must advertise swarm-scale without swarm-post/approve or defensive Do NOT wording:\n%s", active)
 	}
 	quiesced := buildSwarmQuiescencePrompt(settledPeers[0], settledPeers, nil, nil, nil)
 	if strings.Contains(quiesced, "Do NOT") {

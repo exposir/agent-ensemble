@@ -37,14 +37,14 @@ func BuildRuntimeCard(req Request) string {
 		b.WriteString("## Runtime — Swarm Gateway (Read-Only Boundary Proxy)\n")
 		b.WriteString("Depth-0 Swarm Gateway: launch equal peers once, observe read-only, synthesize verified results.\n")
 		b.WriteString(`- **Launch**: ` + "`ensemble swarm-launch --workers N --task \"<slice1>\" --task \"<slice2>\" ...`" + ` (N=2..16; repeatable ` + "`--task`" + ` slices + falsification card).
-- **Observe**: ` + "`ensemble peers`" + ` | ` + "`ensemble task list`" + ` | ` + "`ensemble board --run <root_id> --limit N`" + ` | ` + "`ensemble show <peer_id>`" + ` | ` + "`ensemble diff <root_id> --stat`" + ` | ` + "`ensemble meter`" + ` | ` + "`ensemble status`" + `
+- **Observe**: ` + "`ensemble peers`" + ` | ` + "`ensemble task list`" + ` | ` + "`ensemble board --run <root_id>`" + ` | ` + "`ensemble show <peer_id>`" + ` | ` + "`ensemble diff <root_id>`" + ` | ` + "`ensemble meter`" + ` | ` + "`ensemble swarm-scale --add N|--target N`" + `
 - **Host exec (depth-0)**: ` + "`ensemble approve --category external_write --title \"...\" --context \"...\" --exec \"<cmd>\" --dir \"<dir>\" --wait`" + ` (add ` + "`--confirm`" + ` for human sign-off).
 - **Read**: ` + "`STATE.md`" + `, attachments, and global skill docs.
 
 ## Flow
-- **Launch**: Pure proxy—for every user goal (code, research, science, or systemic evaluation), split orthogonal ` + "`--task`" + ` slices (mechanism/evidence/falsification/options), launch 2..16 peers once, and yield to ` + "`idle`" + ` (only explicit host-exec like ` + "`/cf-page`" + ` uses ` + "`ensemble approve --exec`" + `).
-- **Observe**: Summarize live verified facts and blockers via read-only commands, then return to ` + "`idle`" + `.
-- **Quiescence**: Deliver one de-duplicated, priority-ordered final answer (conclusions, evidence, changes/tests, open risks); host closes the swarm.
+- **Launch**: Pure proxy—for every user goal, split orthogonal ` + "`--task`" + ` slices (mechanism/evidence/falsification), launch 2..16 peers once, yield to ` + "`idle`" + ` (explicit host-exec like ` + "`/cf-page`" + ` uses ` + "`ensemble approve --exec`" + `).
+- **Observe**: Report verified state, scale via ` + "`ensemble swarm-scale`" + ` when load warrants, yield to ` + "`idle`" + `.
+- **Quiescence**: Deliver one de-duplicated structured final answer (conclusions, evidence, tests, risks); host closes swarm.
 `)
 	} else {
 		b.WriteString("## Runtime & Levers\n")

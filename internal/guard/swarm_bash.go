@@ -74,6 +74,11 @@ func validateSwarmGatewayEnsembleArgs(args []delegateShellToken, phase string) b
 			return false
 		}
 		return validateSwarmPostArgs(rest)
+	case "swarm-scale":
+		if phase != "observe" && phase != "settled" {
+			return false
+		}
+		return validateSwarmScaleArgs(rest)
 	case "approve":
 		return validateSwarmApproveArgs(rest)
 	default:
@@ -161,6 +166,58 @@ func validateSwarmPostWorkersValue(raw string) bool {
 	}
 	n, err := strconv.Atoi(s)
 	return err == nil && n >= 1 && n <= 16
+}
+
+func validateSwarmScaleCount(raw string) bool {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	return err == nil && n >= 1 && n <= 16
+}
+
+// validateSwarmScaleArgs strictly allowlists `ensemble swarm-scale --add <1..16> | --target <1..16>`
+// for Swarm Gateway in `observe` and `settled` phases (no positional run_id so Gateway can only
+// ever scale its own ENSEMBLE_RUN_ID swarm).
+func validateSwarmScaleArgs(args []delegateShellToken) bool {
+	if len(args) == 0 {
+		return false
+	}
+	addSeen := false
+	targetSeen := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.hasSubst {
+			return false
+		}
+		v := a.value
+		switch {
+		case v == "--add" || v == "-add":
+			if i+1 >= len(args) || args[i+1].hasSubst || !validateSwarmScaleCount(args[i+1].value) {
+				return false
+			}
+			i++
+			addSeen = true
+		case strings.HasPrefix(v, "--add=") || strings.HasPrefix(v, "-add="):
+			if !validateSwarmScaleCount(v[strings.IndexByte(v, '=')+1:]) {
+				return false
+			}
+			addSeen = true
+		case v == "--target" || v == "-target":
+			if i+1 >= len(args) || args[i+1].hasSubst || !validateSwarmScaleCount(args[i+1].value) {
+				return false
+			}
+			i++
+			targetSeen = true
+		case strings.HasPrefix(v, "--target=") || strings.HasPrefix(v, "-target="):
+			if !validateSwarmScaleCount(v[strings.IndexByte(v, '=')+1:]) {
+				return false
+			}
+			targetSeen = true
+		case v == "--json" || v == "-json":
+			continue
+		default:
+			return false
+		}
+	}
+	return addSeen != targetSeen
 }
 
 // validateSwarmPostArgs validates `ensemble swarm-post [--workers <N|all>] [--peers <list>] [--task "..."] "<follow-up>"`

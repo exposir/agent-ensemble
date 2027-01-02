@@ -100,7 +100,7 @@ const SWARM_DELIVER_COPY = {
   blackboard: {
     label: "投递黑板",
     activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-    hint: "工蜂自由认领 · Enter 发送",
+    hint: "工蜂自动认领 · 按任务负载弹性增援 · Enter 发送",
     placeholder: "投递新任务到共享黑板…",
     toast: "已投递到蜂群共享黑板",
   },
@@ -117,9 +117,9 @@ const SWARM_SETTLED_GATEWAY_COPY = {
 const SWARM_SETTLED_BLACKBOARD_COPY = {
   label: "投递黑板",
   activeClass: "bg-[var(--amber-bg)] text-[var(--amber)]",
-  hint: "按选定并发弹性唤醒或扩容 · Enter 发送",
+  hint: "按任务数自动弹性唤醒或扩容 · Enter 发送",
   placeholder: "投递新任务到共享黑板…",
-  toast: "已投递到蜂群共享黑板并按需弹性唤醒工蜂",
+  toast: "已投递到蜂群共享黑板（系统已按任务数自动弹性唤醒/扩编工蜂）",
 };
 
 export function getSwarmDeliverCopy(mode: SteerDeliver, isSettled: boolean) {

@@ -799,3 +799,36 @@ func TestEvaluateSwarmPostSelectiveWakeFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateSwarmScaleGatewayWhitelist(t *testing.T) {
+	for _, phase := range []string{"observe", "settled"} {
+		for _, cmd := range []string{
+			`ensemble swarm-scale --add 2`,
+			`ensemble swarm-scale --add=1`,
+			`ensemble swarm-scale --target 6`,
+			`ensemble swarm-scale --target=16 --json`,
+		} {
+			if d := runSwarmBash(t, phase, cmd); !d.Allow {
+				t.Fatalf("phase=%s expected allow for %q, got deny: %s", phase, cmd, d.Reason)
+			}
+		}
+	}
+	// launch phase must reject swarm-scale (use swarm-launch once instead)
+	if d := runSwarmBash(t, "launch", `ensemble swarm-scale --add 2`); d.Allow {
+		t.Fatalf("launch phase must deny swarm-scale")
+	}
+	for _, cmd := range []string{
+		`ensemble swarm-scale`,
+		`ensemble swarm-scale --add 0`,
+		`ensemble swarm-scale --add 17`,
+		`ensemble swarm-scale --target 0`,
+		`ensemble swarm-scale --target 17`,
+		`ensemble swarm-scale --add 2 --target 5`,
+		`ensemble swarm-scale run_other --add 2`,
+		`ensemble swarm-scale --add $(echo 2)`,
+	} {
+		if d := runSwarmBash(t, "observe", cmd); d.Allow {
+			t.Fatalf("observe phase expected deny for %q, got allow", cmd)
+		}
+	}
+}

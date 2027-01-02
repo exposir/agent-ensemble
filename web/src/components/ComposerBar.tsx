@@ -1,6 +1,6 @@
 // [INPUT]: 依赖 react、motion/react、lucide-react、../lib/api、../lib/attachments、../lib/composer-options、../lib/run-display、../lib/utils、../store/use-ensemble-store、../store/use-toast-store 与 ./ui/NovaSelect
 // [OUTPUT]: 导出 ComposerBar 底部会话组长对话、新建会话（含 Swarm Gateway 自动/手动人数）、子成员定向插话、蜂群入口/黑板投递切换、按目标分桶保活草稿与多模态附件上传输入栏组件
-// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，按会话/目标分桶读写内存草稿，蜂群会话持久化记忆上次入口/黑板投递与唤醒人数选择，主输入框收口横向溢流
+// [POS]: web/src/components 的主指令输入器，支持附件选择、粘贴、拖拽与预览，按会话/目标分桶读写内存草稿，蜂群会话持久化记忆上次入口/黑板投递（扩缩容全交由入口代理与黑板自动负载弹性调度），主输入框收口横向溢流
 // [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -30,9 +30,7 @@ import {
   COMPOSER_MODEL_OPTIONS,
   COMPOSER_SANDBOX_OPTIONS,
   COMPOSER_WORKER_OPTIONS,
-  MAX_SWARM_WORKERS,
   SWARM_DELIVER_MODES,
-  buildSwarmWakeOptions,
   getSwarmDeliverCopy,
 } from "../lib/composer-options";
 import { runDisplayTitle } from "../lib/run-display";
@@ -85,8 +83,6 @@ export function ComposerBar({
   const setSwarmWorkers = useEnsembleStore((s) => s.setSwarmWorkers);
   const swarmDeliver = useEnsembleStore((s) => s.swarmDeliver);
   const setSwarmDeliver = useEnsembleStore((s) => s.setSwarmDeliver);
-  const swarmWakeWorkers = useEnsembleStore((s) => s.swarmWakeWorkers);
-  const setSwarmWakeWorkers = useEnsembleStore((s) => s.setSwarmWakeWorkers);
   const agentCli = useEnsembleStore((s) => s.agentCli);
   const setAgentCli = useEnsembleStore((s) => s.setAgentCli);
   const model = useEnsembleStore((s) => s.model);
@@ -102,7 +98,6 @@ export function ComposerBar({
   const pushToast = useToastStore((s) => s.pushToast);
 
   const [submitting, setSubmitting] = useState(false);
-  const [scaling, setScaling] = useState(false);
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -135,23 +130,17 @@ export function ComposerBar({
   const swarmSessionRunId =
     isSessionLead && targetLeadRun?.mode === "swarm" ? targetLeadRun.id : null;
   const isSwarmSession = Boolean(swarmSessionRunId);
-  const { swarmPoolSize, swarmActiveWorkers } = useMemo(() => {
-    if (!swarmSessionRunId) return { swarmPoolSize: 0, swarmActiveWorkers: 0 };
-    let pool = 0;
+  const swarmActiveWorkers = useMemo(() => {
+    if (!swarmSessionRunId) return 0;
     let active = 0;
     for (const r of overviewRuns) {
       if (r.depth <= 0 || resolveRootRun(overviewRuns, r)?.id !== swarmSessionRunId) continue;
-      pool++;
       if (!isTerminalStatus(r.status)) active++;
     }
-    return { swarmPoolSize: pool, swarmActiveWorkers: active };
+    return active;
   }, [overviewRuns, swarmSessionRunId]);
   const isSwarmSettled = Boolean(
     isSwarmSession && targetLeadRun && isTerminalStatus(targetLeadRun.status) && swarmActiveWorkers === 0,
-  );
-  const swarmWakeOptions = useMemo(
-    () => buildSwarmWakeOptions(swarmPoolSize, swarmWakeWorkers),
-    [swarmPoolSize, swarmWakeWorkers],
   );
   const swarmCopy = getSwarmDeliverCopy(swarmDeliver, isSwarmSettled);
   const isSwarmBlackboard = isSwarmSession && swarmDeliver === "blackboard";
@@ -187,23 +176,6 @@ export function ComposerBar({
     el.style.height = "auto";
     el.style.height = `${Math.min(220, Math.max(44, el.scrollHeight))}px`;
   }, [promptText]);
-
-  const handleScaleSwarm = async (payload: { add?: number; target?: number }) => {
-    if (!targetLeadRun || scaling) return;
-    setScaling(true);
-    try {
-      const res = await api.scaleSwarm(targetLeadRun.id, payload);
-      const msg = res.cancelled.length > 0
-        ? `已缩减 ${res.cancelled.length} 名工蜂（当前活跃 ${res.active_size} 人）`
-        : `已扩容 ${res.spawned.length} 名新工蜂（池内共 ${res.pool_size} 人）`;
-      pushToast(msg, "green");
-      onRefresh();
-    } catch (err) {
-      pushToast(`扩缩容失败: ${(err as Error).message}`, "red");
-    } finally {
-      setScaling(false);
-    }
-  };
 
   const uploadFiles = async (files: File[]) => {
     const incoming = files.filter(Boolean);
@@ -316,12 +288,7 @@ export function ComposerBar({
     try {
       if ((isIntervenePeer || isSessionLead) && targetLeadRun) {
         if (isSwarmSession) {
-          await api.steerRun(
-            targetLeadRun.id,
-            text,
-            swarmDeliver,
-            swarmDeliver === "blackboard" && isSwarmSettled ? swarmWakeWorkers : undefined,
-          );
+          await api.steerRun(targetLeadRun.id, text, swarmDeliver);
         } else {
           await api.steerRun(targetLeadRun.id, text);
         }
@@ -460,28 +427,6 @@ export function ComposerBar({
                       </button>
                     );
                   })}
-                </div>
-              )}
-              {isSwarmBlackboard && isSwarmSettled && (
-                <NovaSelect
-                  testId="composer-swarm-wake-select"
-                  value={String(swarmWakeWorkers)}
-                  placement="top"
-                  align="right"
-                  title="蜂群黑板唤醒与弹性扩容并发"
-                  className="text-[10.5px]"
-                  options={swarmWakeOptions}
-                  onChange={(v) => setSwarmWakeWorkers(Number(v))}
-                />
-              )}
-              {isSwarmSession && !isSwarmSettled && swarmPoolSize > 0 && (
-                <div role="group" aria-label="运行中弹性扩缩容" className="inline-flex shrink-0 items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--background)] p-0.5 text-[10.5px]">
-                  {swarmActiveWorkers >= 2 && (
-                    <button type="button" data-testid="composer-swarm-scale-down" disabled={scaling} title="缩减 1 名运行中工蜂（释放其任务回黑板）" onClick={() => void handleScaleSwarm({ target: swarmActiveWorkers - 1 })} className="cursor-pointer whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium text-[var(--subtle-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)] disabled:opacity-40">-1</button>
-                  )}
-                  {swarmPoolSize < MAX_SWARM_WORKERS && (
-                    <button type="button" data-testid="composer-swarm-scale-up" disabled={scaling} title="立即增援 1 名平级工蜂加入当前蜂群" onClick={() => void handleScaleSwarm({ add: 1 })} className="cursor-pointer whitespace-nowrap rounded-[3px] px-1.5 py-0.5 font-medium text-[var(--blue)] transition-colors hover:bg-[var(--blue-bg)] disabled:opacity-40">+1 工蜂</button>
-                  )}
                 </div>
               )}
               {isChildView && !isIntervenePeer && (
